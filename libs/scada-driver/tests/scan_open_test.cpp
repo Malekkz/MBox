@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -73,6 +74,7 @@ using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
+using detail::TakeOver;
 using test::compile_with;
 using test::ControlHost;
 using test::HalCompiled;
@@ -271,6 +273,25 @@ protected:
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+    // The lamp's target after a HANDED take-over whose seed is `shown`
+    // (D-404); its line written nothing.
+    RecordingTags::Written handed_with(detail::OutputSeed::Shown shown) {
+        build();
+        std::unique_ptr<HalChannelState> state;
+        EXPECT_EQ(
+            hal_.open_channel(config_.channels[0], OpenKind::START, state),
+            HalStatus::OK);
+        detail::OutputSeed seed;
+        seed.state.value = bool_value(true);  // the value before the limit
+        seed.state.quality = tag::Quality::UNCERTAIN;
+        seed.shown = shown;
+        opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+        EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+        engine_->scan();
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+        return tags_.point(0, LAMP);
+    }
 };
 
 // --- The main thread's retries ---------------------------------------------
@@ -1154,7 +1175,7 @@ protected:
         lines_hal_.lines[LAMP_LINE].level = true;  // found high
         ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
         EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
-        EXPECT_TRUE(opener_->slot(0).reopened());
+        EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::REOPEN);
         EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // at its safe value
         the_take_over_is_the_rows_write();
     }
@@ -1562,7 +1583,7 @@ TEST_F(ScanGoneOutputTest, AStartIsNotTakenOverAsAReopen) {
     pending_before_the_open();
     ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
     EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
-    EXPECT_FALSE(opener_->slot(0).reopened());
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::START);
     engine_->scan();
     const std::vector<detail::FailSafeRecord> records = journal(*engine_);
     EXPECT_EQ(count_of(records, detail::FailSafeEvent::REOPEN), 0U);
@@ -1679,7 +1700,7 @@ TEST_F(ScanGoneOutputTest, AReopenTakenOverAfterTheEndHasItsRecords) {
     ASSERT_EQ(engine_->counts(0).gone, 1U);
     (void)journal(*engine_);
     reopen();
-    const detail::ChannelEnd every{.every = true, .gone = {}};
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
     engine_->request_channel_end(every);
     engine_->scan();
     const std::vector<detail::FailSafeRecord> records = journal(*engine_);
@@ -1788,7 +1809,7 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    const detail::ChannelEnd every{.every = true, .gone = {}};
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
     engine_->request_channel_end(every);
     engine_->scan();
     ASSERT_GT(engine_->stop_cycles(), 0U);
@@ -2387,4 +2408,95 @@ TEST(ScanAtStart, AHeldOutputIsGivenNoLevel) {
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
+// A state handed over from the previous generation (D-404): no open, and
+// the HANDED take-over writes nothing and journals nothing. The lamp's
+// target keeps its value, quality and flags exactly (SCADA's ruling on
+// 107-d2c): BAD with COMM_FAIL, as after a write of unknown result, is not
+// made better (nor UNCERTAIN) by the hand-over.
+TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    const std::uint32_t opens = lines_hal_.opens;
+    detail::OutputSeed seed;
+    seed.state.value = bool_value(true);
+    seed.state.quality = tag::Quality::BAD;
+    seed.state.flags = SCADA_FLAG_COMM_FAIL;
+    constexpr std::int64_t SOURCE_TIME_NS = 1'234;
+    seed.state.source_time_ns = SOURCE_TIME_NS;
+    opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+    EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::HANDED);
+    EXPECT_EQ(lines_hal_.opens, opens);  // no open_channel for HANDED
+    engine_->scan();
+    const RecordingTags::Written lamp = tags_.point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::COMM_FAIL));
+    EXPECT_FALSE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
+// The C++ review of PR 663 (M7): a seed G6 set to the safe value is shown
+// as an OK write of it, UNCERTAIN with LOCAL_TIME; the lamp's is off.
+TEST_F(ScanOpenTest, AHandedOverTargetShowsTheLimitsSafeValue) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::SAFE);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(lamp.value, 0);
+}
+
+// M9: a seed whose limit write's result was not known is shown BAD with
+// NOT_INIT, never the value before.
+TEST_F(ScanOpenTest, AHandedOverTargetOfAnUnknownLimitWriteIsNotInit) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::NOT_KNOWN);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+}
+
+// The C++ review of PR 663 (nit): a state the opener cannot take is given
+// back for its close, never dropped.
+TEST_F(ScanOpenTest, AHandedStateOutOfRangeIsGivenBack) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    HalChannelState* const raw = state.get();
+    std::unique_ptr<HalChannelState> back =
+        opener_->adopt_handed(config_.channels.size(), std::move(state));
+    EXPECT_EQ(back.get(), raw);
+    ASSERT_NE(back, nullptr);
+    hal_.close_channel(config_.channels[0], *back);
+}
+
+// M12: the seed of an output of a channel's second device goes to that
+// output's own point, counted past the first device's points.
+TEST(ChannelOpenerSeed, AnOutputOfTheSecondDeviceGetsItsOwnSeed) {
+    CompiledChannel channel;
+    channel.devices.resize(2);
+    channel.devices[0].points.resize(2);
+    channel.devices[1].points.resize(2);
+    channel.devices[0].outputs.resize(1);
+    channel.devices[0].outputs[0].point = 1;
+    channel.devices[1].outputs.resize(1);
+    channel.devices[1].outputs[0].point = 1;
+    const std::array<CompiledChannel, 1> channels{std::move(channel)};
+    TestLines lines;
+    const TestHal hal(lines);
+    const StepClock clock;
+    ChannelOpener opener(hal, channels, clock);
+    opener.seed(OutputAt{.channel = 0, .device = 1, .output = 0},
+                detail::OutputSeed{});
+    const std::span<std::optional<detail::OutputSeed>> seeds =
+        opener.slot(0).seeds();
+    ASSERT_EQ(seeds.size(), 4U);
+    for (std::size_t point = 0; point < seeds.size(); ++point) {
+        EXPECT_EQ(seeds[point].has_value(), point == 3) << point;
+    }
+}
+
 }  // namespace scada::driver

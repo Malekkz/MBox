@@ -555,7 +555,7 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     ENVIRONMENT "${scan_env}"
     SKIP_RETURN_CODE 77)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoMemoryPerf.*")
+    ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoIioDummy.*:IoMemoryPerf.*")
   # The backend's outputs on the same simulator, through the HAL and with no
   # process (107-g3, D-411): what the unit tests' made-up kernel assumes of
   # the real one. Needs, labels, lock and limit as above.
@@ -578,8 +578,37 @@ else()
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=0)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
-    ENVIRONMENT "GTEST_FILTER=-IoMemoryPerf.*")
+    ENVIRONMENT "GTEST_FILTER=-IoIioDummy.*:IoMemoryPerf.*")
 endif()
+# scada-io against the kernel's IIO dummy driver (#107 slice 107-h2, D-403):
+# the suite IoIioDummy, a test of its own. It makes its devices through
+# configfs, so it needs root and the iio_dummy module with configfs mounted;
+# it loads and mounts nothing itself. Labels `root` and `board`: where any
+# of these is missing its program ends with status 77 before any test runs
+# (D-294), and CTest reports it as not run. The `iio` backend is in every
+# build.
+target_sources(scada-driver-scan-integration-test PRIVATE iio_dummy.cpp)
+get_test_property(scada-driver-scan-integration-test ENVIRONMENT iio_env)
+list(FILTER iio_env EXCLUDE REGEX "^GTEST_FILTER=")
+# Where the environment of the configure step has
+# SCADA_REQUIRE_IIO_DUMMY=1 (the pipeline's hosted runners, which load the
+# module, D-403), a missing iio_dummy fails the test instead of skipping it.
+# It goes into the test's own environment because `sudo ctest` drops the
+# caller's.
+if("$ENV{SCADA_REQUIRE_IIO_DUMMY}" STREQUAL "1")
+  list(APPEND iio_env "SCADA_REQUIRE_IIO_DUMMY=1")
+endif()
+add_test(NAME scada-io-iio-dummy-root-test
+  COMMAND scada-driver-scan-integration-test "--gtest_filter=IoIioDummy.*")
+# D-270's rule (2.4 times the longest CI time, rounded up to 30 s, at least
+# 120 s): 5.55 s on ARM64 and on x86-64 in the first run (D-403) give
+# 120 s. RESOURCE_LOCK: one iio_dummy test at a time on a machine.
+set_tests_properties(scada-io-iio-dummy-root-test PROPERTIES
+  LABELS "root;board"
+  TIMEOUT 120
+  RESOURCE_LOCK iio-dummy
+  ENVIRONMENT "${iio_env}"
+  SKIP_RETURN_CODE 77)
 # The memory of scada-io at a generation change (D-355), measured only.
 if(NOT SCADA_SANITIZER)
   get_test_property(scada-driver-scan-integration-test ENVIRONMENT memory_env)

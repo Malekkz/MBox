@@ -26,6 +26,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
 
+#include "channel_end.h"
 #include "helper_mailbox.h"
 #include "log_limit.h"
 
@@ -52,9 +53,34 @@ enum class OpenStatus : std::uint8_t {
     GONE = 4,
 };
 
+// How the scan takes over a state handed to it (13.5; D-404).
+enum class TakeOver : std::uint8_t {
+    START = 0,   // opened at START: `at_start` was applied in the open
+    REOPEN = 1,  // opened at REOPEN (D-351): a reopen's take-over
+    // Reconfigured from the previous generation's state (D-404): no open was
+    // made, nothing written, no record; the outputs' targets are kept.
+    HANDED = 2,
+};
+
 // One channel's hand-over between the main thread and the scan thread.
 class ChannelSlot {
 public:
+    // Room for a seed per point of the channel's `points` (D-404).
+    explicit ChannelSlot(std::size_t points = 0) : seeds_(points) {}
+    // Main thread, before a `hand_over` as HANDED: point `point` (its index
+    // in the channel) shows `seed` at the take-over (D-404). Published by
+    // the release store of OPEN, as the state is.
+    void seed(std::size_t point, const OutputSeed& seed) noexcept {
+        if (point < seeds_.size()) {
+            seeds_[point] = seed;
+        }
+    }
+    // Scan thread, after reading OPEN with a HANDED take-over: the seeds,
+    // which it takes; the main thread no longer touches them.
+    SCADA_RT [[nodiscard]] std::span<std::optional<OutputSeed>>
+    seeds() noexcept {
+        return seeds_;
+    }
     // Main thread: the last open failed with `status` (FAILED or ABSENT).
     void failed(OpenStatus status) noexcept {
         status_.store(status, std::memory_order_release);
@@ -68,14 +94,14 @@ public:
     // HAL (only the helper does). `call_bound_ns` is the placement's call
     // bound, which the scan's stall rule of a helper channel reads (13.1;
     // D-359); the cap when not given, so that a stall is never early.
-    // `reopen`: the open was a REOPEN, which the scan's take-over follows
-    // (13.5; D-351). Once, or again after `reclaim`.
+    // `take_over`: how the state came, which the scan's take-over follows
+    // (13.5; D-351, D-404). Once, or again after `reclaim`.
     void hand_over(HalChannelState* state, bool helper = false,
                    std::int64_t call_bound_ns = MAX_CALL_BOUND_NS,
-                   bool reopen = false) noexcept {
+                   TakeOver take_over = TakeOver::START) noexcept {
         call_bound_ns_.store(call_bound_ns, std::memory_order_release);
         helper_.store(helper, std::memory_order_release);
-        reopen_.store(reopen, std::memory_order_release);
+        take_over_.store(take_over, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
     }
@@ -83,10 +109,10 @@ public:
     SCADA_RT [[nodiscard]] bool on_helper() const noexcept {
         return helper_.load(std::memory_order_acquire);
     }
-    // Scan thread, after reading OPEN: the open handed over was a REOPEN
-    // (13.5; D-351), so its take-over is a reopen's.
-    SCADA_RT [[nodiscard]] bool reopened() const noexcept {
-        return reopen_.load(std::memory_order_acquire);
+    // Scan thread, after reading OPEN: how the state handed over came
+    // (13.5; D-351, D-404), which its take-over follows.
+    SCADA_RT [[nodiscard]] TakeOver take_over() const noexcept {
+        return take_over_.load(std::memory_order_acquire);
     }
     // Scan thread, after reading OPEN: the call bound of the placement.
     SCADA_RT [[nodiscard]] std::int64_t call_bound_ns() const noexcept {
@@ -110,9 +136,10 @@ public:
     [[nodiscard]] bool adopted() const noexcept {
         return adopted_.load(std::memory_order_acquire);
     }
-    // The thread that holds the state (the scan thread, or the channel's
-    // helper), after its last use of it: the device is gone (13.5). Only
-    // the holder writes these two stores. The state word is cleared first,
+    // The scan thread, after the last use of the state: the device is gone
+    // (13.5). On a helper channel the helper let the state go before the
+    // answer the scan took (D-406), so the scan is then its holder too.
+    // Only the holder writes these two stores. The state word is cleared first,
     // so that the holder's next look takes nothing over, then GONE is
     // stored with release: a main thread that reads GONE with acquire may
     // close the state, which the holder never touches again.
@@ -141,7 +168,8 @@ private:
     std::atomic<OpenStatus> status_{OpenStatus::NOT_TRIED};
     std::atomic<bool> adopted_{false};
     std::atomic<bool> helper_{false};
-    std::atomic<bool> reopen_{false};
+    std::atomic<TakeOver> take_over_{TakeOver::START};
+    std::vector<std::optional<OutputSeed>> seeds_;
     std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };
@@ -230,6 +258,18 @@ public:
         return std::move(entries_[index].state);
     }
 
+    // Main thread, before channel `index` is opened: `state`, reconfigured
+    // from the previous generation's channel (D-404), is placed and handed
+    // to the scan as HANDED, with no open. Its placement is asked again; one
+    // refused closes the state, and the channel's opens are reopens.
+    // A state not taken (`index` out of range) is given back, for its
+    // close (13.5): never dropped.
+    [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
+        std::size_t index, std::unique_ptr<HalChannelState> state) noexcept;
+    // Main thread, before `adopt_handed` of `place.channel`: output `place`
+    // shows `seed` at its take-over (D-404).
+    void seed(const OutputAt& place, const OutputSeed& seed) noexcept;
+
     // Main thread, before channel `index` is opened: its opens are reopens
     // until one succeeds. For a channel whose device answered GONE while
     // its lines were held across a generation change (D-351, D-355).
@@ -259,7 +299,8 @@ private:
     // was handed over, to the scan thread or the channel's helper; false
     // if the open is to fail (a call bound above the cap, or no helper),
     // with its record logged.
-    bool place(std::size_t index, HalChannelState& state, bool reopen) noexcept;
+    bool place(std::size_t index, HalChannelState& state,
+               TakeOver take_over) noexcept;
     // The record of a placement, or of an open failed by one.
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;

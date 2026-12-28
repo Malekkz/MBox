@@ -8,6 +8,7 @@
 #include <sys/eventfd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -103,6 +104,7 @@ protected:
         ASSERT_TRUE(link_.open(wake_.get(), OrderWake::POLLED).ok());
         // As the opener hands a helper channel over (D-359).
         slot_.hand_over(state_.get(), true, TEST_CALL_BOUND_NS);
+        holder_.store(state_.get());  // as HelperThread::hand_over
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &slot_,
@@ -138,8 +140,11 @@ protected:
     // The helper's turn: serves the request posted, if any.
     bool serve() {
         return detail::serve_request(hal_, config_.channels.at(0), *state_,
-                                     mailbox_, clock_);
+                                     mailbox_, clock_, nullptr, nullptr,
+                                     &holder_);
     }
+    // The state the helper holds: cleared by a call that answered GONE.
+    [[nodiscard]] HalChannelState* held() const { return holder_.load(); }
 
     // The channel's slot, as the main thread reads it.
     [[nodiscard]] const ChannelSlot& slot() const { return slot_; }
@@ -290,6 +295,7 @@ private:
     Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
     OrderLink link_{CAPACITY, 1};
     ChannelSlot slot_;
+    std::atomic<HalChannelState*> holder_{nullptr};
     HelperMailbox mailbox_{3, 3};
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
@@ -780,49 +786,145 @@ protected:
         return made;
     }
 
-    // Not ended: the slot does not read GONE, and its state is still
-    // handed over, the helper's.
-    [[nodiscard]] bool not_ended() const {
-        return slot().status() != detail::OpenStatus::GONE &&
-               slot().state() != nullptr;
+    // Served with the chip going away at write `write` of the call (the test
+    // HAL's gone_at_write): true when the helper answered and made no read
+    // after the call that answered GONE.
+    [[nodiscard]] ::testing::AssertionResult served_gone_at(
+        std::uint32_t write) {
+        lines().gone_at_write = write;
+        int reads = 0;
+        lines().before_read = [&reads] { ++reads; };
+        const bool served = serve();
+        lines().before_read = nullptr;
+        if (!served) {
+            return ::testing::AssertionFailure() << "nothing to serve";
+        }
+        if (reads != 0) {
+            return ::testing::AssertionFailure() << "a read after the GONE";
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // Taken over, then both orders admitted, picked and posted in one
+    // request to the helper.
+    void orders_out(Order& lamp, Order& horn) {
+        taken_over();
+        // After the take-over: its new epoch is the one check 8 reads.
+        lamp = lamp_on();
+        horn = horn_on();
+        ASSERT_TRUE(link().admit(lamp));
+        ASSERT_TRUE(link().admit(horn));
+        scan();  // a read is out
+        ASSERT_TRUE(serve());
+        scan();  // the read applied; both orders picked and posted
+    }
+
+    // Ended (13.5; D-406): the helper let the state go before its answer,
+    // and the scan, which took it, gave it back: the slot reads GONE with
+    // no state, for the main thread to close; the end counted once, the
+    // device CONNECTING.
+    [[nodiscard]] ::testing::AssertionResult ended() const {
+        if (held() != nullptr) {
+            return ::testing::AssertionFailure() << "the helper holds it";
+        }
+        if (slot().status() != detail::OpenStatus::GONE ||
+            slot().state() != nullptr) {
+            return ::testing::AssertionFailure() << "not given back";
+        }
+        if (counts().gone != 1U || device_state() != DeviceStatus::CONNECTING) {
+            return ::testing::AssertionFailure() << "not ended once";
+        }
+        return ::testing::AssertionSuccess();
     }
 };
 
-// GONE on a channel served by a helper is a failed call until 107-f2
-// (D-359, D-351; the C++ re-check of PR 578): the channel is not ended and
-// the helper keeps its state, the device is DEMOTED, not CONNECTING, and
-// every order of the call is answered not written, the one whose line
-// request went before the failing one included.
-TEST_F(ScanHelperGoneTest, AGoneWriteOfAHelperIsAFailedCall) {
-    taken_over();
-    Order lamp = lamp_on();
-    Order horn = horn_on();
-    ASSERT_TRUE(link().admit(lamp));
-    ASSERT_TRUE(link().admit(horn));
-    scan();  // a read is out
-    ASSERT_TRUE(serve());
-    scan();  // the read applied; both orders picked and posted
-    lines().gone_at_write = 1;  // the lamp's write goes, then the chip
-    ASSERT_TRUE(serve());
-    EXPECT_TRUE(lines().lines[5].level);
-    scan();  // the answer applied
-    EXPECT_TRUE(not_ended());
-    EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
-    const std::vector<detail::Outcome> answered = outcomes();
-    ASSERT_EQ(answered.size(), 2U);
-    EXPECT_TRUE(std::all_of(answered.begin(), answered.end(), not_written));
+// Two answers: `went` OK, the other REJECTED COMM_FAIL with nothing sent.
+::testing::AssertionResult went_then_not_written(
+    const std::vector<detail::Outcome>& answered, std::uint64_t went) {
+    if (answered.size() != 2) {
+        return ::testing::AssertionFailure() << answered.size() << " answers";
+    }
+    for (const detail::Outcome& each : answered) {
+        const bool right = each.ticket == went ? each.status == SCADA_RESULT_OK
+                                               : not_written(each);
+        if (!right) {
+            return ::testing::AssertionFailure() << "ticket " << each.ticket;
+        }
+    }
+    return ::testing::AssertionSuccess();
 }
 
-// The same for a read: a failed read, DEMOTED, the channel not ended.
-TEST_F(ScanHelperGoneTest, AGoneReadOfAHelperIsAFailedRead) {
+// GONE on a channel served by a helper ends it as on the scan thread
+// (13.5; D-406): the call that answered it is the channel's last, the
+// writes before the failing line request keep their results and their
+// orders' answers, the rest are answered not written by a device already
+// CONNECTING.
+TEST_F(ScanHelperGoneTest, AGoneWriteOfAHelperEndsTheChannel) {
+    Order lamp{};
+    Order horn{};
+    orders_out(lamp, horn);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(served_gone_at(1));  // the lamp's write goes, then the chip
+    EXPECT_TRUE(lines().lines[5].level);
+    EXPECT_FALSE(lines().lines[6].level);
+    scan();  // the answer applied
+    EXPECT_TRUE(ended());
+    EXPECT_TRUE(went_then_not_written(outcomes(), lamp.ticket));
+    // Nothing is posted again while it is gone.
+    scan();
+    EXPECT_FALSE(mailbox().in_flight());
+}
+
+// The same for a read: the channel ends, its inputs 5.2's ABSENT, with no
+// COMM_FAIL.
+TEST_F(ScanHelperGoneTest, AGoneReadOfAHelperEndsTheChannel) {
     taken_over();
     lines().gone.store(true);
     scan();  // a read is out
     ASSERT_TRUE(serve());
     scan();  // its GONE applied
-    EXPECT_TRUE(not_ended());
+    EXPECT_TRUE(ended());
+    EXPECT_FALSE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+}
+
+// A READ_NOW taken while the read that answers GONE is out is answered
+// TIMEOUT NO_RESPONSE at the end too (8.14; D-406): none can reach the
+// device now, and none waits for a read that never comes.
+TEST_F(ScanHelperGoneTest, AReadNowTakenWhileAGoneReadIsOutIsAnswered) {
+    taken_over();
+    lines().gone.store(true);
+    scan();  // a read is out
+    Order read{};
+    read.ticket = 99;
+    read.device = 0;
+    read.point = BUTTON;
+    read.output = detail::NO_OUTPUT;
+    read.epoch = link().device(0).epoch();
+    read.request.operation = SCADA_OP_READ_NOW;
+    read.request.expiry_mono_ns = now() + 10'000'000'000;
+    ASSERT_TRUE(link().admit(read));
+    scan();  // taken while the read is out
+    ASSERT_TRUE(serve());
+    scan();  // its GONE applied
+    ASSERT_TRUE(ended());
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, 99U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+}
+
+// A GONE answered after a stall (13.1, 13.5; D-406): the late result ends
+// the channel all the same.
+TEST_F(ScanHelperGoneTest, ALateGoneAfterAStallEndsTheChannel) {
+    taken_over();
+    lines().gone.store(true);
+    scan();  // a read is out
+    scan_at(now() + STALL_NS + 1);
+    ASSERT_EQ(counts().helper_stalls, 1U);
     EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
-    EXPECT_TRUE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    ASSERT_TRUE(serve());
+    scan();
+    EXPECT_TRUE(ended());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

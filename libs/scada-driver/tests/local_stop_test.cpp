@@ -13,6 +13,7 @@
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 #include "hal_fixture.h"
+#include "kept_lines.h"
 #include "log_limit.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -20,7 +21,9 @@
 #include "scada/common/status.h"
 #include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
@@ -38,7 +41,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -337,7 +342,7 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_GT(report.journalled, 0U);
 }
 
-const detail::ChannelEnd EVERY{.every = true, .gone = {}};
+const detail::ChannelEnd EVERY{.every = true, .gone = {}, .handovers = {}};
 const detail::ChannelEnd NONE{};
 
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
@@ -440,7 +445,8 @@ TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
     open_and_run();
     EXPECT_FALSE(engine_->last_written(OutputAt{}).has_value());
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     ASSERT_EQ(gone.gone.size(), 2U);
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
@@ -469,7 +475,8 @@ TEST_F(LocalStopTest, TheRecordOfAGoneOutputCarriesItsLastLevel) {
     engine_->scan();
     ASSERT_TRUE(lines_hal_.lines[HORN_LINE].level);
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -502,7 +509,8 @@ TEST_F(LocalStopTest, AWriteOfUnknownResultLeavesNoLevel) {
     ASSERT_TRUE(link_.admit(again));
     engine_->scan();
     EXPECT_FALSE(engine_->last_written(HORN_CMD).has_value());
-    const detail::ChannelEnd gone{.every = false, .gone = {HORN_CMD}};
+    const detail::ChannelEnd gone{
+        .every = false, .gone = {HORN_CMD}, .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -863,8 +871,9 @@ private:
 // first line is released: the scan's own, the lamp's safe write, and the
 // one the end makes, the horn's, which is held and served no longer.
 TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
-    run_end(
-        {.every = true, .gone = {{.channel = 0, .device = 0, .output = 1}}});
+    run_end({.every = true,
+             .gone = {{.channel = 0, .device = 0, .output = 1}},
+             .handovers = {}});
     // Nothing posted yet: what the close sees is close_all's own.
     ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
     std::vector<std::string> at_close;
@@ -875,6 +884,324 @@ TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
     EXPECT_EQ(count_with(at_close, "TO=applied"), 1U);
     EXPECT_EQ(count_with(at_close, "EVENT=uncontrolled"), 1U);
     EXPECT_EQ(at_close, logged());
+}
+
+// A scan runner whose tree() channel runs on a helper (D-359), with a gate
+// in the test HAL's read: a GONE answered after the scan's last cycle, as a
+// generation change joins it (D-406).
+class ScanRunnerKeep : public ::testing::Test {
+protected:
+    void SetUp() override {
+        make_log();
+        ASSERT_FALSE(HasFatalFailure());
+        compiled_ = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+        next_ = compile_with(hal_, next_tree());
+        ASSERT_TRUE(next_.status.ok()) << next_.errors;
+        start();
+        ASSERT_FALSE(HasFatalFailure());
+        kept_.plan(compiled_.config, detail::served_outputs(compiled_.config));
+        // The lines the next configuration takes over, as the driver gives
+        // them at the load (D-404): its channel takes c1's.
+        std::vector<detail::LineHandOver> handovers;
+        EXPECT_TRUE(gone_lines(compiled_.config, next_.config, hal_, handovers)
+                        .empty());
+        ASSERT_EQ(handovers.size(), 1U);
+        kept_.correspond(std::move(handovers));
+    }
+
+    // The scan thread, its channel on a helper, scanning.
+    void start() {
+        lines_hal_.placement.helper = true;
+        // Set before any helper runs: only `armed_` changes from here on.
+        lines_hal_.before_read = [this] { gate(); };
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, compiled_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        scan().begin(one_channel_begin());
+        ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
+        ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
+    }
+
+    void TearDown() override {
+        open_gate();
+        join_scan();
+        (void)runner_.close_all();
+        kept_.end();
+        runner_.release();
+        if (next_thread_ != nullptr) {
+            next_thread_->request_stop();
+            EXPECT_TRUE(
+                eventually([&] { return next_thread_->join_if_returned(); }));
+            (void)next_runner_.close_all();
+            next_runner_.release();
+        }
+    }
+
+    // The next generation's tree: the horn has no safe value, so a reopen
+    // requests it as it is (D-351).
+    static std::string next_tree() {
+        std::string made = tree();
+        const std::string safe = "name: horn_cmd, area: a, safe_state: off, ";
+        made.replace(made.find(safe), safe.size(),
+                     "name: horn_cmd, area: a, safe_state: hold, ");
+        return made;
+    }
+
+    // The next generation (D-355): its runner opens the channel, as the
+    // kept lines name it, and its scan takes the state over and reads.
+    // The next generation's scan thread, started, its channels assigned.
+    void start_next() {
+        next_thread_ = next_runner_.make_writer(nullptr, std::nullopt, clock_,
+                                                &scada_tag_write);
+        ASSERT_TRUE(next_thread_->start().ok());
+        ASSERT_TRUE(next_runner_
+                        .assign(*next_thread_, next_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+    }
+    // A generation change that hands the live channel over (D-404), in the
+    // driver's order (poll_local): reconfigure, the seeds, then the states;
+    // the next scan takes it over as HANDED, on a helper, and reads.
+    void hand_to_next() {
+        join_scan();
+        runner_.keep(kept_);
+        kept_.hand_over(next_.config);
+        ASSERT_TRUE(kept_.reopens().empty());  // live: handed, not reopened
+        start_next();
+        ASSERT_FALSE(HasFatalFailure());
+        std::uint64_t failures = 0;
+        kept_.reconfigure(next_.config, failures);
+        ASSERT_EQ(failures, 0U);
+        for (const detail::KeptLines::SeedAt& seeded : kept_.take_seeds()) {
+            next_runner_.seed(seeded.place, seeded.seed);
+        }
+        std::vector<detail::KeptLines::Handed> handed = kept_.take_handed();
+        ASSERT_EQ(handed.size(), 1U);
+        ASSERT_EQ(next_runner_.adopt_handed(handed.front().index,
+                                            std::move(handed.front().state)),
+                  nullptr);
+        kept_.close();
+        next_scan().begin(one_channel_begin());
+        (void)next_runner_.poll(clock_.monotonic_ns());
+        ASSERT_TRUE(
+            eventually([&] { return next_scan().counts(0).reads > 0; }));
+    }
+    // After a GONE on the next generation's channel: the scan takes it, the
+    // main thread takes the state back and closes it, then opens the
+    // channel again at the maximum back-off from then (13.5), polled past.
+    void closed_and_reopened() {
+        ASSERT_TRUE(
+            eventually([&] { return next_scan().counts(0).gone == 1U; }));
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns());
+            return lines_hal_.closes == 1U;
+        }));
+        const std::int64_t back_off =
+            next_.config.channels.at(0).connection.reconnect_max_ns;
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns() + back_off);
+            return lines_hal_.reopens == 1U;
+        }));
+    }
+    [[nodiscard]] detail::ScanThread& next_scan() {
+        return dynamic_cast<detail::ScanThread&>(*next_thread_);
+    }
+    void run_next_generation() {
+        start_next();
+        ASSERT_FALSE(HasFatalFailure());
+        for (const std::size_t index : kept_.reopens()) {
+            next_runner_.reopen_next(index);
+        }
+        auto& scan = dynamic_cast<detail::ScanThread&>(*next_thread_);
+        scan.begin(one_channel_begin());
+        (void)next_runner_.poll(clock_.monotonic_ns());
+        ASSERT_TRUE(eventually([&] { return scan.counts(0).reads > 0; }));
+        // The main thread logs the outputs reopened as they were.
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns());
+            return count_with(logged(), "io-output-level-uncertain") > 0;
+        }));
+    }
+    [[nodiscard]] std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    // Handed over to `next_`, the channel is a REOPEN and no output of it
+    // opens at the level written last.
+    [[nodiscard]] ::testing::AssertionResult reopened() {
+        kept_.hand_over(next_.config);
+        if (kept_.reopens().size() != 1 || kept_.reopens().front() != 0) {
+            return ::testing::AssertionFailure() << "not named a reopen";
+        }
+        for (const CompiledOutput& output :
+             next_.config.channels.at(0).devices.at(0).outputs) {
+            if (output.fail_safe.at_start == AtStart::LEVEL) {
+                return ::testing::AssertionFailure() << output.name << " LEVEL";
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The helper's next read waits in the gate, then answers GONE.
+    void arm() { armed_.store(true); }
+    [[nodiscard]] bool in_gate() {
+        const std::scoped_lock lock(mutex_);
+        return waiting_;
+    }
+    void open_gate() {
+        {
+            const std::scoped_lock lock(mutex_);
+            open_ = true;
+        }
+        opened_.notify_all();
+    }
+
+    // The generation change's join of the scan thread (DI 9.2 step 6).
+    void join_scan() {
+        if (joined_) {
+            return;
+        }
+        joined_ = true;
+        thread_->request_stop();
+        EXPECT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+    }
+    [[nodiscard]] detail::ScanThread& scan() {
+        return dynamic_cast<detail::ScanThread&>(*thread_);
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    // The system's: the join's bound reads the helper's call start on the
+    // monotonic clock (ScanRunner::wait_for).
+    SystemClock clock_;
+    detail::ScanRunner runner_{hal_, SECOND_NS / 1'000, nullptr};
+    detail::KeptLines kept_{hal_, clock_, nullptr};
+    HalCompiled next_;
+    detail::ScanRunner next_runner_{hal_, SECOND_NS / 1'000, nullptr};
+    std::unique_ptr<detail::ChannelThread> next_thread_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+private:
+    void make_log() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+    }
+
+    // On the helper thread, at the start of each read.
+    void gate() {
+        if (!armed_.exchange(false)) {
+            return;
+        }
+        std::unique_lock lock(mutex_);
+        waiting_ = true;
+        opened_.wait(lock, [this] { return open_; });
+        lines_hal_.gone.store(true);  // this read answers GONE
+    }
+
+    HalCompiled compiled_;
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    std::unique_ptr<detail::ChannelThread> thread_;
+    bool joined_ = false;
+    std::atomic<bool> armed_{false};
+    std::mutex mutex_;
+    std::condition_variable opened_;
+    bool waiting_ = false;
+    bool open_ = false;
+};
+
+// The blocker on the f2 plan (D-406): the helper answers GONE once the scan
+// is joined, so no scan cycle takes it. keep() takes it first: the channel
+// is held gone, never as live: no call on it but its close, and its open
+// under the next configuration is a REOPEN, never at LEVEL.
+TEST_F(ScanRunnerKeep, AGoneTheScanNeverTookIsHeldGoneAndReopened) {
+    arm();
+    ASSERT_TRUE(eventually([&] { return in_gate(); }));
+    join_scan();  // the scan's last cycle is behind it
+    open_gate();  // the helper's read answers GONE, after that cycle
+    runner_.keep(kept_);
+    EXPECT_EQ(scan().counts(0).gone, 0U);  // never taken by the scan
+    EXPECT_TRUE(reopened());
+    const std::uint32_t safe_before = lines_hal_.lines[LAMP_LINE].safe_writes;
+    kept_.close();
+    // The lamp's on_shutdown is safe, but a gone line is only closed.
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, safe_before);
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    EXPECT_EQ(lines_hal_.calls_after_close, 0U);
+}
+
+// A GONE the scan took gives the state back before the join: the channel is
+// held gone with no state (the opener closes it), and reopened too.
+TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    lines_hal_.gone.store(true);
+    ASSERT_TRUE(eventually([&] { return scan().counts(0).gone == 1U; }));
+    join_scan();
+    runner_.keep(kept_);
+    EXPECT_TRUE(reopened());
+    kept_.close();
+    EXPECT_EQ(lines_hal_.closes, 0U);  // not the kept lines' to close
+    (void)runner_.close_all();
+    EXPECT_EQ(lines_hal_.closes, 1U);
+    // Opened under the next configuration as a REOPEN, and taken over as one
+    // (the SCADA review of PR 654).
+    run_next_generation();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    EXPECT_FALSE(
+        lines_hal_.lines[LAMP_LINE].level);  // opened at its safe value
+    const std::vector<std::string> lines = logged();
+    // The horn, with no safe value, was requested as it was: uncertain,
+    // once; the lamp, opened at its safe value, is not.
+    EXPECT_EQ(count_with(lines,
+                         "io-output-level-uncertain|CHANNEL=c1|"
+                         "OUTPUT=horn_cmd"),
+              1U);
+    EXPECT_EQ(count_with(lines, "OUTPUT=lamp_cmd|EPISODES"), 0U);
+    // One `reopen` record, the lamp's, set to its safe value by the open
+    // (#640, D-399): its row is new, so it moves from none to none.
+    EXPECT_EQ(count_with(lines, "EVENT=reopen"), 1U);
+    EXPECT_EQ(count_with(lines,
+                         "OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=none|FROM=none|TO=none|"),
+              1U);
+}
+
+// f2a meets the hand-over (D-404, D-406; the lead on PR 654): a state
+// handed to the next generation is placed again, here on a helper, and
+// taken over as HANDED with no open. When its device goes away on that
+// helper, the GONE ends the channel as any other: the state is given back,
+// the opener closes it once and opens the channel again as a REOPEN.
+TEST_F(ScanRunnerKeep, AHandedStateOnAHelperThatGoesAwayIsClosedAndReopened) {
+    const std::uint32_t opens_before = lines_hal_.opens;
+    hand_to_next();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.opens, opens_before);  // handed: not opened
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    // Its device goes away under the helper's read.
+    lines_hal_.gone.store(true);
+    closed_and_reopened();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.closes, 1U);  // the handed state, once
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.opens, opens_before + 1U);
+    // Placed on a helper each time: the first generation's open, the
+    // hand-over and the reopen.
+    EXPECT_EQ(count_with(logged(), "PLACEMENT=helper"), 3U);
 }
 
 // The runner with a queue whose half is less than the records left.

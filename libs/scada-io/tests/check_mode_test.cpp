@@ -287,6 +287,22 @@ TEST_F(IoCheckMode, AFilterOrClampIsCf670) {
     }
 }
 
+// CF-672 (#664) reaches stage 7 the same way: `invert` on a scada-io line,
+// placed at the key.
+TEST_F(IoCheckMode, AnInvertedLineIsCf672) {
+    const Ran ran = check(
+        io_tree(SIM,
+                "          - { name: button, invert: true, address: { line: 3, "
+                "direction: input } }\n"));
+    EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-672\tdrivers/modbus/c1.yaml\t"))
+        << ran.out;
+    EXPECT_NE(ran.out.find("button: invert is not used on scada-io lines; "
+                           "use active_low"),
+              std::string::npos)
+        << ran.out;
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(

@@ -145,6 +145,15 @@ SCADA_RT HalStatus before_call(const SimulatorChannel& lines, sim::Call call,
     return HalStatus::OK;
 }
 
+// The level on the wire of a digital line for the point's `level`: its
+// inverse where the line is `active_low`, as the kernel inverts a gpio
+// line on reads and writes alike (#664). An analog point is not inverted.
+SCADA_RT bool on_wire(const PointBinding* binding, bool level) noexcept {
+    return binding != nullptr && binding->digital && binding->active_low
+               ? !level
+               : level;
+}
+
 // The point at `index` within `channel` (13.5: the channel's devices in
 // order, then each device's points); null past the last, and for a point of
 // a disabled device, whose lines are not requested (3.5).
@@ -205,7 +214,8 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
         }
         // The pattern: a list's fixed value and every fail-safe value carry
         // nothing else (8.4, `fail_safe_raw`).
-        const bool level = (write.value.pattern & 1U) != 0;
+        // The level on the wire: an `active_low` line inverted (#664).
+        const bool level = on_wire(line, (write.value.pattern & 1U) != 0);
         if (lines->shared != nullptr) {
             bool refused = false;
             const std::uint32_t shared = shared_line(*lines, write.point);
@@ -666,6 +676,10 @@ void IoHal::classify_change(const CompiledChannel& old,
     detail::classify_lines(old, next, out);
 }
 
+bool IoHal::reconfigures(const CompiledChannel& channel) const noexcept {
+    return simulated(channel);
+}
+
 HalStatus IoHal::reconfigure_channel(
     const CompiledChannel& old, const CompiledChannel& next,
     std::span<const driver::LineChange> changes,
@@ -802,7 +816,9 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                     : std::nullopt;
             const double value =
                 set.value_or(profile_value(binding->profile, elapsed));
-            bool level = value != 0;
+            // The line's level as read, inverted where it is `active_low`,
+            // as the kernel does for a gpio line (#664).
+            bool level = on_wire(binding, value != 0);
             if (binding->digital && this_point < lines->debounce.size()) {
                 level = lines->debounce[this_point].apply(level, now_ns);
             }

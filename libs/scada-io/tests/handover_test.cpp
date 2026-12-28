@@ -21,7 +21,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace scada::io {
@@ -259,7 +258,10 @@ void open_and_write(HandedOver& out, const Keys& old_keys,
     ASSERT_EQ(out.hal->write_outputs(out.old->config.channels.at(0), *out.state,
                                      writes, results),
               HalStatus::OK);
-    ASSERT_EQ(detail::simulator_level(*out.state, 2), true);
+    // The level on the wire: low where the old lamp is `active_low` (#664).
+    const bool active_low =
+        old_keys.lamp.find("active_low: true") != std::string::npos;
+    ASSERT_EQ(detail::simulator_level(*out.state, 2), !active_low);
 }
 
 std::array<LineChange, 3> changes_of(const HandedOver& handed) {
@@ -286,18 +288,57 @@ TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
+// A kept `active_low` output keeps its level on the wire, and it is still
+// inverted after the hand-over: its next write of off drives the line high
+// (#664; `active_low` on both sides, or the line would be REPLACE).
+TEST(HandOverReconfigure, AKeptActiveLowOutputStaysInverted) {
+    HandedOver handed;
+    Keys keys;
+    keys.lamp = "line: 2, direction: output, active_low: true, at_start: hold";
+    Keys next = keys;
+    next.button = "line: 1, direction: input, debounce: 20ms";
+    open_and_write(handed, keys, next);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_NE(changes[2].kind, LineChangeKind::REPLACE);
+    ASSERT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), changes, *handed.state),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 2, .value = driver::raw_bool(false)}};
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(handed.hal->write_outputs(handed.next->config.channels.at(0),
+                                        *handed.state, writes, results),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
+}
+
 // A REPLACE output is a new output, requested by its `at_start`: `safe`
-// places its safe state (on), `hold` the fresh line's 0.
+// places its safe state (on), `hold` the fresh line's 0. The REPLACE comes
+// from a change of `active_low`. The new line's level is on the wire, so
+// `safe` on an `active_low` line is low (#664).
+struct ReplacedCase {
+    std::string old_lamp;
+    std::string next_lamp;
+    bool wire;  // the new line's level on the wire
+};
+
 TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
-    for (const auto& [at_start, expected] :
-         {std::pair<std::string, bool>{"safe", true}, {"hold", false}}) {
+    const std::string inverted =
+        "line: 2, direction: output, active_low: true, at_start: ";
+    const std::string plain = "line: 2, direction: output, at_start: ";
+    for (const ReplacedCase& each :
+         {ReplacedCase{inverted + "hold", plain + "safe", true},
+          ReplacedCase{inverted + "hold", plain + "hold", false},
+          ReplacedCase{plain + "hold", inverted + "safe", false}}) {
         HandedOver handed;
+        Keys old_keys;
+        old_keys.lamp = each.old_lamp;
         Keys next;
-        next.lamp =
-            "line: 2, direction: output, active_low: true, "
-            "at_start: " +
-            at_start;
-        open_and_write(handed, {}, next);
+        next.lamp = each.next_lamp;
+        open_and_write(handed, old_keys, next);
         ASSERT_FALSE(HasFatalFailure());
         const std::array<LineChange, 3> changes = changes_of(handed);
         ASSERT_EQ(changes[2].kind, LineChangeKind::REPLACE);
@@ -306,8 +347,8 @@ TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
                                             handed.next->config.channels.at(0),
                                             changes, *handed.state),
             HalStatus::OK);
-        EXPECT_EQ(detail::simulator_level(*handed.state, 2), expected)
-            << at_start;
+        EXPECT_EQ(detail::simulator_level(*handed.state, 2), each.wire)
+            << each.next_lamp;
     }
 }
 
@@ -467,6 +508,23 @@ TEST(HandOverReconfigure, ANewDebounceDurationKeepsAChangePending) {
     handed.clock.now_ns = opened + 950 * NS_PER_MS;  // 350 ms since
     EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 0), 0);
     handed.hal->close_channel(channel, *handed.state);
+}
+
+// The C++ review of PR 663: the simulator reconfigures; `gpio` does not yet
+// (107-g3), so a hand-over reopens it quietly instead of calling
+// `reconfigure_channel`, which would answer FAILED.
+TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
+    const IoCompiled simulator = compiled({});
+    Keys gpio_keys;
+    gpio_keys.channel = "backend: gpio, chip: board";
+    gpio_keys.level = "line: 7, direction: input";
+    const IoCompiled gpio = compiled(gpio_keys);
+    ASSERT_FALSE(simulator.config.channels.empty());
+    ASSERT_FALSE(gpio.config.channels.empty());
+    const TestClock clock;
+    const IoHal hal(clock);
+    EXPECT_TRUE(hal.reconfigures(simulator.config.channels.at(0)));
+    EXPECT_FALSE(hal.reconfigures(gpio.config.channels.at(0)));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

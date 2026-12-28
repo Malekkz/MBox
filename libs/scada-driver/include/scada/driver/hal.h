@@ -236,6 +236,14 @@ public:
         const CompiledChannel& old, const CompiledChannel& next,
         std::span<const LineChange> changes,
         HalChannelState& state) const noexcept = 0;
+    // Any thread (0.59, D-404). Whether this backend reconfigures
+    // `channel`'s lines at all. False: a hand-over never calls
+    // `reconfigure_channel` for it; the channel is closed and opened again
+    // as a REOPEN, the expected path of a backend that does not reconfigure
+    // yet (`gpio` and `iio` until 107-g3), not a defect. Makes no system
+    // call.
+    [[nodiscard]] virtual bool reconfigures(
+        const CompiledChannel& channel) const noexcept = 0;
 
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`

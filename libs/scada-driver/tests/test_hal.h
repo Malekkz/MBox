@@ -44,8 +44,14 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;              // open_channel answers ABSENT
-    bool failing_open = false;        // open_channel answers FAILED
+    bool absent = false;        // open_channel answers ABSENT
+    bool failing_open = false;  // open_channel answers FAILED
+    // reconfigure_channel answers FAILED (D-404's fallback); its calls.
+    bool failing_reconfigure = false;
+    bool not_reconfiguring = false;  // reconfigures() answers false
+    // reconfigures() answers false for this channel only, when set.
+    const CompiledChannel* not_reconfiguring_channel = nullptr;
+    std::uint32_t reconfigures = 0;
     std::uint32_t failing_opens = 0;  // the next N open_channel are FAILED
     // Called at the start of each open_channel when set, after `opens` is
     // counted: a test changes the lines between two opens here.
@@ -60,7 +66,8 @@ struct TestLines {
     // close of the channel clears it: the next state is a new open.
     std::atomic<bool> gone{false};
     // Sets `gone` once this many more reads have answered OK; 0: never.
-    // The scan thread's only (drv-scan-test's --gone-after-reads).
+    // One thread's, the one that reads: the scan thread, or the channel's
+    // helper (drv-scan-test's --gone-after-reads).
     std::uint32_t gone_after_reads = 0;
     // A close of a gone channel makes this many next opens answer ABSENT,
     // as the chip is still away (drv-scan-test's --absent-reopens).
@@ -94,6 +101,8 @@ struct TestLines {
     std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
+    // A call with an UNKNOWN of `unknown_writes` is FAILED, as gpio's (D-411).
+    bool unknown_fails = false;
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
     // describe_channels compiles no output's at_start and refuses nothing,
     // as a backend that forgot it would.
@@ -186,11 +195,19 @@ public:
             }
         }
     }
+    // As a backend that can hand its lines over: they stay requested at
+    // their levels (D-404), unless `failing_reconfigure`.
     [[nodiscard]] HalStatus reconfigure_channel(
         const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
         std::span<const LineChange> /*changes*/,
         HalChannelState& /*state*/) const noexcept override {
-        return HalStatus::FAILED;
+        ++lines_->reconfigures;
+        return lines_->failing_reconfigure ? HalStatus::FAILED : HalStatus::OK;
+    }
+    [[nodiscard]] bool reconfigures(
+        const CompiledChannel& channel) const noexcept override {
+        return !lines_->not_reconfiguring &&
+               &channel != lines_->not_reconfiguring_channel;
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,

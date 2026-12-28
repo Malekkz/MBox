@@ -32,6 +32,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     channel, or on a simulator channel with `scan: helper`, which no build
     serves yet (D-355); `scada-io`'s start runs such a channel as not run
     (D-305).
+  - CF-672: `invert: true` on any point of a scada-io channel, input or
+    output, or on one of its `bits` (#664); a line's inversion is `active_low`, which the simulator
+    applies as gpio does (CS B.3).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
@@ -239,6 +242,11 @@ against the contract and the sources (#107).
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is
   reported as not run without it (`tests/README.md`).
+- `scada-io-iio-dummy-root-test` (`tests/integration/`, labels `root` and
+  `board`): `scada-io` against a device of the kernel's IIO dummy driver,
+  `iio_dummy`, made through configfs: values, a device that appears later,
+  a channel not on the device, a processed-only channel, and the device
+  removed while it is read (`tests/README.md`).
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.

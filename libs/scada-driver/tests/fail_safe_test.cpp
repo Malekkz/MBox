@@ -452,6 +452,40 @@ TEST(FailSafeLate, TheAttemptMovesAtEveryStateOrConditionChange) {
     EXPECT_NE(rig.table.attempt(0), sent);  // APPLIED
 }
 
+// The two changes of state that write their own record in place of the
+// STATE record move the attempt too, with that one record only (D-406): a
+// helper's answer to a write sent before is late.
+TEST(FailSafeLate, TheAttemptMovesWhenTheLevelIsNoLongerKnown) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    const std::uint32_t applied = rig.table.attempt(0);
+    rig.table.level_unknown(0, 3 * SECOND_NS);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_NE(rig.table.attempt(0), applied);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, FailSafeEvent::LEVEL_UNKNOWN);
+}
+
+TEST(FailSafeLate, TheAttemptMovesWhenAReopenAppliesTheRow) {
+    Rig rig;
+    seen_up(rig);
+    rig.step(2 * SECOND_NS, input(ControlRead::DOWN, auto_mode(), false));
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    (void)rig.records();
+    const std::uint32_t pending = rig.table.attempt(0);
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_NE(rig.table.attempt(0), pending);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, FailSafeEvent::REOPEN);
+}
+
 // The condition ends and starts again while a write of the first is out:
 // a late OK must not apply the new condition, and is journalled.
 TEST(FailSafeLate, ALateOkLeavesTheNewConditionPendingAndIsJournalled) {

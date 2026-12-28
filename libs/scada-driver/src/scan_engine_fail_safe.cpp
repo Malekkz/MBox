@@ -184,6 +184,18 @@ std::optional<RawValue> ScanEngine::last_written(
     return channel.written[channel.first_point[place.device] + output->point];
 }
 
+std::optional<OutputSeed> ScanEngine::output_seed(
+    const OutputAt& place) const noexcept {
+    const CompiledOutput* const output = output_at(place);
+    if (output == nullptr) {
+        return std::nullopt;
+    }
+    const Channel& channel = channels_[place.channel];
+    const std::size_t index = channel.first_point[place.device] + output->point;
+    return OutputSeed{.state = channel.states[index],
+                      .written = channel.written[index]};
+}
+
 const CompiledOutput* ScanEngine::fail_safe_output(
     std::uint32_t row) const noexcept {
     return row < places_.size() ? &table_->output(row) : nullptr;
@@ -346,13 +358,8 @@ SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;
         // As for the orders: each write keeps the result its line has, of a
-        // failed call too (D-411) and of the writes before a GONE (D-351);
-        // a helper channel's GONE is still a failed call that wrote nothing
-        // (107-f2).
-        if (status == HalStatus::GONE && channel.on_helper) {
-            std::fill(channel.safe_results.begin(), channel.safe_results.end(),
-                      HalWriteResult::NOT_WRITTEN);
-        }
+        // failed call too (D-411), and of the writes before a GONE (D-351),
+        // a helper's too (D-406).
     }
     count_writes(channel, status, channel.safe_writes, channel.safe_results,
                  last_sent);
