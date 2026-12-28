@@ -120,6 +120,29 @@ TEST(HandOverClassify, ActiveLowIsAlwaysReplace) {
     EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
 }
 
+// An output's `bias` defines "off" where its line is open-drain or keeps
+// its bias in output mode (SCADA's review of PR 655): REPLACE, its old
+// point named, never RECONFIGURE.
+TEST(HandOverClassify, AnOutputsBiasIsReplace) {
+    Keys next;
+    next.lamp = "line: 2, direction: output, at_start: hold, bias: pull_up";
+    const std::array<LineChange, 3> out = classify({}, next);
+    EXPECT_TRUE(is(out[2], LineChangeKind::REPLACE, 2));
+    EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
+}
+
+// The C++ review of PR 655: a line whose direction changes is REPLACE both
+// ways. The button and the lamp swap lines: line 2, the lamp's output,
+// becomes the button's input, and line 1 the lamp's output.
+TEST(HandOverClassify, ADirectionChangeIsReplaceBothWays) {
+    Keys next;
+    next.button = "line: 2, direction: input";
+    next.lamp = "line: 1, direction: output, at_start: hold";
+    const std::array<LineChange, 3> out = classify({}, next);
+    EXPECT_TRUE(is(out[0], LineChangeKind::REPLACE, 2));  // output to input
+    EXPECT_TRUE(is(out[2], LineChangeKind::REPLACE, 0));  // input to output
+}
+
 // Another line is a new line: REPLACE with no old point.
 TEST(HandOverClassify, AnotherLineIsANewLine) {
     Keys next;
@@ -359,13 +382,19 @@ int sample_of(const IoHal& hal, const CompiledChannel& channel,
 // debounce started afresh at the move would take 0 at once.
 // A channel whose debounced `button` (200 ms, a square of 1 s) is at point
 // 0, opened; `next` has it at point 1.
-void open_debounced(HandedOver& handed) {
+// With `debounce` in `next` in place of 200 ms, and the button left at
+// point 0 unless `moved`.
+void open_debounced(HandedOver& handed, std::string_view debounce = "200ms",
+                    bool moved = true) {
     Keys old_keys;
     old_keys.button =
         "line: 1, direction: input, debounce: 200ms, profile: { type: square, "
         "period: 1s }";
     Keys next_keys = old_keys;
-    next_keys.button_first = false;
+    next_keys.button =
+        "line: 1, direction: input, debounce: " + std::string(debounce) +
+        ", profile: { type: square, period: 1s }";
+    next_keys.button_first = !moved;
     handed.hal = std::make_unique<IoHal>(handed.clock);
     handed.old = std::make_unique<IoCompiled>(compiled(old_keys));
     handed.next = std::make_unique<IoCompiled>(compiled(next_keys));
@@ -376,11 +405,12 @@ void open_debounced(HandedOver& handed) {
               HalStatus::OK);
 }
 
-// `old` reconfigured to `next`, the button found SAME at its new point,
-// then `old` destroyed.
-void move_button(HandedOver& handed) {
+// `old` reconfigured to `next`, the button found `kind` at its point
+// `point` of `next`, then `old` destroyed.
+void move_button(HandedOver& handed, LineChangeKind kind = LineChangeKind::SAME,
+                 std::size_t point = 1) {
     const std::array<LineChange, 3> changes = changes_of(handed);
-    ASSERT_TRUE(is(changes[1], LineChangeKind::SAME, 0));
+    ASSERT_TRUE(is(changes.at(point), kind, 0));
     ASSERT_EQ(handed.hal->reconfigure_channel(
                   handed.old->config.channels.at(0),
                   handed.next->config.channels.at(0), changes, *handed.state),
@@ -408,6 +438,32 @@ TEST(HandOverReconfigure, AMovedInputKeepsItsDebounce) {
     EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 1), 1);
     handed.clock.now_ns = opened + 850 * NS_PER_MS;  // 250 ms since
     EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 1), 0);
+    handed.hal->close_channel(channel, *handed.state);
+}
+
+// The C++ review of PR 655: a RECONFIGURE of the debounce's duration keeps
+// the change in progress. Pending since 0.6 s, the input holds 1 under the
+// new 300 ms until 0.9 s; a debounce started afresh would take 0 at once.
+TEST(HandOverReconfigure, ANewDebounceDurationKeepsAChangePending) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    HandedOver handed;
+    const std::int64_t opened = handed.clock.now_ns;
+    open_debounced(handed, "300ms", false);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(sample_of(*handed.hal, handed.old->config.channels.at(0),
+                        *handed.state, 0),
+              1);
+    handed.clock.now_ns = opened + 600 * NS_PER_MS;  // 0 from here: pending
+    EXPECT_EQ(sample_of(*handed.hal, handed.old->config.channels.at(0),
+                        *handed.state, 0),
+              1);
+    move_button(handed, LineChangeKind::RECONFIGURE, 0);
+    ASSERT_FALSE(HasFatalFailure());
+    const CompiledChannel& channel = handed.next->config.channels.at(0);
+    handed.clock.now_ns = opened + 850 * NS_PER_MS;  // 250 ms: under 300
+    EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 0), 1);
+    handed.clock.now_ns = opened + 950 * NS_PER_MS;  // 350 ms since
+    EXPECT_EQ(sample_of(*handed.hal, channel, *handed.state, 0), 0);
     handed.hal->close_channel(channel, *handed.state);
 }
 

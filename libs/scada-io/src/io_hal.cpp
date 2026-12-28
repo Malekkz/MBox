@@ -673,7 +673,9 @@ HalStatus IoHal::reconfigure_channel(
         return HalStatus::FAILED;
     }
     try {
-        // Built aside, so that `state` is left as it was on any FAILED.
+        // Built aside: a FAILED before the placements leaves `state` as it
+        // was. A placement the shared state refuses may follow others it
+        // took, so on that FAILED the levels are not known (DI 13.5).
         SimulatorChannel fresh;
         fresh.shared = lines->shared;
         fresh.shared_channel = lines->shared_channel;
@@ -690,9 +692,14 @@ HalStatus IoHal::reconfigure_channel(
                 continue;
             }
             fresh.levels[index] = lines->levels[change.old_point];
-            if (change.kind == driver::LineChangeKind::SAME &&
-                change.old_point < lines->debounce.size()) {
-                fresh.debounce[index] = lines->debounce[change.old_point];
+            if (change.old_point < lines->debounce.size()) {
+                // SAME: as it was; RECONFIGURE: its state, the stable level
+                // and a change pending, with the new duration.
+                const LineDebounce& was = lines->debounce[change.old_point];
+                fresh.debounce[index] =
+                    change.kind == driver::LineChangeKind::SAME
+                        ? was
+                        : was.with_period(fresh.debounce[index].period_ns());
             }
         }
         if (!place_replaced(next, changes, fresh, *clock_)) {
