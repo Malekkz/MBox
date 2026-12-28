@@ -3303,6 +3303,9 @@ TEST_F(IoOutputChange, AKeptOutputIsNotMovedWhateverItsAtStart) {
     ASSERT_TRUE(reads_now_once_open("d1.button"));
     // Handed over: the simulator reports no write of the line.
     EXPECT_TRUE(taken_since().empty());
+    // HANDED, not a REOPEN: no `reopen` record, since nothing set the line
+    // (#640's rule is a REOPEN's; D-404).
+    EXPECT_FALSE(has(driver().err(), R"(EVENT="reopen")")) << driver().err();
     // The placement of the state handed over is asked again (D-404): one
     // record per generation.
     EXPECT_EQ(
