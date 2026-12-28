@@ -22,6 +22,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>

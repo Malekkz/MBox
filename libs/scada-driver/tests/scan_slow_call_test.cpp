@@ -7,7 +7,6 @@
 #include "channel_thread.h"
 #include "command_link.h"
 #include "compile_fixture.h"
-#include "fail_safe.h"
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -16,11 +15,14 @@
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "scan_runner.h"
+#include "sim_transport.h"
+#include "tag_writer.h"
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
@@ -285,16 +287,8 @@ class SlowCallRunnerTest : public ::testing::Test {
 protected:
     // Started; `assumed`: the tests' assumption of realtime (D-410).
     void start(bool assumed) {
-        Result<Logger> logger = Logger::create(
-            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
-        ASSERT_TRUE(logger.ok());
-        logger_ = std::make_unique<Logger>(std::move(logger).value());
-        // One queue per producer: the main thread's and the scan's.
-        Result<std::shared_ptr<LogQueue>> main_made = logger_->make_queue(16);
-        Result<std::shared_ptr<LogQueue>> scan_made = logger_->make_queue(16);
-        ASSERT_TRUE(main_made.ok() && scan_made.ok());
-        main_queue_ = main_made.value();
-        scan_queue_ = scan_made.value();
+        make_logger();
+        ASSERT_FALSE(HasFatalFailure());
         compiled_ = compile_with(hal_, tree());
         ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
         lines_hal_.placement.reason = PlacementReason::AUTO_PLATFORM;
@@ -311,6 +305,19 @@ protected:
         scan().begin(one_channel_begin());
         ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
         ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
+    }
+
+    void make_logger() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        // One queue per producer: the main thread's and the scan's.
+        Result<std::shared_ptr<LogQueue>> main_made = logger_->make_queue(16);
+        Result<std::shared_ptr<LogQueue>> scan_made = logger_->make_queue(16);
+        ASSERT_TRUE(main_made.ok() && scan_made.ok());
+        main_queue_ = main_made.value();
+        scan_queue_ = scan_made.value();
     }
 
     void TearDown() override {

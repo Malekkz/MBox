@@ -225,6 +225,10 @@ private:
         if (arg == "--wrong-kind-point") {
             return optional_count(options_.wrong_kind_point, MAX_COUNT);
         }
+        if (arg == "--assume-realtime") {
+            options_.settings.assume_realtime_for_tests = true;
+            return true;
+        }
         return std::nullopt;
     }
 
@@ -303,10 +307,6 @@ private:
         }
         if (arg == "--helper") {
             options_.helper = true;
-            return true;
-        }
-        if (arg == "--assume-realtime") {
-            settings.assume_realtime_for_tests = true;
             return true;
         }
         if (arg == "--failing-warning-ms") {

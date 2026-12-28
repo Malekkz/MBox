@@ -464,9 +464,6 @@ private:
         // on the scan thread, oldest first, and how many of them are set.
         std::array<std::uint64_t, SLOW_CALLS_TO_MOVE> slow_at{};
         std::size_t slow_seen = 0;
-        // Its placement may move (not an explicit `every_cycle`), read from
-        // the slot at the take-over.
-        bool movable = false;
         Counters* counters = nullptr;
         // The orders (D-265): the first point of each device by its index
         // within the channel, the orders taken and not yet ended in the
@@ -496,6 +493,9 @@ private:
         // (13.1; D-359), cleared when its result is taken.
         std::int64_t stall_after_ns = 0;
         bool stalled = false;
+        // Its placement may move (not an explicit `every_cycle`), read from
+        // the slot at the take-over (13.1; D-410).
+        bool movable = false;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
