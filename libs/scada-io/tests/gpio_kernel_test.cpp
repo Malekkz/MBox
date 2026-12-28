@@ -153,6 +153,21 @@ TEST_F(ChipPlacement, NoBusAboveIsUnknown) {
     EXPECT_EQ(bus("gpiochip7"), Bus::UNKNOWN);
 }
 
+// A chip whose device is not under `devices` is not placed, whatever the
+// directories above it say: the walk does not go on up to `/`.
+TEST_F(ChipPlacement, AChipOutsideTheDevicesDirectoryIsUnknown) {
+    const fs::path outside = root() / "elsewhere" / "soc";
+    fs::create_directories(outside / "gpiochip11");
+    fs::create_directory_symlink(root() / "bus" / "platform",
+                                 outside / "subsystem");
+    fs::create_directory_symlink(root() / "bus" / "gpio",
+                                 outside / "gpiochip11" / "subsystem");
+    const fs::path link = root() / "bus" / "gpio" / "devices" / "gpiochip11";
+    fs::create_directory_symlink(
+        fs::relative(outside / "gpiochip11", link.parent_path()), link);
+    EXPECT_EQ(bus("gpiochip11"), Bus::UNKNOWN);
+}
+
 // No link for the chip, a link that leads nowhere, and a name that is not
 // a chip's: not known.
 TEST_F(ChipPlacement, WhatCannotBeFollowedIsUnknown) {

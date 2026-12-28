@@ -192,6 +192,12 @@ Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
         if (error) {
             return Bus::UNKNOWN;
         }
+        // A device outside `devices` is none the walk can place: what lies
+        // above it up to `/` says nothing of a bus.
+        const std::filesystem::path under = device.lexically_relative(root);
+        if (under.empty() || *under.begin() == ".." || under == ".") {
+            return Bus::UNKNOWN;
+        }
         bool platform = false;
         // The chip's own device is on the `gpio` bus: the walk starts above.
         for (std::filesystem::path above = device.parent_path();

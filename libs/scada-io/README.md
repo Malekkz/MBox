@@ -95,7 +95,8 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     it. A chip whose every device above with a bus is on the `platform` bus
     is memory-mapped; one with a device on another bus (an I2C, SPI or USB
     expander, or a multi-function device on such a bus) sits off the
-    platform, and so does one whose bus cannot be read. Then:
+    platform, and so does one whose bus cannot be read or whose device is
+    not under `/sys/devices`. Then:
     - `scan: auto` runs a memory-mapped chip on the scan thread and any
       other chip on a helper thread (`io-channel-placement` WHY
       `auto_platform` or `auto_off_platform`);
