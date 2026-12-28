@@ -876,7 +876,7 @@ protected:
         ASSERT_FALSE(HasFatalFailure());
         compiled_ = compile_with(hal_, tree());
         ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
-        next_ = compile_with(hal_, tree());
+        next_ = compile_with(hal_, next_tree());
         ASSERT_TRUE(next_.status.ok()) << next_.errors;
         start();
         ASSERT_FALSE(HasFatalFailure());
@@ -906,6 +906,51 @@ protected:
         (void)runner_.close_all();
         kept_.end();
         runner_.release();
+        if (next_thread_ != nullptr) {
+            next_thread_->request_stop();
+            EXPECT_TRUE(
+                eventually([&] { return next_thread_->join_if_returned(); }));
+            (void)next_runner_.close_all();
+            next_runner_.release();
+        }
+    }
+
+    // The next generation's tree: the horn has no safe value, so a reopen
+    // requests it as it is (D-351).
+    static std::string next_tree() {
+        std::string made = tree();
+        const std::string safe = "name: horn_cmd, area: a, safe_state: off, ";
+        made.replace(made.find(safe), safe.size(),
+                     "name: horn_cmd, area: a, safe_state: hold, ");
+        return made;
+    }
+
+    // The next generation (D-355): its runner opens the channel, as the
+    // kept lines name it, and its scan takes the state over and reads.
+    void run_next_generation() {
+        next_thread_ = next_runner_.make_writer(nullptr, std::nullopt, clock_,
+                                                &scada_tag_write);
+        ASSERT_TRUE(next_thread_->start().ok());
+        ASSERT_TRUE(next_runner_
+                        .assign(*next_thread_, next_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        for (const std::size_t index : kept_.reopens()) {
+            next_runner_.reopen_next(index);
+        }
+        auto& scan = dynamic_cast<detail::ScanThread&>(*next_thread_);
+        scan.begin(one_channel_begin());
+        (void)next_runner_.poll(clock_.monotonic_ns());
+        ASSERT_TRUE(eventually([&] { return scan.counts(0).reads > 0; }));
+        // The main thread logs the outputs reopened as they were.
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns());
+            return count_with(logged(), "io-output-level-uncertain") > 0;
+        }));
+    }
+    [[nodiscard]] std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
     }
 
     // Handed over to `next_`, the channel is a REOPEN and no output of it
@@ -960,6 +1005,8 @@ protected:
     detail::ScanRunner runner_{hal_, SECOND_NS / 1'000, nullptr};
     detail::KeptLines kept_{hal_, clock_, nullptr};
     HalCompiled next_;
+    detail::ScanRunner next_runner_{hal_, SECOND_NS / 1'000, nullptr};
+    std::unique_ptr<detail::ChannelThread> next_thread_;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 
 private:
@@ -1020,6 +1067,7 @@ TEST_F(ScanRunnerKeep, AGoneTheScanNeverTookIsHeldGoneAndReopened) {
 // A GONE the scan took gives the state back before the join: the channel is
 // held gone with no state (the opener closes it), and reopened too.
 TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
+    lines_hal_.lines[LAMP_LINE].level = true;
     lines_hal_.gone.store(true);
     ASSERT_TRUE(eventually([&] { return scan().counts(0).gone == 1U; }));
     join_scan();
@@ -1029,6 +1077,27 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
     EXPECT_EQ(lines_hal_.closes, 0U);  // not the kept lines' to close
     (void)runner_.close_all();
     EXPECT_EQ(lines_hal_.closes, 1U);
+    // Opened under the next configuration as a REOPEN, and taken over as one
+    // (the SCADA review of PR 654).
+    run_next_generation();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    EXPECT_FALSE(
+        lines_hal_.lines[LAMP_LINE].level);  // opened at its safe value
+    const std::vector<std::string> lines = logged();
+    // The horn, with no safe value, was requested as it was: uncertain,
+    // once; the lamp, opened at its safe value, is not.
+    EXPECT_EQ(count_with(lines,
+                         "io-output-level-uncertain|CHANNEL=c1|"
+                         "OUTPUT=horn_cmd"),
+              1U);
+    EXPECT_EQ(count_with(lines, "OUTPUT=lamp_cmd|EPISODES"), 0U);
+    // No `reopen` record as D-351 stands: no row of a new generation is
+    // PENDING at the safe value (FailSafeTable::reopened). #640 gives every
+    // output a REOPEN sets to its safe value one; this line then expects
+    // one for the lamp.
+    EXPECT_EQ(count_with(lines, "EVENT=reopen"), 0U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
