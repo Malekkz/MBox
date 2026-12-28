@@ -86,6 +86,9 @@ std::string tree() {
 // read. Each slow read takes SLOW_NS on the test's clock.
 class ScanMoveTest : public ::testing::Test {
 protected:
+    // The channel has the mailbox the opener gives every channel.
+    [[nodiscard]] virtual bool mailboxed() const { return true; }
+
     void SetUp() override {
         HalCompiled compiled = compile_with(hal_, tree());
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
@@ -100,14 +103,14 @@ protected:
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &slot_,
-                        .mailbox = &mailbox_,
+                        .mailbox = mailboxed() ? &mailbox_ : nullptr,
                         .tags = &tags_,
                         .link = &link_,
                         .host = &host_}};
-        auto made =
-            ScanEngine::create(hal_, channels, clock_,
-                               detail::FailSafeSettings{.grace_ns = GRACE_NS,
-                                                        .journal_capacity = 64});
+        auto made = ScanEngine::create(
+            hal_, channels, clock_,
+            detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                     .journal_capacity = 64});
         ASSERT_TRUE(made.ok());
         engine_ = std::move(made).value();
         engine_->arm_slow_rule(true);
@@ -342,13 +345,13 @@ TEST_F(ScanMoveTest, AFailSafeWriteDueWhileMovingGoesAtTheFirstExchangeOnce) {
                                                FailSafeEvent::FIRST_WRITE;
                                     }),
               1);
-    EXPECT_EQ(std::ranges::count_if(
-                  records,
-                  [](const FailSafeRecord& record) {
-                      return record.event == FailSafeEvent::STATE &&
-                             record.to == FailSafeState::APPLIED;
-                  }),
-              1);
+    EXPECT_EQ(
+        std::ranges::count_if(records,
+                              [](const FailSafeRecord& record) {
+                                  return record.event == FailSafeEvent::STATE &&
+                                         record.to == FailSafeState::APPLIED;
+                              }),
+        1);
 }
 
 // The stop asked while MOVING: the scan writes nothing itself, and the
@@ -381,6 +384,23 @@ TEST_F(ScanMoveTest, WithNoHelperTheChannelStaysAndNeverMovesAgain) {
     EXPECT_EQ(slot_.status(), OpenStatus::OPEN);
     EXPECT_FALSE(counts().slow_rule_armed);
     EXPECT_FALSE(mailbox_.in_flight());
+}
+
+// A channel with no mailbox has no way to a helper: the scan never marks
+// it MOVING, and keeps calling the HAL itself (D-410). Only a test builds
+// one; the opener gives every channel a mailbox.
+class ScanNoMailboxMoveTest : public ScanMoveTest {
+protected:
+    [[nodiscard]] bool mailboxed() const override { return false; }
+};
+
+TEST_F(ScanNoMailboxMoveTest, AChannelWithNoMailboxNeverMoves) {
+    slow_scans(5);
+    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_EQ(slot_.status(), OpenStatus::OPEN);
+    const std::uint64_t reads = counts().reads;
+    scan();
+    EXPECT_EQ(counts().reads, reads + 1);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

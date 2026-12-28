@@ -338,11 +338,13 @@ protected:
         runner_.release();
         thread_.reset();
     }
-    // Polled until `part` was logged `count` times.
+    // Polled until `part` was logged `count` times; with `open` false, as
+    // a stop polls, opening nothing.
     [[nodiscard]] bool polled_until_logged(std::string_view part,
-                                           std::size_t count) {
+                                           std::size_t count,
+                                           bool open = true) {
         return eventually([&] {
-            (void)runner_.poll(clock_.monotonic_ns());
+            (void)runner_.poll(clock_.monotonic_ns(), open);
             return count_with(logged(), part) >= count;
         });
     }
@@ -459,8 +461,9 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     ASSERT_TRUE(slow_reads(3));
     ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
     const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"
-                                "SLOW_CALLS=3|CYCLES="),
+    EXPECT_EQ(count_with(lines,
+                         "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"
+                         "SLOW_CALLS=3|CYCLES="),
               1U);
     const auto moved = std::ranges::find_if(lines, [](const std::string& line) {
         return line.find("MESSAGE_ID=io-channel-moved") != std::string::npos;
@@ -474,6 +477,15 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     }));
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-channel-moved"), 1U);
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
+}
+
+// A poll that opens nothing, as the stop's and a channel end's, still
+// takes the move (D-410): the bound holds through them.
+TEST_F(SlowCallRunnerTest, APollThatOpensNothingStillTakesTheMove) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    EXPECT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1, false));
 }
 
 // The move lasts until the process restarts (D-410, Q2's fourth
@@ -490,8 +502,9 @@ TEST_F(SlowCallRunnerTest, AMovedChannelStaysOnAHelperInTheNextGeneration) {
     launch(true);
     ASSERT_FALSE(HasFatalFailure());
     const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
-                                "PLACEMENT=helper|WHY=moved|"),
+    EXPECT_EQ(count_with(lines,
+                         "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                         "PLACEMENT=helper|WHY=moved|"),
               1U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-helper-started"), 2U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
@@ -508,14 +521,14 @@ TEST_F(SlowCallRunnerTest, AChannelMovingAtItsGenerationsEndIsMovedByTheNext) {
     end_generation();  // no poll since: the slot is MOVING
     ASSERT_FALSE(HasFatalFailure());
     std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"),
-              1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"), 1U);
     EXPECT_EQ(count_with(lines, "|THREAD=none"), 1U);
     launch(true);
     ASSERT_FALSE(HasFatalFailure());
     lines = logged();
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
-                                "PLACEMENT=helper|WHY=moved|"),
+    EXPECT_EQ(count_with(lines,
+                         "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                         "PLACEMENT=helper|WHY=moved|"),
               1U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
 }
@@ -545,8 +558,8 @@ TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     StepClock clock;
     Lines logged;
-    Result<Logger> logger = Logger::create(
-        std::make_unique<LinesSink>(logged), {.component = "unit-test"});
+    Result<Logger> logger = Logger::create(std::make_unique<LinesSink>(logged),
+                                           {.component = "unit-test"});
     ASSERT_TRUE(logger.ok());
     Result<std::shared_ptr<LogQueue>> queue = logger.value().make_queue(8);
     ASSERT_TRUE(queue.ok());
@@ -560,11 +573,20 @@ TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
     EXPECT_EQ(helpers.given, 1U);
     EXPECT_TRUE(opener.slot(0).on_helper());
     EXPECT_FALSE(opener.slot(0).movable());
+    // Opened again, by `auto` this time: still a helper's, not movable.
+    lines.placement.reason = PlacementReason::AUTO_PLATFORM;
+    opener.slot(0).give_back();
+    (void)opener.poll(clock.monotonic_ns());
+    clock.advance(compiled.config.channels.at(0).connection.reconnect_max_ns);
+    (void)opener.poll(clock.monotonic_ns());
+    EXPECT_EQ(helpers.given, 2U);
+    EXPECT_TRUE(opener.slot(0).on_helper());
+    EXPECT_FALSE(opener.slot(0).movable());
     ASSERT_TRUE(logger.value().flush(WAIT).ok());
     EXPECT_EQ(count_with(logged.snapshot(),
                          "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
                          "PLACEMENT=helper|WHY=moved|"),
-              1U);
+              2U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
