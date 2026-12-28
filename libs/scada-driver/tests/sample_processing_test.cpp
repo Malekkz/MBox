@@ -1971,6 +1971,110 @@ TEST(SampleProcessing, ASampleWithoutAValidValueGivesNoRuleValue) {
     EXPECT_TRUE(marked.value(4, 2 * SECOND).rule_valid);
 }
 
+// --- An analog rule: clamp, then filter (DI 5.1 step 4; D-412) ---------
+// The arithmetic is pinned by the golden vectors; these are the state's
+// rules the vectors cannot express.
+
+// A float raw point with an analog rule: `filter_ns` 3 s, so a sample one
+// second after the last takes a quarter of the step; clamped to [0, 100].
+PointRules analog_rules(AnalogRule rule = AnalogRule{.filter_ns = 3 * SECOND,
+                                                     .clamp = true,
+                                                     .min = 0,
+                                                     .max = 100}) {
+    PointRules rules;
+    rules.raw_kind = RawKind::FLOAT;
+    rules.tag_type = TagType::FLOAT64;
+    rules.max_age_ns = MAX_AGE_S * SECOND;
+    rules.analog = rule;
+    return rules;
+}
+
+ProcessedSample analog(Point& point, double value, std::int64_t mono_ns) {
+    return point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float64(value)},
+        mono_ns);
+}
+
+TEST(SampleProcessing, AnAnalogRuleIsOnlyForAFloatTagWithValidBounds) {
+    EXPECT_TRUE(validate_point_rules(analog_rules()).ok());
+    // [x, x] is a clamp.
+    EXPECT_TRUE(validate_point_rules(
+                    analog_rules({.clamp = true, .min = 100, .max = 100}))
+                    .ok());
+    PointRules on_int = analog_rules();
+    on_int.tag_type = TagType::INT64;
+    for (const PointRules& rules :
+         {on_int, analog_rules({.filter_ns = -1}),
+          analog_rules({.clamp = true, .min = 101, .max = 100}),
+          analog_rules({.clamp = true,
+                        .min = 0,
+                        .max = std::numeric_limits<double>::infinity()})}) {
+        EXPECT_FALSE(validate_point_rules(rules).ok());
+        Point point(rules);
+        const ProcessedSample out = analog(point, 50, SECOND);
+        EXPECT_EQ(out.tag.quality, Quality::BAD);
+        EXPECT_TRUE(has(out.tag.flags, QualityFlag::OUT_OF_RANGE));
+    }
+}
+
+// A clamped sample is UNCERTAIN, and still taken by the filter: the next
+// step starts from the bound.
+TEST(SampleProcessing, AClampedSampleIsUncertainAndFiltered) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    const ProcessedSample clamped = analog(point, 1000, 2 * SECOND);
+    EXPECT_EQ(clamped.tag.quality, Quality::UNCERTAIN);
+    EXPECT_TRUE(has(clamped.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_EQ(clamped.tag.value.f, 25.0);
+    // Its value is what the point's rules on other points read (5.5).
+    EXPECT_TRUE(clamped.rule_valid);
+    EXPECT_EQ(clamped.rule_value.f, 25.0);
+    const ProcessedSample inside = analog(point, 100, 3 * SECOND);
+    EXPECT_EQ(inside.tag.quality, Quality::GOOD);
+    EXPECT_FALSE(has(inside.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_EQ(inside.tag.value.f, 43.75);  // 25 + 75 / 4
+}
+
+// A sample at the time of the one the filter took leaves the output; the
+// next step counts from the time taken.
+TEST(SampleProcessing, ASampleAtTheSameTimeLeavesTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    EXPECT_EQ(analog(point, 100, SECOND).tag.value.f, 0.0);
+    EXPECT_EQ(analog(point, 100, 2 * SECOND).tag.value.f, 25.0);
+}
+
+// A reopen (reset_point_state, DI 13.5) and a BAD sample (here COMM_FAIL)
+// unseed the filter: the next valid sample is its value.
+TEST(SampleProcessing, AResetOrABadSampleSeedsTheFilterAgain) {
+    Point reopened(analog_rules());
+    (void)analog(reopened, 0, SECOND);
+    reopened.reset(2 * SECOND);
+    EXPECT_EQ(analog(reopened, 100, 3 * SECOND).tag.value.f, 100.0);
+
+    Point failed(analog_rules());
+    (void)analog(failed, 0, SECOND);
+    const ProcessedSample bad =
+        failed.feed(RawSample{.outcome = Outcome::COMM_FAIL}, 2 * SECOND);
+    EXPECT_EQ(bad.tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(failed, 100, 3 * SECOND).tag.value.f, 100.0);
+}
+
+// A DEVICE_INVALID answer holds the last valid value (D-131): it neither
+// feeds the filter nor unseeds it, so the next step counts from the value
+// and time taken before it, 0 + 100 * 2 / 5.
+TEST(SampleProcessing, AHeldValueNeitherFeedsNorUnseedsTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    const ProcessedSample held =
+        point.feed(RawSample{.outcome = Outcome::DEVICE_INVALID,
+                             .mark = {.quality = Quality::UNCERTAIN}},
+                   2 * SECOND);
+    EXPECT_EQ(held.tag.quality, Quality::UNCERTAIN);
+    EXPECT_TRUE(has(held.tag.flags, QualityFlag::STALE));
+    EXPECT_EQ(analog(point, 100, 3 * SECOND).tag.value.f, 40.0);
+}
+
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 
 }  // namespace

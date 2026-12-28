@@ -276,6 +276,9 @@ struct Work {
     TagValue unheld{};
     std::int64_t source_time_ns = 0;
     std::uint16_t time_flags = 0;
+    // An analog rule conditioned the new value (D-412): the filter takes it
+    // once the sample's quality is known.
+    bool analog_taken = false;
 };
 
 // An UNCERTAIN companion makes what is read from it at most UNCERTAIN, with
@@ -775,6 +778,69 @@ bool compute_value(Work& work) noexcept {
     return !rules.counter.has_value() || apply_counter(work, *rules.counter);
 }
 
+// Step 4's conditioning of an analog input (DI 5.1; D-412): the scaled
+// value clamped to `[min, max]`, UNCERTAIN with OUT_OF_RANGE while this
+// sample is clamped, then filtered by backward Euler from the filter's
+// state, y = y' + (x - y') * dt / (tau + dt), with dt the time since the
+// sample the filter last took. The first sample after the filter is
+// unseeded is its value. A sample at the same or an earlier time leaves
+// the output as it was. The output is bounded again, with no flag, so that
+// rounding never puts it outside `[min, max]`. False, BAD with OVERFLOW,
+// when the output is not finite. The state is taken by `take_analog`.
+SCADA_RT bool condition_analog(Work& work, const AnalogRule& rule) noexcept {
+    const PointState& state = *work.state;
+    double value = work.value.f;
+    if (rule.clamp && (value < rule.min || value > rule.max)) {
+        value = value < rule.min ? rule.min : rule.max;
+        work.mark = worse(
+            work.mark, QualityMark{.quality = Quality::UNCERTAIN,
+                                   .flags = flag(QualityFlag::OUT_OF_RANGE)});
+    }
+    if (rule.filter_ns > 0 && state.filter_seeded) {
+        const std::int64_t step_ns =
+            work.times->receive_mono_ns - state.filter_mono_ns;
+        if (step_ns <= 0) {
+            value = state.filter_value;
+        } else {
+            const auto step = static_cast<double>(step_ns);
+            const auto tau = static_cast<double>(rule.filter_ns);
+            value = state.filter_value +
+                    ((value - state.filter_value) * (step / (tau + step)));
+        }
+    }
+    if (!std::isfinite(value)) {
+        work.mark = worse(work.mark, bad(flag(QualityFlag::OVERFLOW)));
+        return false;
+    }
+    if (rule.clamp) {
+        value = std::clamp(value, rule.min, rule.max);
+    }
+    work.value = float64_value(value);
+    work.analog_taken = true;
+    return true;
+}
+
+// The filter's state after a sample (D-412): a BAD sample unseeds it, so
+// that the next valid one seeds it again; a value conditioned and not BAD
+// is taken; a held value (a `keep_last` marker, a DEVICE_INVALID answer, a
+// substitute) is neither, and leaves it as it was.
+SCADA_RT void take_analog(const Work& work) noexcept {
+    PointState& state = *work.state;
+    if (work.mark.quality == Quality::BAD) {
+        state.filter_seeded = false;
+        return;
+    }
+    if (!work.analog_taken) {
+        return;
+    }
+    const std::int64_t now = work.times->receive_mono_ns;
+    if (!state.filter_seeded || now > state.filter_mono_ns) {
+        state.filter_mono_ns = now;
+    }
+    state.filter_value = work.value.f;
+    state.filter_seeded = true;
+}
+
 // The bits of the word (CS 5.4), from the one read.
 bool take_bits(Work& work) noexcept {
     const PointRules& rules = *work.rules;
@@ -814,6 +880,10 @@ void process_value(Work& work) noexcept {
     work.confirmed = true;
     apply_raw_range(work);
     if (!compute_value(work) || !take_bits(work)) {
+        return;
+    }
+    if (work.rules->analog.has_value() &&
+        !condition_analog(work, *work.rules->analog)) {
         return;
     }
     work.new_value = true;
@@ -912,6 +982,9 @@ void reset_point_state(PointState& state, TagType type,
     state.counter_held = zero_value(type);
     state.bit_values = 0;
     state.substituted = false;
+    state.filter_seeded = false;
+    state.filter_value = 0.0;
+    state.filter_mono_ns = 0;
     state.text.clear();
 }
 
@@ -978,6 +1051,9 @@ void process_sample(const PointRules& rules, PointState& state,
     }
 
     track_absent(sample.outcome, state, out.counts);
+    if (rules.analog.has_value()) {
+        take_analog(work);
+    }
 
     if (sample.outcome == Outcome::VALUE && !refused) {
         sample_time(work);

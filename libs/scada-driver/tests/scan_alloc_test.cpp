@@ -223,6 +223,33 @@ std::string scanned_tree() {
            "target: d1.lamp, no_feedback: true }\n";
 }
 
+// The analog point of `analog_tree`: its line, and the values its line
+// takes, from -50 to 199 against a clamp of [0, 100].
+constexpr std::size_t ANALOG_LINE = 9;
+constexpr std::uint64_t ANALOG_SPAN = 250;
+constexpr double ANALOG_BELOW = 50.0;
+
+// Whether d2's point compiled with its analog rule.
+bool has_analog_rule(const HalCompiled& compiled) {
+    return compiled.config.channels.at(0)
+        .devices.at(1)
+        .points.at(0)
+        .rules.analog.has_value();
+}
+
+// `scanned_tree` with an analog input on d2, filtered and clamped (D-412).
+std::string analog_tree() {
+    return one_device(
+               "          - { name: button, max_age: 10ms, address: { line: 3, "
+               "direction: input } }\n") +
+           "      - name: d2\n"
+           "        unit_id: 2\n"
+           "        points:\n"
+           "          - { name: level, max_age: 10ms, address: { line: 9, "
+           "direction: input, analog: true, filter_ms: 50, clamp_min: 0, "
+           "clamp_max: 100 } }\n";
+}
+
 // What each read of the 10,000 cycles does: it moves the clock; every
 // `fail_every`th read fails (7 by default: the devices are DEMOTED at the
 // first and never get the RECOVERY_CYCLES OK reads they need to return),
@@ -243,6 +270,9 @@ public:
         ++reads_;
         lines_->lines[3].level = (reads_ % 2) == 0;
         lines_->lines[7].level = (reads_ % 3) == 0;
+        // An analog point's value, below, inside and above its clamp.
+        lines_->lines[ANALOG_LINE].value =
+            static_cast<double>(reads_ % ANALOG_SPAN) - ANALOG_BELOW;
         if (reads_ % fail_every_ == 0 || (reads_ >= 3'000 && reads_ < 3'100)) {
             lines_->failing_reads = 1;
         }
@@ -476,6 +506,40 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_EQ(counted, 0U);
     EXPECT_EQ(worker.progress(), CYCLES);
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
+}
+
+// The same with an analog point, filtered and clamped (D-412): its value
+// moves each read, below, inside and above the clamp, and every 13th read
+// fails, so the filter is seeded, taken, unseeded by the BAD sample and
+// seeded again inside the count.
+TEST(ScanAllocation, TenThousandCyclesOfAFilteredPointAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, analog_tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    ASSERT_TRUE(has_analog_rule(compiled));
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = state.get(),
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    constexpr std::uint64_t FAIL_EVERY = 13;
+    lines.before_read = ReadPattern(lines, clock, worker, FAIL_EVERY);
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    EXPECT_GT(engine->counts(0).read_failures, 700U);
 }
 
 // The allocations of `worker`'s run on a counted thread, with the system

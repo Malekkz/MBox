@@ -39,6 +39,7 @@ struct TestLines {
     struct Line {
         bool output = false;
         bool level = false;
+        double value = 0.0;  // an analog point's raw value (D-412)
         bool requested = false;
         std::uint32_t writes = 0;       // write_outputs that set it
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
@@ -143,6 +144,9 @@ struct TestLines {
 struct TestHalPoint final : ProtocolData {
     std::uint32_t line = 0;
     bool output = false;
+    // `analog: true`: a float input that reads the line's `value`, with an
+    // analog rule from `filter_ms`, `clamp_min` and `clamp_max` (D-412).
+    bool analog = false;
 };
 
 class TestHal final : public Hal {
