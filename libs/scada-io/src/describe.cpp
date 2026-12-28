@@ -8,6 +8,7 @@
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
@@ -655,30 +656,6 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
-// `filter` and `clamp` of an analog input: compiled, and applied by neither
-// backend's decode yet, so a tree that sets one would run without it.
-// Refused (CF-670, D-405) rather than accepted and ignored; `filter: 0ms`,
-// the default, changes nothing and stays accepted. A bad value is CF-641
-// alone (`read_analog`), so it gets no second code here.
-void refuse_not_applied(Describer& describer, NodeId address,
-                        const PointBinding& point, std::string_view name) {
-    if (point.digital) {
-        return;
-    }
-    if (const std::optional<NodeId> filter = describer.child(address, "filter");
-        filter && point.filter_ns != 0) {
-        describer.refuse(CF_NOT_APPLIED, *filter,
-                         "point " + std::string(name) +
-                             ": filter is not applied in this version");
-    }
-    if (const std::optional<NodeId> clamp = describer.child(address, "clamp");
-        clamp && point.clamp_min.has_value()) {
-        describer.refuse(CF_NOT_APPLIED, *clamp,
-                         "point " + std::string(name) +
-                             ": clamp is not applied in this version");
-    }
-}
-
 // `invert: true` at `node` (a point, or one of its `bits`): CF-672 at the
 // key, with `name` in the message.
 void refuse_inverted(Describer& describer, NodeId node, std::string_view name) {
@@ -717,6 +694,23 @@ void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
     }
 }
 
+// `filter` and `clamp` of an analog input (B.2): the framework's analog
+// rule, which clamps the scaled value and then filters it (DI 5.1 step 4;
+// D-412). None when the point sets neither, so that it is processed as
+// before; `filter: 0ms` is no filter.
+void analog_rule(const PointBinding& point, driver::PointRules& rules) {
+    if (point.filter_ns == 0 && !point.clamp_min.has_value()) {
+        return;
+    }
+    driver::AnalogRule rule{.filter_ns = point.filter_ns};
+    if (point.clamp_min.has_value() && point.clamp_max.has_value()) {
+        rule.clamp = true;
+        rule.min = *point.clamp_min;
+        rule.max = *point.clamp_max;
+    }
+    rules.analog = rule;
+}
+
 // One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
                     std::string_view channel_name, CompiledPoint& out) {
@@ -730,7 +724,6 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     if (!read_place(describer, *address, backend, *binding)) {
         return;
     }
-    refuse_not_applied(describer, *address, *binding, out.name);
     if (backend == Backend::GPIO && too_long_for_gpio(binding->line_name)) {
         describer.refuse(CF_NAME_TOO_LONG,
                          describer.child(*address, "line").value_or(*address),
@@ -766,6 +759,7 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     } else {
         out.rules.raw_kind = driver::RawKind::FLOAT;
         out.rules.raw_width = ANALOG_WIDTH;
+        analog_rule(*binding, out.rules);
     }
     out.protocol = std::move(binding);
 }

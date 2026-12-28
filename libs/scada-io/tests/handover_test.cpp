@@ -121,6 +121,24 @@ TEST(HandOverClassify, ActiveLowIsAlwaysReplace) {
     EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
 }
 
+// An analog input's `filter` or `clamp` changed: RECONFIGURE, its old
+// point named, never SAME, so that its filter state is not carried as if
+// nothing had changed (D-412's carry-over rule for 107-d2d).
+TEST(HandOverClassify, AFilterOrClampChangeIsNotSame) {
+    for (const char* level :
+         {"channel: level, filter: 2s", "channel: level, clamp: [0, 100]"}) {
+        SCOPED_TRACE(level);
+        Keys next;
+        next.level = level;
+        const std::array<LineChange, 3> out = classify({}, next);
+        EXPECT_TRUE(is(out[1], LineChangeKind::RECONFIGURE, 1));
+        EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
+        Keys same = next;
+        const std::array<LineChange, 3> unchanged = classify(next, same);
+        EXPECT_TRUE(is(unchanged[1], LineChangeKind::SAME, 1));
+    }
+}
+
 // An output's `bias` defines "off" where its line is open-drain or keeps
 // its bias in output mode (SCADA's review of PR 655): REPLACE, its old
 // point named, never RECONFIGURE.
