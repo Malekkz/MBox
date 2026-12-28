@@ -1680,7 +1680,7 @@ TEST_F(ScanGoneOutputTest, AReopenTakenOverAfterTheEndHasItsRecords) {
     ASSERT_EQ(engine_->counts(0).gone, 1U);
     (void)journal(*engine_);
     reopen();
-    const detail::ChannelEnd every{.every = true, .gone = {}};
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
     engine_->request_channel_end(every);
     engine_->scan();
     const std::vector<detail::FailSafeRecord> records = journal(*engine_);
