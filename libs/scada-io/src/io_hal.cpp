@@ -415,11 +415,16 @@ IoHal::IoHal(const driver::Clock& clock, Logger* logger, sim::SimWriter writer,
 #endif
 }
 
+IoHal::IoHal(const driver::Clock& clock, CheckMode /*check*/) noexcept
+    : IoHal(clock, nullptr) {
+    checking_ = true;
+}
+
 Status IoHal::describe_channels(const driver::DriverConfig& config,
                                 driver::CompiledConfig& out,
                                 driver::ConfigErrors& errors) const noexcept {
     try {
-        return detail::describe(config, out, errors);
+        return detail::describe(config, out, errors, checking_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }

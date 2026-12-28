@@ -8,12 +8,12 @@
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
-// and the framework's CF-641 and CF-642 for a key's value and a missing key
-// (DI 17.1). The calls of the cycle serve `backend: simulator` channels: from
-// the shared state that `SCADA_IO_SIM_STATE` names (DI 14, D-307;
-// `scada/io/sim_state.h`), or, without the variable, from the lines' private
-// memory. A `gpio` or `iio` channel is compiled and checked, and marked as not
-// run
+// CF-671 (in the check mode only), and the framework's CF-641 and CF-642 for a
+// key's value and a missing key (DI 17.1). The calls of the cycle serve
+// `backend: simulator` channels: from the shared state that
+// `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
+// without the variable, from the lines' private memory. A `gpio` or `iio`
+// channel is compiled and checked, and marked as not run
 // (`CompiledChannel::not_run`, DI 11.3) until its backend is built (107-g,
 // 107-h).
 
@@ -56,6 +56,11 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
+// An output on a `gpio` or `iio` channel, or on a simulator channel with
+// `scan: helper`, which no build serves yet: refused by the check mode only, so
+// that such a tree is not committed; a run-time compile marks the channel not
+// run (D-305).
+inline constexpr std::uint16_t CF_OUTPUT_NOT_SERVED = 671;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
 // included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the
@@ -97,6 +102,17 @@ public:
     explicit IoHal(const driver::Clock& clock, Logger* logger = nullptr,
                    sim::SimWriter writer = sim::SimWriter::IO,
                    const gpio::Kernel* gpio = nullptr) noexcept;
+
+    // The tag of the check mode's HAL.
+    struct CheckMode {};
+    static constexpr CheckMode CHECK{};
+
+    // The HAL of `scada-io --check` (stage 7): as above with no logger, and
+    // its `describe_channels` also refuses an output that this build does
+    // not serve (CF-671): on a `gpio` or `iio` channel, or a simulator one
+    // with `scan: helper`; a run-time compile only marks the channel not
+    // run.
+    IoHal(const driver::Clock& clock, CheckMode /*check*/) noexcept;
 
     // Main thread, loader thread or check mode. Compiles each channel's
     // and point's keys into their bindings, each output's `at_start` and
@@ -231,6 +247,8 @@ private:
     sim::SimWriter writer_;
     mutable std::shared_ptr<sim::SimState> shared_;
     const gpio::Kernel* gpio_;
+    // The check mode's: the compile is stage 7's (CF-671).
+    bool checking_ = false;
     // The reason of each `gpio` channel's last failed open, by channel:
     // its record is written once per change. Main thread only.
     mutable std::map<std::string, std::string> gpio_reasons_;

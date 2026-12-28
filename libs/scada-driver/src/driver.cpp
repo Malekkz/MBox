@@ -1040,14 +1040,15 @@ private:
     // Gives each channel of the loaded configuration to its owner's writer.
     [[nodiscard]] Status assign_channels() noexcept;
     // `assign_channels` for local I/O (107-c1b1): every channel to the scan
-    // thread, the writer of its owner, after refusing an output until
-    // 107-c2b (D-305).
+    // thread, the writer of its owner, after reporting each output that a
+    // channel not run leaves without a writer (D-305).
     [[nodiscard]] Status assign_local() noexcept;
     // `assign_channels` for protocol channels: each to its owner's writer.
     [[nodiscard]] Status assign_protocol() noexcept;
-    // Refuses a configuration with a local output until 107-c2b (D-305),
-    // naming the first; logs and fails the start.
-    [[nodiscard]] Status refuse_local_outputs() noexcept;
+    // Logs, at ERROR, each channel not run that has an output, naming its
+    // first: that output has no writer and no stop step (D-305). The start
+    // goes on; every other channel runs.
+    void report_unserved_outputs() noexcept;
     // The one owner every local channel writes, if any channel writes one;
     // fails the start for the main thread's owner or a second owner.
     [[nodiscard]] Status scan_owner_of(
@@ -2162,9 +2163,7 @@ Status Driver::Impl::begin_workers() noexcept {
 }
 
 Status Driver::Impl::assign_local() noexcept {
-    if (Status refused = refuse_local_outputs(); !refused.ok()) {
-        return refused;
-    }
+    report_unserved_outputs();
     if (config_->channels.empty()) {
         return {};
     }
@@ -2217,34 +2216,32 @@ Status Driver::Impl::assign_local() noexcept {
     return make_links();
 }
 
-Status Driver::Impl::refuse_local_outputs() noexcept {
+void Driver::Impl::report_unserved_outputs() noexcept {
     // Outputs are served on the simulator only, on the scan thread. A channel
-    // its backend does not run (`gpio`, `iio`, a helper's) has no writer and no
-    // stop step for its lines, so a configuration with an output there is
-    // refused, before any channel is given or opened (D-305, D-355; #525).
+    // its backend does not run (`gpio`, `iio`, a helper's) is not opened, so
+    // an output there has no writer and no stop step: its lines are left to
+    // the hardware. That is said once per channel at each start, at ERROR,
+    // and the start goes on with that channel not run, as a disabled one,
+    // and every other channel running (D-305, amended by the committee's
+    // ruling on 107-e2 Q5; D-355; #525). Stage 7 refuses each such output
+    // (CF-671), so only a tree active before an upgrade reaches here.
     for (const CompiledChannel& channel : config_->channels) {
         if (channel.not_run.empty()) {
             continue;
         }
         for (const CompiledDevice& device : channel.devices) {
             if (!device.outputs.empty()) {
-                const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "an output of this channel is not served yet",
+                    "an output of this channel is not served: its lines are "
+                    "not driven",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
-                     {"OUTPUT", name},
+                     {"OUTPUT", device.outputs.front().name},
                      {"CHANNEL", channel.name},
                      {"REASON", channel.not_run}});
-                return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "outputs of this channel are not served "
-                                   "yet"},
-                                  "output " + name +
-                                      ": its channel serves no outputs yet; "
-                                      "the configuration is refused");
+                break;
             }
         }
     }
-    return {};
 }
 
 Status Driver::Impl::scan_owner_of(

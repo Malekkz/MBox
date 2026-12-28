@@ -8,9 +8,12 @@ so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
 With command sources in its configuration it takes requests (D-335): a
 `READ_NOW` of an input is answered after the scan's next read, and a command
 to an output is written by the scan. Outputs are served on the simulator
-backend only, on the scan thread (D-355); a configuration with an output on a
-`gpio` or `iio` channel, or on one with `scan: helper`, is refused at start
-(`io-outputs-not-served`).
+backend only, on the scan thread (D-355). A channel with an output on a
+`gpio` or `iio` backend, or with `scan: helper`, is not run: it is not opened,
+its points read as a disabled channel's, its output's lines are not driven
+(`driver-channel-not-run`, and `io-outputs-not-served` at ERROR), and every
+other channel runs (D-305). The check mode refuses each such output
+(CF-671), so only a tree that was active before an upgrade has one.
 
 What becomes of an output's line (D-355):
 - **At a stop** its `on_shutdown` is written before the lines are released.

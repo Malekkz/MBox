@@ -1,3 +1,15 @@
+# The conformance index (conformance.md) against DI 15 and the sources, by
+# the framework's checker (D-231; #107, acceptance box 1).
+add_test(NAME scada-io-conformance-index
+  COMMAND ${CMAKE_COMMAND}
+    "-DCONTRACT=${PROJECT_SOURCE_DIR}/docs/contracts/driver-interface.md"
+    "-DINDEX=${CMAKE_CURRENT_SOURCE_DIR}/../conformance.md"
+    "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DINDEX_NAME=scada-io"
+    -P "${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/conformance_index_check.cmake")
+set_tests_properties(scada-io-conformance-index PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-io-unit-test KIND unit
   SOURCES
     check_mode_test.cpp
