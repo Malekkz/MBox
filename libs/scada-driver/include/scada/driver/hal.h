@@ -121,7 +121,7 @@ enum class OpenKind : std::uint8_t { START = 1, REOPEN };
 }
 
 // What a line of a channel's new configuration keeps of the old one, at a
-// hand-over (13.5; 0.xx, D-404). SAME: the same physical line, every
+// hand-over (13.5; 0.55, D-404). SAME: the same physical line, every
 // setting the same. RECONFIGURE: the same physical line and electrical
 // meaning (chip or device, line, `active_low`, a feedback input's `bias`),
 // other settings. REPLACE: anything else; `old_point` then names the old
@@ -211,7 +211,7 @@ public:
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
 
-    // Loader or main thread (13.5's hand-over; 0.xx, D-404). What each line
+    // Loader or main thread (13.5's hand-over; 0.55, D-404). What each line
     // of `next` keeps of `old`, the same channel in two configurations:
     // `out[i]` for the point `i` of `next`, by its index within the channel.
     // The caller sizes `out` to `next`'s points. The backend compares its
@@ -222,7 +222,7 @@ public:
                                  std::span<LineChange> out) const noexcept = 0;
 
     // Main thread, outside the cycle, once the scan thread and the
-    // channel's helper are joined (0.xx, D-404). Applies `changes`, as
+    // channel's helper are joined (0.55, D-404). Applies `changes`, as
     // classify_change gave them for `old` and `next`, to `state`, opened
     // for `old`: SAME lines untouched; RECONFIGURE lines reconfigured in
     // their line request at the level they hold, never released; REPLACE
