@@ -2,6 +2,7 @@
 
 #include "describe.h"
 #include "gpio_backend.h"
+#include "iio_backend.h"
 #include "scada/common/cpu_relax.h"
 #include "scada/common/log.h"
 #include "scada/common/mapped_region.h"
@@ -19,6 +20,7 @@
 #include "scada/io/binding.h"
 #include "scada/io/debounce.h"
 #include "scada/io/gpio_kernel.h"
+#include "scada/io/iio_sysfs.h"
 #include "scada/io/profile.h"
 #include "scada/io/sim_command.h"
 #include "scada/io/sim_state.h"
@@ -175,6 +177,11 @@ SCADA_RT bool simulated(const CompiledChannel& channel) noexcept {
 SCADA_RT bool on_gpio(const CompiledChannel& channel) noexcept {
     const ChannelBinding* binding = channel_binding(channel);
     return binding != nullptr && binding->backend == Backend::GPIO;
+}
+
+SCADA_RT bool on_iio(const CompiledChannel& channel) noexcept {
+    const ChannelBinding* binding = channel_binding(channel);
+    return binding != nullptr && binding->backend == Backend::IIO;
 }
 
 // The writes of either call: each level stored, REFUSED for a write that
@@ -343,8 +350,12 @@ const PointBinding* point_binding(const driver::CompiledPoint& point) noexcept {
 }
 
 IoHal::IoHal(const driver::Clock& clock, Logger* logger, sim::SimWriter writer,
-             const gpio::Kernel* gpio) noexcept
-    : clock_(&clock), logger_(logger), writer_(writer), gpio_(gpio) {
+             const gpio::Kernel* gpio, const iio::Sysfs* iio) noexcept
+    : clock_(&clock),
+      logger_(logger),
+      writer_(writer),
+      gpio_(gpio),
+      iio_(iio != nullptr ? iio : &iio::system_sysfs()) {
 #if SCADA_IO_GPIO_V2
     if (gpio_ == nullptr) {
         gpio_ = &gpio::system_kernel();
@@ -496,30 +507,11 @@ HalStatus IoHal::open_gpio(
     const CompiledChannel& channel,
     std::unique_ptr<HalChannelState>& state) const noexcept {
 #if SCADA_IO_GPIO_V2
-    detail::GpioOpened opened = detail::gpio_open(*gpio_, channel, state);
+    const detail::GpioOpened opened = detail::gpio_open(*gpio_, channel, state);
     try {
+        note_open(channel, opened.status, "gpio", opened.reason, opened.points);
         if (opened.status == HalStatus::OK) {
-            gpio_reasons_.erase(channel.name);
             note_decode(channel, opened);
-            return opened.status;
-        }
-        // Once per change of the reason, not at every retry (13.5).
-        std::string& last = gpio_reasons_[channel.name];
-        if (std::string now = opened.reason + "|" + opened.points;
-            last != now) {
-            last = std::move(now);
-            if (logger_ != nullptr && opened.points.empty()) {
-                logger_->log(LogLevel::WARNING, "gpio channel not opened",
-                             {{"MESSAGE_ID", "io-gpio-channel-not-opened"},
-                              {"CHANNEL", channel.name},
-                              {"REASON", opened.reason}});
-            } else if (logger_ != nullptr) {
-                logger_->log(LogLevel::WARNING, "gpio channel not opened",
-                             {{"MESSAGE_ID", "io-gpio-channel-not-opened"},
-                              {"CHANNEL", channel.name},
-                              {"REASON", opened.reason},
-                              {"POINTS", opened.points}});
-            }
         }
     } catch (const std::bad_alloc&) {
         // The record is lost; the outcome stands.
@@ -533,6 +525,53 @@ HalStatus IoHal::open_gpio(
 #endif
 }
 
+void IoHal::note_open(const CompiledChannel& channel, HalStatus status,
+                      std::string_view backend, const std::string& reason,
+                      const std::string& points) const {
+    if (status == HalStatus::OK) {
+        open_reasons_.erase(channel.name);
+        return;
+    }
+    // Once per change of the reason, not at every retry (13.5).
+    std::string& last = open_reasons_[channel.name];
+    std::string now = reason + "|" + points;
+    if (last == now) {
+        return;
+    }
+    last = std::move(now);
+    if (logger_ == nullptr) {
+        return;
+    }
+    const std::string message = std::string(backend) + " channel not opened";
+    const std::string message_id =
+        "io-" + std::string(backend) + "-channel-not-opened";
+    if (points.empty()) {
+        logger_->log(LogLevel::WARNING, message,
+                     {{"MESSAGE_ID", message_id},
+                      {"CHANNEL", channel.name},
+                      {"REASON", reason}});
+    } else {
+        logger_->log(LogLevel::WARNING, message,
+                     {{"MESSAGE_ID", message_id},
+                      {"CHANNEL", channel.name},
+                      {"REASON", reason},
+                      {"POINTS", points}});
+    }
+}
+
+HalStatus IoHal::open_iio(
+    const CompiledChannel& channel,
+    std::unique_ptr<HalChannelState>& state) const noexcept {
+    const detail::IioOpened opened = detail::iio_open(*iio_, channel, state);
+    try {
+        note_open(channel, opened.status, "iio", opened.reason, opened.points);
+    } catch (const std::bad_alloc&) {
+        // The record is lost; the outcome stands.
+        return opened.status;
+    }
+    return opened.status;
+}
+
 HalStatus IoHal::open_channel(
     const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
@@ -542,6 +581,10 @@ HalStatus IoHal::open_channel(
         // changes nothing of its open yet: its REOPEN line request comes
         // with its outputs (D-351).
         return open_gpio(channel, state);
+    }
+    if (on_iio(channel)) {
+        return open_iio(channel,
+                        state);  // inputs only: the kind changes nothing
     }
     if (!simulated(channel)) {
         return HalStatus::FAILED;  // its backend is not in this build
@@ -576,6 +619,10 @@ HalStatus IoHal::open_channel(
 
 void IoHal::close_channel(const CompiledChannel& channel,
                           HalChannelState& state) const noexcept {
+    if (on_iio(channel)) {
+        detail::iio_close(state);  // the attributes are closed
+        return;
+    }
 #if SCADA_IO_GPIO_V2
     if (on_gpio(channel)) {
         detail::gpio_close(state);  // the lines are released
@@ -605,6 +652,13 @@ driver::HalPlacement IoHal::placement(
             .reason = every_cycle ? driver::PlacementReason::SCAN_EXPLICIT
                                   : driver::PlacementReason::AUTO_PLATFORM};
     }
+    if (on_iio(channel)) {
+        // Every IIO channel is a helper's in phase 2 (DI 13.1): a read waits
+        // for the converter (D-403).
+        return driver::HalPlacement{.helper = true,
+                                    .call_bound_ns = IIO_CALL_BOUND_NS,
+                                    .reason = driver::PlacementReason::IIO};
+    }
     // A simulator channel by its `scan` (B.1): only an explicit `helper`
     // runs on a helper; `auto` is the scan thread's, as a memory-mapped
     // chip's would be. A call waits at most the delay the tool may set.
@@ -627,6 +681,9 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
         return detail::gpio_read(state, *clock_, out);
     }
 #endif
+    if (on_iio(channel)) {
+        return detail::iio_read(state, out);
+    }
     auto* lines = dynamic_cast<SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(channel)) {
         return HalStatus::FAILED;

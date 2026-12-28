@@ -1396,10 +1396,9 @@ protected:
         EXPECT_EQ(value.value, 0U) << tag;
     }
 
-    // c1 with `channel` in its keys, beside c2, enabled.
+    // c1 with `channel` in its keys, beside c2, enabled, started.
     // `analog`: the points as IIO channels, for a channel of `iio`.
-    void expect_channel_left_alone(std::string_view channel,
-                                   bool analog = false) {
+    void start_c1_beside_c2(std::string_view channel, bool analog) {
         std::string yaml(SIM_INPUTS);
         constexpr std::string_view BACKEND = "backend: simulator";
         yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
@@ -1432,6 +1431,12 @@ protected:
                                          .tags = {"d2.sensor"},
                                          .owner = "io.scan"}},
                      yaml, "d2.sensor");
+    }
+
+    // c1 with `channel` in its keys is never opened, beside c2.
+    void expect_channel_left_alone(std::string_view channel,
+                                   bool analog = false) {
+        start_c1_beside_c2(channel, analog);
         ASSERT_FALSE(HasFatalFailure());
         expect_not_init("d1.button");
         expect_not_init("d1.other");
@@ -1452,12 +1457,23 @@ TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
     expect_channel_left_alone("backend: simulator, enabled: false");
 }
 
-// A channel whose backend this build does not have (11.3, "channel not
-// run") is compiled as a disabled one: `iio` until 107-h.
-TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
-    expect_channel_left_alone("backend: iio, device: adc0", true);
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
-        << driver().err();
+// An `iio` channel is run (107-h1, D-403; it was not run before): one whose
+// device is not on the unit opens ABSENT, with the backend's record, and the
+// channel beside it is scanned. No unit has an IIO device of this name. The
+// framework's "channel not run" (11.3), a disabled channel's path, is
+// driver_integration_test's; scada-io gives it only where its build lacks
+// the `gpio` backend.
+TEST_F(IoDisabledProcess, AnIioChannelWithoutItsDeviceIsAbsent) {
+    start_c1_beside_c2("backend: iio, device: scada-test-no-such-adc", true);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="io-iio-channel-not-opened")"));
+    EXPECT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-channel-not-run")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+        << err;
 }
 
 TEST_F(IoDisabledProcess, ADisabledDeviceOfAnOpenChannelIsNotRead) {
