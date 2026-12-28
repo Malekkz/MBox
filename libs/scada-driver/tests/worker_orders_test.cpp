@@ -8,29 +8,30 @@
 // wait at once too (D-400).
 
 #include "../src/command_link.h"
+#include "../src/event_log.h"
+#include "../src/system_tags.h"
 #include "../src/tag_writer.h"
 #include "../src/worker.h"
 #include "channel_builder.h"
-#include "../src/event_log.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
-#include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
 #include "sim_transport.h"
-#include "../src/system_tags.h"
 #include "test_protocol.h"
 
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <functional>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -58,7 +59,7 @@ constexpr std::int64_t WAKE_FLOOR = 10 * SECOND;
 // The teardown's bound on the stop: past every timed wake of the worker.
 constexpr std::chrono::seconds TEARDOWN{60};
 constexpr std::uint32_t TARGET = 50;  // the output's register
-constexpr std::size_t CELLS = 4;  // the link's capacity
+constexpr std::size_t CELLS = 4;      // the link's capacity
 
 // One device, unit 1, with one point in a 60 s group and one setpoint
 // output of one write to register TARGET, on TCP.
@@ -126,9 +127,10 @@ bool readable_now(int descriptor) {
 }
 
 class WorkerOrders : public ::testing::Test {
-protected:
+public:
     WorkerOrders()
-        : channel_(idle_channel()), link_(CELLS, 1),
+        : channel_(idle_channel()),
+          link_(CELLS, 1),
           worker_(nullptr, std::nullopt, clock_, &no_write) {
         bus_.map(1, 0, 0, 199);
     }
@@ -152,6 +154,7 @@ protected:
     WorkerOrders(WorkerOrders&&) = delete;
     WorkerOrders& operator=(WorkerOrders&&) = delete;
 
+protected:
     // Starts the worker on the idle channel and waits for its device's
     // first poll to be answered (RUNNING). `gate`, if any, is the worker's
     // offer gate, asked in every turn after its step and before its wait
@@ -201,6 +204,32 @@ protected:
         return order.cell;
     }
 
+    // The worker, its order link and the command thread's outcome eventfd,
+    // for the tests' checks and gates.
+    [[nodiscard]] detail::Worker& worker() { return worker_; }
+    [[nodiscard]] OrderLink& link() { return link_; }
+    [[nodiscard]] int outcome_wake() const { return outcome_wake_; }
+
+    // Waits for the next outcome: the outcome eventfd readable, its count
+    // read so that it can be waited on again, and the outcome taken. None
+    // when any of these does not come within the limit.
+    std::optional<Outcome> next_outcome() {
+        if (!readable_within_limit(outcome_wake_)) {
+            return std::nullopt;
+        }
+        std::uint64_t count = 0;
+        if (::read(outcome_wake_, &count, sizeof(count)) !=
+            static_cast<ssize_t>(sizeof(count))) {
+            return std::nullopt;
+        }
+        Outcome outcome{};
+        if (!link_.take_outcome(outcome)) {
+            return std::nullopt;
+        }
+        return outcome;
+    }
+
+private:
     CompiledChannel channel_;
     SimBus bus_;
     SimClock clock_;  // frozen: never moved while the worker runs
@@ -217,9 +246,9 @@ protected:
 TEST_F(WorkerOrders, AnOrderToAnIdleChannelIsSentAtItsOrderWake) {
     start();
     ASSERT_TRUE(post(1, 0x1234).has_value());
-    ASSERT_TRUE(readable_within_limit(outcome_wake_));
+    ASSERT_TRUE(readable_within_limit(outcome_wake()));
     Outcome outcome{};
-    ASSERT_TRUE(link_.take_outcome(outcome));
+    ASSERT_TRUE(link().take_outcome(outcome));
     EXPECT_EQ(outcome.ticket, 1U);
     EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
     EXPECT_TRUE(outcome.sent);
@@ -231,14 +260,12 @@ TEST_F(WorkerOrders, EachLaterOrderIsSentAtItsOwnWake) {
     start();
     for (std::uint64_t ticket = 1; ticket <= 3; ++ticket) {
         ASSERT_TRUE(post(ticket, 0x1000 + ticket).has_value());
-        ASSERT_TRUE(readable_within_limit(outcome_wake_)) << ticket;
-        std::uint64_t count = 0;
-        ASSERT_EQ(::read(outcome_wake_, &count, sizeof(count)),
-                  static_cast<ssize_t>(sizeof(count)));
-        Outcome outcome{};
-        ASSERT_TRUE(link_.take_outcome(outcome));
-        EXPECT_EQ(outcome.ticket, ticket);
-        EXPECT_EQ(outcome.status, SCADA_RESULT_OK);
+        const std::optional<Outcome> outcome = next_outcome();
+        if (!outcome.has_value()) {
+            FAIL() << "no outcome for order " << ticket;
+        }
+        EXPECT_EQ(outcome->ticket, ticket);
+        EXPECT_EQ(outcome->status, SCADA_RESULT_OK);
     }
 }
 
@@ -270,12 +297,12 @@ TEST_F(WorkerOrders, AStopInAnIdleTurnEndsTheWaitAtOnce) {
     std::atomic<bool> asked{false};
     start([this, &asked](std::int64_t next_ns) {
         if (next_ns >= SECOND && !asked.exchange(true)) {
-            worker_.request_stop();
+            worker().request_stop();
         }
         return false;  // no offer is ever taken over here
     });
     ASSERT_TRUE(within_limit([&asked] { return asked.load(); }));
-    EXPECT_TRUE(within_limit([this] { return worker_.returned(); }));
+    EXPECT_TRUE(within_limit([this] { return worker().returned(); }));
 }
 
 // The order eventfd is read when the orders are taken (OrderLink::
@@ -288,14 +315,13 @@ TEST_F(WorkerOrders, TheOrderWakeIsReadOnceTheOrdersAreTaken) {
     // eventfd readable, left unread here) and the turn idle.
     start([this, &idle_after](std::int64_t next_ns) {
         if (next_ns >= SECOND && idle_after.load() == 0 &&
-            readable_now(outcome_wake_)) {
-            idle_after.store(readable_now(link_.order_wake()) ? 2 : 1);
+            readable_now(outcome_wake())) {
+            idle_after.store(readable_now(link().order_wake()) ? 2 : 1);
         }
         return false;
     });
     ASSERT_TRUE(post(1, 0x1234).has_value());
-    ASSERT_TRUE(
-        within_limit([&idle_after] { return idle_after.load() != 0; }));
+    ASSERT_TRUE(within_limit([&idle_after] { return idle_after.load() != 0; }));
     EXPECT_EQ(idle_after.load(), 1);
 }
 

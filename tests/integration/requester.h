@@ -142,8 +142,8 @@ public:
     // PEER_DOWN until the library sees the driver up (TD 8.4). A test
     // whose check needs a result at once calls this first; its next
     // request's id is one more than the returned one.
-    std::optional<std::uint64_t> results_flow(
-        std::size_t source, std::chrono::milliseconds limit) {
+    std::optional<std::uint64_t> results_flow(std::size_t source,
+                                              std::chrono::milliseconds limit) {
         constexpr std::chrono::milliseconds LOOK{20};
         scada_write_request request{};
         request.target_handle = NO_TAG;

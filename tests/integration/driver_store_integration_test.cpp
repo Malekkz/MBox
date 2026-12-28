@@ -5259,7 +5259,9 @@ TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
     // local. So a result is seen first.
     const std::optional<std::uint64_t> seen =
         requester->results_flow(0, WAIT_LIMIT);
-    ASSERT_TRUE(seen.has_value()) << "no result reached the requester";
+    if (!seen.has_value()) {
+        FAIL() << "no result reached the requester";
+    }
     EXPECT_TRUE(only_the_other_panel_is_written(*requester, *seen + 1));
     EXPECT_TRUE(stops_cleanly());
 }
