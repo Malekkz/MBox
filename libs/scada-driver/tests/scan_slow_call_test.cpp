@@ -31,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -141,17 +142,17 @@ protected:
     // One cycle whose write_outputs call is slow: an order of the lamp is
     // taken and written in it; with `slow_read`, its read is slow too.
     void slow_write(bool slow_read) {
-        Order on{};
-        on.ticket = ++tickets_;
-        on.device = 0;
-        on.point = 1;  // d1's lamp
-        on.output = 0;
-        on.list = OrderList::ON;
-        on.epoch = link_.device(0).epoch();
-        on.request.source = SCADA_SOURCE_OPERATOR;
-        on.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
-        on.value.written = bool_value(true);
-        ASSERT_TRUE(link_.admit(on));
+        Order order{};
+        order.ticket = ++tickets_;
+        order.device = 0;
+        order.point = 1;  // d1's lamp
+        order.output = 0;
+        order.list = OrderList::ON;
+        order.epoch = link_.device(0).epoch();
+        order.request.source = SCADA_SOURCE_OPERATOR;
+        order.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
+        order.value.written = bool_value(true);
+        ASSERT_TRUE(link_.admit(order));
         slow_write_ = true;
         slow_ = slow_read;
         engine_->scan();
@@ -382,6 +383,25 @@ std::size_t count_with(const std::vector<std::string>& lines,
     return count;
 }
 
+// MAX_US of the first `io-slow-calls` record, or -1 when there is none or it
+// has no such field.
+std::int64_t slow_calls_max_us(const std::vector<std::string>& lines) {
+    const auto record =
+        std::ranges::find_if(lines, [](const std::string& line) {
+            return line.find("MESSAGE_ID=io-slow-calls") != std::string::npos;
+        });
+    if (record == lines.end()) {
+        return -1;
+    }
+    constexpr std::string_view FIELD = "|MAX_US=";
+    const std::size_t field_at = record->find(FIELD);
+    if (field_at == std::string::npos) {
+        return -1;
+    }
+    return static_cast<std::int64_t>(
+        std::stoll(record->substr(field_at + FIELD.size())));
+}
+
 template <typename Done>
 [[nodiscard]] bool eventually(Done done) {
     const auto deadline = std::chrono::steady_clock::now() + WAIT;
@@ -527,14 +547,7 @@ TEST_F(SlowCallRunnerTest, UnderTheNormalSchedulerSlowCallsAreLoggedNotMoved) {
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-calls|CHANNEL=c1|"), 1U);
     EXPECT_EQ(count_with(lines, "|CYCLES="), 1U);
     // The slowest of them, at least the 2 ms each spun (D-410).
-    const auto record =
-        std::ranges::find_if(lines, [](const std::string& line) {
-            return line.find("MESSAGE_ID=io-slow-calls") != std::string::npos;
-        });
-    ASSERT_NE(record, lines.end());
-    const std::size_t max_at = record->find("|MAX_US=");
-    ASSERT_NE(max_at, std::string::npos) << *record;
-    EXPECT_GE(std::stoll(record->substr(max_at + 8)), 2'000) << *record;
+    EXPECT_GE(slow_calls_max_us(lines), 2'000);
     EXPECT_FALSE(scan().counts(0).move_wanted);
     EXPECT_EQ(count_with(lines, "io-realtime-assumed"), 0U);
 }
