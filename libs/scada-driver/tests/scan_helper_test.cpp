@@ -828,6 +828,32 @@ TEST_F(ScanHelperGoneTest, AGoneReadOfAHelperEndsTheChannel) {
     EXPECT_FALSE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
 }
 
+// A READ_NOW taken while the read that answers GONE is out is answered
+// TIMEOUT NO_RESPONSE at the end too (8.14; D-406): none can reach the
+// device now, and none waits for a read that never comes.
+TEST_F(ScanHelperGoneTest, AReadNowTakenWhileAGoneReadIsOutIsAnswered) {
+    taken_over();
+    lines().gone.store(true);
+    scan();  // a read is out
+    Order read{};
+    read.ticket = 99;
+    read.device = 0;
+    read.point = BUTTON;
+    read.output = detail::NO_OUTPUT;
+    read.epoch = link().device(0).epoch();
+    read.request.operation = SCADA_OP_READ_NOW;
+    read.request.expiry_mono_ns = now() + 10'000'000'000;
+    ASSERT_TRUE(link().admit(read));
+    scan();  // taken while the read is out
+    ASSERT_TRUE(serve());
+    scan();  // its GONE applied
+    ASSERT_TRUE(ended());
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 1U);
+    EXPECT_EQ(answered[0].ticket, 99U);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_TIMEOUT);
+}
+
 // A GONE answered after a stall (13.1, 13.5; D-406): the late result ends
 // the channel all the same.
 TEST_F(ScanHelperGoneTest, ALateGoneAfterAStallEndsTheChannel) {

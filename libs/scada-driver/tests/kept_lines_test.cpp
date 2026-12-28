@@ -144,8 +144,10 @@ protected:
 
     // The channel open with both lines high, held with both outputs, the
     // value last written being `written`; without `own` the configuration
-    // stays `left_`'s, as between the driver's `keep` and `own`.
-    void hold(const std::optional<RawValue>& written = HIGH, bool own = true) {
+    // stays `left_`'s, as between the driver's `keep` and `own`. `gone`:
+    // held as gone (D-406).
+    void hold(const std::optional<RawValue>& written = HIGH, bool own = true,
+              bool gone = false) {
         auto left = std::make_unique<CompiledConfig>(compiled());
         ASSERT_EQ(left->channels.size(), 1U);
         std::unique_ptr<HalChannelState> state;
@@ -159,7 +161,7 @@ protected:
         kept_->plan(*left, staying);
         ASSERT_TRUE(kept_->plans(0));
         ASSERT_FALSE(kept_->plans(1));
-        kept_->hold(0, std::move(state));
+        kept_->hold(0, std::move(state), gone);
         kept_->written([&written](const OutputAt&) { return written; });
         kept_->drop_not_held();
         left_ = std::move(left);
@@ -326,6 +328,26 @@ TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
     kept_->close();
     EXPECT_EQ(lines_.closes, 1U);
     EXPECT_EQ(lines_.calls_after_close, 0U);
+}
+
+// A channel held gone (D-406: a GONE the scan never took, at the join): no
+// call is made on it but its close, its opens are reopens, and an output
+// left with nothing in control of it reports its level unknown, not the
+// one written before the device went away.
+TEST_F(KeptLinesTest, AChannelHeldGoneIsOnlyClosedAndItsLevelIsUnknown) {
+    log();
+    hold(HIGH, true, true);
+    const std::uint32_t calls = lines_.calls;
+    kept_->limit_passed();
+    EXPECT_EQ(lines_.calls, calls);
+    kept_->end();
+    // The lamp's on_shutdown is safe: not written to a gone line.
+    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-output-uncontrolled|",
+                                    "OUTPUT=horn_cmd", "LEVEL=unknown"}),
+              1U);
 }
 
 // A channel that was not open has no line to hold.

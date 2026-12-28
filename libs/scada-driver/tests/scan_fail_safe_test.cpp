@@ -585,8 +585,10 @@ TEST_F(ScanGenerationSafeTest, ASafeOutputHoldsUntilTheGenerationLimit) {
 // the helper would, so that each step is deterministic.
 class ScanHelperFailSafeTest : public ScanFailSafeTest {
 protected:
-    void SetUp() override {
-        set_up("");
+    void SetUp() override { make(false); }
+    // The engine over the channel on a helper; `horn` as tree()'s.
+    void make(bool horn) {
+        set_up("", horn);
         slot_.hand_over(state_.get(), true);
         // From here, a HAL call outside serve() is the scan's (D-359).
         lines_.forbid_calls = true;
@@ -709,6 +711,43 @@ TEST_F(ScanHelperFailSafeTest, AGoneSafeWriteOfAHelperEndsTheChannel) {
     clock_.advance(SECOND_NS);
     engine().scan();
     EXPECT_FALSE(mailbox_.in_flight());
+}
+
+// With the horn: two safe writes in one helper call at the generation
+// limit (CS 13.5, G6).
+class ScanHelperFailSafeHornTest : public ScanHelperFailSafeTest {
+protected:
+    void SetUp() override { make(true); }
+};
+
+// The helper's set_safe_state goes away after the lamp's write (13.5;
+// D-406): the lamp's OK is kept, so its row was APPLIED and, the channel
+// gone, is PENDING again with one LEVEL_UNKNOWN record; the horn was never
+// written and stays PENDING with none.
+TEST_F(ScanHelperFailSafeHornTest, AGoneMidSafeWriteKeepsTheRowThatWent) {
+    lines_.lines[LAMP_LINE].level = true;
+    lines_.lines[HORN_LINE].level = true;
+    seen_up();
+    ASSERT_TRUE(serve());
+    engine().request_generation_limit();
+    clock_.advance(1);
+    engine().scan();  // both rows PENDING, both writes posted
+    ASSERT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    ASSERT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    (void)journal();
+    lines_.gone_at_write = 1;
+    ASSERT_TRUE(serve());
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+    EXPECT_TRUE(lines_.lines[HORN_LINE].level);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_EQ(engine().counts(0).gone, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    const std::vector<detail::FailSafeEvent> events = journal();
+    EXPECT_EQ(std::count(events.begin(), events.end(),
+                         detail::FailSafeEvent::LEVEL_UNKNOWN),
+              1);
 }
 
 // 107-f1b (DI 13.1, 0.38; D-359): a safe write out when the exchange
