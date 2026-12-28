@@ -5,7 +5,6 @@
 // Conformance test 38's framework rows for the orderly stop.
 
 #include "local_stop.h"
-#include "kept_lines.h"
 #include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
@@ -14,6 +13,7 @@
 #include "fail_safe.h"
 #include "fail_safe_budget.h"
 #include "hal_fixture.h"
+#include "kept_lines.h"
 #include "log_limit.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
@@ -872,17 +872,19 @@ TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
 class ScanRunnerKeep : public ::testing::Test {
 protected:
     void SetUp() override {
-        Result<Logger> logger = Logger::create(
-            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
-        ASSERT_TRUE(logger.ok());
-        logger_ = std::make_unique<Logger>(std::move(logger).value());
-        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
-        ASSERT_TRUE(queue.ok());
-        queue_ = queue.value();
+        make_log();
+        ASSERT_FALSE(HasFatalFailure());
         compiled_ = compile_with(hal_, tree());
         ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
         next_ = compile_with(hal_, tree());
         ASSERT_TRUE(next_.status.ok()) << next_.errors;
+        start();
+        ASSERT_FALSE(HasFatalFailure());
+        kept_.plan(compiled_.config, detail::served_outputs(compiled_.config));
+    }
+
+    // The scan thread, its channel on a helper, scanning.
+    void start() {
         lines_hal_.placement.helper = true;
         // Set before any helper runs: only `armed_` changes from here on.
         lines_hal_.before_read = [this] { gate(); };
@@ -896,8 +898,6 @@ protected:
         scan().begin(one_channel_begin());
         ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
         ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
-        kept_.plan(compiled_.config,
-                   detail::served_outputs(compiled_.config));
     }
 
     void TearDown() override {
@@ -906,6 +906,22 @@ protected:
         (void)runner_.close_all();
         kept_.end();
         runner_.release();
+    }
+
+    // Handed over to `next_`, the channel is a REOPEN and no output of it
+    // opens at the level written last.
+    [[nodiscard]] ::testing::AssertionResult reopened() {
+        kept_.hand_over(next_.config);
+        if (kept_.reopens().size() != 1 || kept_.reopens().front() != 0) {
+            return ::testing::AssertionFailure() << "not named a reopen";
+        }
+        for (const CompiledOutput& output :
+             next_.config.channels.at(0).devices.at(0).outputs) {
+            if (output.fail_safe.at_start == AtStart::LEVEL) {
+                return ::testing::AssertionFailure() << output.name << " LEVEL";
+            }
+        }
+        return ::testing::AssertionSuccess();
     }
 
     // The helper's next read waits in the gate, then answers GONE.
@@ -947,6 +963,16 @@ protected:
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 
 private:
+    void make_log() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+    }
+
     // On the helper thread, at the start of each read.
     void gate() {
         if (!armed_.exchange(false)) {
@@ -982,13 +1008,7 @@ TEST_F(ScanRunnerKeep, AGoneTheScanNeverTookIsHeldGoneAndReopened) {
     open_gate();  // the helper's read answers GONE, after that cycle
     runner_.keep(kept_);
     EXPECT_EQ(scan().counts(0).gone, 0U);  // never taken by the scan
-    kept_.hand_over(next_.config);
-    ASSERT_EQ(kept_.reopens().size(), 1U);
-    EXPECT_EQ(kept_.reopens().front(), 0U);
-    for (const CompiledOutput& output :
-         next_.config.channels.at(0).devices.at(0).outputs) {
-        EXPECT_NE(output.fail_safe.at_start, AtStart::LEVEL);
-    }
+    EXPECT_TRUE(reopened());
     const std::uint32_t safe_before = lines_hal_.lines[LAMP_LINE].safe_writes;
     kept_.close();
     // The lamp's on_shutdown is safe, but a gone line is only closed.
@@ -1004,9 +1024,7 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
     ASSERT_TRUE(eventually([&] { return scan().counts(0).gone == 1U; }));
     join_scan();
     runner_.keep(kept_);
-    kept_.hand_over(next_.config);
-    ASSERT_EQ(kept_.reopens().size(), 1U);
-    EXPECT_EQ(kept_.reopens().front(), 0U);
+    EXPECT_TRUE(reopened());
     kept_.close();
     EXPECT_EQ(lines_hal_.closes, 0U);  // not the kept lines' to close
     (void)runner_.close_all();

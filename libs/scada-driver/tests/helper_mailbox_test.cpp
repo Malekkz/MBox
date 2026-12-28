@@ -309,6 +309,24 @@ void post_all(HelperMailbox& mailbox) {
     mailbox.post(1);
 }
 
+// A result whose set_safe_state answered GONE and which holds nothing
+// after it: no write call, every write NOT_WRITTEN, no read.
+::testing::AssertionResult ended_at_safe(const HelperResult* result) {
+    if (result == nullptr) {
+        return ::testing::AssertionFailure() << "no answer";
+    }
+    if (!result->safe.made || result->safe.status != HalStatus::GONE) {
+        return ::testing::AssertionFailure() << "set_safe_state not GONE";
+    }
+    if (result->write.made || result->read.made) {
+        return ::testing::AssertionFailure() << "a call after the GONE";
+    }
+    if (result->write_results[0] != HalWriteResult::NOT_WRITTEN) {
+        return ::testing::AssertionFailure() << "a write not made reads set";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // GONE (13.5; D-406): the call that answers it is the channel's last. The
 // helper makes no further call, the order's write reads as not written, it
 // lets the state go, then answers.
@@ -329,13 +347,7 @@ TEST(HelperMailbox, AGoneCallIsTheLastAndTheHelperLetsTheStateGo) {
     EXPECT_EQ(lines.write_calls, 0U);
     EXPECT_EQ(reads, 0);
     EXPECT_EQ(holder.load(), nullptr);
-    const HelperResult* result = mailbox.take();
-    ASSERT_NE(result, nullptr);
-    EXPECT_TRUE(result->safe.made);
-    EXPECT_EQ(result->safe.status, HalStatus::GONE);
-    EXPECT_FALSE(result->write.made);
-    EXPECT_EQ(result->write_results[0], HalWriteResult::NOT_WRITTEN);
-    EXPECT_FALSE(result->read.made);
+    EXPECT_TRUE(ended_at_safe(mailbox.take()));
 }
 
 // The same for a read: the helper lets the state go before its answer.

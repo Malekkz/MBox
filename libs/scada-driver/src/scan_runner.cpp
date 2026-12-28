@@ -1003,7 +1003,7 @@ std::size_t ScanRunner::close_all() noexcept {
 }
 
 bool ScanRunner::untaken_gone(std::size_t index) noexcept {
-    ChannelSlot& slot = opener_->slot(index);
+    const ChannelSlot& slot = opener_->slot(index);
     if (slot.status() != OpenStatus::OPEN || !slot.on_helper()) {
         return false;
     }

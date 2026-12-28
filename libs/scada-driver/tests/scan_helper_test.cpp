@@ -762,7 +762,8 @@ protected:
 
     // Ended (13.5; D-406): the helper let the state go before its answer,
     // and the scan, which took it, gave it back: the slot reads GONE with
-    // no state, for the main thread to close.
+    // no state, for the main thread to close; the end counted once, the
+    // device CONNECTING.
     [[nodiscard]] ::testing::AssertionResult ended() const {
         if (held() != nullptr) {
             return ::testing::AssertionFailure() << "the helper holds it";
@@ -771,9 +772,28 @@ protected:
             slot().state() != nullptr) {
             return ::testing::AssertionFailure() << "not given back";
         }
+        if (counts().gone != 1U || device_state() != DeviceStatus::CONNECTING) {
+            return ::testing::AssertionFailure() << "not ended once";
+        }
         return ::testing::AssertionSuccess();
     }
 };
+
+// Two answers: `went` OK, the other REJECTED COMM_FAIL with nothing sent.
+::testing::AssertionResult went_then_not_written(
+    const std::vector<detail::Outcome>& answered, std::uint64_t went) {
+    if (answered.size() != 2) {
+        return ::testing::AssertionFailure() << answered.size() << " answers";
+    }
+    for (const detail::Outcome& each : answered) {
+        const bool right = each.ticket == went ? each.status == SCADA_RESULT_OK
+                                               : not_written(each);
+        if (!right) {
+            return ::testing::AssertionFailure() << "ticket " << each.ticket;
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
 
 // GONE on a channel served by a helper ends it as on the scan thread
 // (13.5; D-406): the call that answered it is the channel's last, the
@@ -796,19 +816,9 @@ TEST_F(ScanHelperGoneTest, AGoneWriteOfAHelperEndsTheChannel) {
     EXPECT_TRUE(lines().lines[5].level);
     EXPECT_FALSE(lines().lines[6].level);
     EXPECT_EQ(reads, 0);  // no call after the one that answered GONE
-    scan();  // the answer applied
+    scan();               // the answer applied
     EXPECT_TRUE(ended());
-    EXPECT_EQ(counts().gone, 1U);
-    EXPECT_EQ(device_state(), DeviceStatus::CONNECTING);
-    const std::vector<detail::Outcome> answered = outcomes();
-    ASSERT_EQ(answered.size(), 2U);
-    for (const detail::Outcome& each : answered) {
-        if (each.ticket == lamp.ticket) {
-            EXPECT_EQ(each.status, SCADA_RESULT_OK);
-        } else {
-            EXPECT_TRUE(not_written(each));
-        }
-    }
+    EXPECT_TRUE(went_then_not_written(outcomes(), lamp.ticket));
     // Nothing is posted again while it is gone.
     scan();
     EXPECT_FALSE(mailbox().in_flight());
@@ -823,8 +833,6 @@ TEST_F(ScanHelperGoneTest, AGoneReadOfAHelperEndsTheChannel) {
     ASSERT_TRUE(serve());
     scan();  // its GONE applied
     EXPECT_TRUE(ended());
-    EXPECT_EQ(counts().gone, 1U);
-    EXPECT_EQ(device_state(), DeviceStatus::CONNECTING);
     EXPECT_FALSE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
 }
 
@@ -866,7 +874,6 @@ TEST_F(ScanHelperGoneTest, ALateGoneAfterAStallEndsTheChannel) {
     ASSERT_TRUE(serve());
     scan();
     EXPECT_TRUE(ended());
-    EXPECT_EQ(device_state(), DeviceStatus::CONNECTING);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

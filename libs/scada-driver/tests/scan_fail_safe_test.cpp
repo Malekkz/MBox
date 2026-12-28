@@ -616,6 +616,26 @@ protected:
         lines_.forbid_calls = true;
         return served;
     }
+    // Ended by a GONE (13.5; D-406): counted once, the state given back
+    // through the slot, the device CONNECTING.
+    [[nodiscard]] ::testing::AssertionResult ended() {
+        if (engine().counts(0).gone != 1U) {
+            return ::testing::AssertionFailure() << "not ended once";
+        }
+        if (slot_.status() != detail::OpenStatus::GONE ||
+            slot_.state() != nullptr) {
+            return ::testing::AssertionFailure() << "not given back";
+        }
+        if (link_.device(0).state() != DeviceStatus::CONNECTING) {
+            return ::testing::AssertionFailure() << "not CONNECTING";
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // How many records of `event` the journal holds since the last look.
+    std::ptrdiff_t records_of(detail::FailSafeEvent event) {
+        const std::vector<detail::FailSafeEvent> events = journal();
+        return std::count(events.begin(), events.end(), event);
+    }
     // Every journal record's event since the last call.
     std::vector<detail::FailSafeEvent> journal() {
         std::vector<detail::FailSafeEvent> events;
@@ -698,15 +718,9 @@ TEST_F(ScanHelperFailSafeTest, AGoneSafeWriteOfAHelperEndsTheChannel) {
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
     clock_.advance(1);
     engine().scan();
-    EXPECT_EQ(engine().counts(0).gone, 1U);
-    EXPECT_EQ(slot_.status(), detail::OpenStatus::GONE);
-    EXPECT_EQ(slot_.state(), nullptr);
-    EXPECT_EQ(link_.device(0).state(), DeviceStatus::CONNECTING);
+    EXPECT_TRUE(ended());
     EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
-    const std::vector<detail::FailSafeEvent> events = journal();
-    EXPECT_EQ(std::count(events.begin(), events.end(),
-                         detail::FailSafeEvent::LATE_WRITE),
-              0);
+    EXPECT_EQ(records_of(detail::FailSafeEvent::LATE_WRITE), 0);
     // Nothing is posted while it is gone.
     clock_.advance(SECOND_NS);
     engine().scan();
@@ -741,13 +755,10 @@ TEST_F(ScanHelperFailSafeHornTest, AGoneMidSafeWriteKeepsTheRowThatWent) {
     EXPECT_TRUE(lines_.lines[HORN_LINE].level);
     clock_.advance(1);
     engine().scan();
-    ASSERT_EQ(engine().counts(0).gone, 1U);
+    ASSERT_TRUE(ended());
     EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
     EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
-    const std::vector<detail::FailSafeEvent> events = journal();
-    EXPECT_EQ(std::count(events.begin(), events.end(),
-                         detail::FailSafeEvent::LEVEL_UNKNOWN),
-              1);
+    EXPECT_EQ(records_of(detail::FailSafeEvent::LEVEL_UNKNOWN), 1);
 }
 
 // 107-f1b (DI 13.1, 0.38; D-359): a safe write out when the exchange

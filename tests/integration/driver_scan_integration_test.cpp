@@ -621,8 +621,7 @@ TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
     EXPECT_EQ(counts.calls_after_close, 0U);
     EXPECT_EQ(counts.attempts, 3U);
     // One helper, started once, served both opens.
-    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-helper-started")"),
-              1U)
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-helper-started")"), 1U)
         << driver().err();
 }
 

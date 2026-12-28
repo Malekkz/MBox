@@ -268,8 +268,7 @@ void KeptLines::release() noexcept {
     if (config_ != nullptr) {
         for (Held& held : channels_) {
             if (held.state != nullptr) {  // null: given back, the opener's
-                hal_->close_channel(config_->channels[held.index],
-                                    *held.state);
+                hal_->close_channel(config_->channels[held.index], *held.state);
             }
         }
     }

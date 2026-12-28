@@ -198,8 +198,7 @@ SCADA_RT void HelperThread::cycle_loop() noexcept {
         HalChannelState* const state = state_.load(std::memory_order_acquire);
         if (state != nullptr &&
             serve_request(*setup_.hal, *setup_.channel, *state, *setup_.mailbox,
-                          *setup_.clock, &stop_, &abandoned_,
-                          &state_)) {
+                          *setup_.clock, &stop_, &abandoned_, &state_)) {
             if (abandoned_.load(std::memory_order_acquire)) {
                 return;  // given up on: nothing more (D-359)
             }
