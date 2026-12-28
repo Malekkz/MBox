@@ -21,7 +21,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace scada::io {
@@ -259,7 +258,10 @@ void open_and_write(HandedOver& out, const Keys& old_keys,
     ASSERT_EQ(out.hal->write_outputs(out.old->config.channels.at(0), *out.state,
                                      writes, results),
               HalStatus::OK);
-    ASSERT_EQ(detail::simulator_level(*out.state, 2), true);
+    // The level on the wire: low where the old lamp is `active_low` (#664).
+    const bool active_low =
+        old_keys.lamp.find("active_low: true") != std::string::npos;
+    ASSERT_EQ(detail::simulator_level(*out.state, 2), !active_low);
 }
 
 std::array<LineChange, 3> changes_of(const HandedOver& handed) {
@@ -287,17 +289,29 @@ TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
 }
 
 // A REPLACE output is a new output, requested by its `at_start`: `safe`
-// places its safe state (on), `hold` the fresh line's 0.
+// places its safe state (on), `hold` the fresh line's 0. The REPLACE comes
+// from a change of `active_low`. The new line's level is on the wire, so
+// `safe` on an `active_low` line is low (#664).
+struct ReplacedCase {
+    std::string old_lamp;
+    std::string next_lamp;
+    bool wire;  // the new line's level on the wire
+};
+
 TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
-    for (const auto& [at_start, expected] :
-         {std::pair<std::string, bool>{"safe", true}, {"hold", false}}) {
+    const std::string inverted =
+        "line: 2, direction: output, active_low: true, at_start: ";
+    const std::string plain = "line: 2, direction: output, at_start: ";
+    for (const ReplacedCase& each :
+         {ReplacedCase{inverted + "hold", plain + "safe", true},
+          ReplacedCase{inverted + "hold", plain + "hold", false},
+          ReplacedCase{plain + "hold", inverted + "safe", false}}) {
         HandedOver handed;
+        Keys old_keys;
+        old_keys.lamp = each.old_lamp;
         Keys next;
-        next.lamp =
-            "line: 2, direction: output, active_low: true, "
-            "at_start: " +
-            at_start;
-        open_and_write(handed, {}, next);
+        next.lamp = each.next_lamp;
+        open_and_write(handed, old_keys, next);
         ASSERT_FALSE(HasFatalFailure());
         const std::array<LineChange, 3> changes = changes_of(handed);
         ASSERT_EQ(changes[2].kind, LineChangeKind::REPLACE);
@@ -306,8 +320,8 @@ TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
                                             handed.next->config.channels.at(0),
                                             changes, *handed.state),
             HalStatus::OK);
-        EXPECT_EQ(detail::simulator_level(*handed.state, 2), expected)
-            << at_start;
+        EXPECT_EQ(detail::simulator_level(*handed.state, 2), each.wire)
+            << each.next_lamp;
     }
 }
 
