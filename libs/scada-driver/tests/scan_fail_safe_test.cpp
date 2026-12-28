@@ -586,8 +586,9 @@ TEST_F(ScanGenerationSafeTest, ASafeOutputHoldsUntilTheGenerationLimit) {
 // the helper would, so that each step is deterministic.
 class ScanHelperFailSafeTest : public ScanFailSafeTest {
 protected:
-    void SetUp() override {
-        set_up("");
+    void SetUp() override { on_helper(false); }
+    void on_helper(bool horn) {
+        set_up("", horn);
         slot_.hand_over(state_.get(), true);
         // From here, a HAL call outside serve() is the scan's (D-359).
         lines_.forbid_calls = true;
@@ -648,6 +649,30 @@ TEST_F(ScanHelperFailSafeTest, ControlLostWritesTheSafeStateThroughTheHelper) {
     EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
     EXPECT_EQ(failsafe(), 1);
     EXPECT_EQ(engine().counts(0).safe_writes, 1U);
+}
+
+class ScanHelperTwoOutputsTest : public ScanHelperFailSafeTest {
+protected:
+    void SetUp() override { on_helper(true); }
+};
+
+// A FAILED set_safe_state of a helper keeps the result of each line (D-411),
+// as one on the scan thread (AFailedSetSafeStateKeepsTheResultOfEachLine).
+TEST_F(ScanHelperTwoOutputsTest, AFailedSafeCallKeepsTheResultOfEachLine) {
+    seen_up();  // taken over; a read is out
+    ASSERT_TRUE(serve());
+    engine().request_fail_safe_shutdown();
+    clock_.advance(1);
+    engine().scan();  // the read applied; both safe writes posted
+    lines_.failed_at_write = 1;
+    ASSERT_TRUE(serve());
+    clock_.advance(1);
+    engine().scan();  // their results applied
+    EXPECT_EQ(engine().counts(0).safe_failures, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags_.point(0, HORN).quality, tag::Quality::BAD);
 }
 
 // A safe write out when its condition ends: its late answer settles no row

@@ -114,11 +114,12 @@ public:
     }
 
     // Takes the request `descriptor` of the output line of `point`, one of
-    // `size_points`'s. May throw std::bad_alloc, after which the caller
-    // still holds it.
+    // `size_points`'s. May throw std::bad_alloc, and nothing else, after
+    // which the caller still holds it: the place is noted before the
+    // descriptor is taken, and `output` gives no place past the last.
     void add_output(std::uint32_t point, int descriptor) {
+        output_of_[point] = static_cast<std::uint32_t>(outputs_.size());
         outputs_.push_back(descriptor);
-        output_of_.at(point) = static_cast<std::uint32_t>(outputs_.size() - 1);
     }
 
     // The request of the output line of `point`, -1 if it is none.

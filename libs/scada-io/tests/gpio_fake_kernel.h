@@ -288,11 +288,13 @@ public:
             return EBADF;
         }
         const Live& holds = held_lines->second;
+        bool any = false;
         for (std::uint32_t bit = 0; bit < holds.request.num_lines; ++bit) {
             const std::uint64_t mask = std::uint64_t{1} << bit;
             if ((values.mask & mask) == 0) {
                 continue;
             }
+            any = true;
             const std::uint32_t offset = gpio::offsets(holds.request)[bit];
             FakeLine& line = line_of(holds.chip, offset);
             if (!line.output) {
@@ -307,7 +309,7 @@ public:
                            .offset = offset,
                            .driven = line.driven});
         }
-        return 0;
+        return any ? 0 : EINVAL;
     }
 
     SCADA_RT [[nodiscard]] int get_values(
