@@ -8,6 +8,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "iio_dummy.h"
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
@@ -26,12 +27,14 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
+#include <sys/utsname.h>
+
+#include <charconv>
 
 #if SCADA_IT_GPIO_SIM
 #include <fcntl.h>
 #include <linux/gpio.h>
 #include <sys/ioctl.h>
-#include <sys/utsname.h>
 #endif
 #include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
@@ -5935,6 +5938,236 @@ TEST_F(IoGpioSim, ALineInUseIsRetriedUntilItIsFree) {
     EXPECT_TRUE(stops());
 }
 #endif  // SCADA_IT_GPIO_SIM
+
+// scada-io against the kernel's IIO dummy driver (#107 slice 107-h2, D-403):
+// a device of iio_dummy, made through configfs for each test. Its own CTest
+// test, labelled `root` and `board`: where iio_dummy or configfs is missing,
+// or not root, the program ends with status 77 before any test runs
+// (D-294), and is reported as not run; with SCADA_REQUIRE_IIO_DUMMY=1 (the
+// pipeline, which loads the module, D-403) that fails instead. It never
+// loads a module or mounts anything. The dummy's inputs are fixed values
+// the driver sets, so a value is checked against the device's own `_raw`.
+// Whether `text` is one decimal integer and nothing else, into `integer`.
+bool from_chars_whole(const std::string& text, std::int64_t& integer) {
+    const std::span<const char> chars(text);
+    const char* const end = std::to_address(chars.end());
+    const std::from_chars_result read =
+        std::from_chars(chars.data(), end, integer);
+    return read.ec == std::errc{} && read.ptr == end;
+}
+
+class IoIioDummy : public ScanProcess {
+protected:
+    IoIioDummy() {
+        driver_command = "SCADA_IO_COMMAND";
+        driver_heartbeat_ms = false;
+    }
+
+    static void SetUpTestSuite() {
+        utsname about{};
+        if (::uname(&about) == 0) {
+            std::cout << "iio_dummy test kernel: " << std::data(about.release)
+                      << " " << std::data(about.machine) << "\n";
+        }
+        const std::string why = IioDummy::unavailable();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no thread runs yet
+        const char* const required = std::getenv("SCADA_REQUIRE_IIO_DUMMY");
+        if (required != nullptr && std::string_view(required) == "1") {
+            if (!why.empty()) {
+                ADD_FAILURE() << why << " (SCADA_REQUIRE_IIO_DUMMY=1)";
+            }
+            return;
+        }
+        skip_program_if(!why.empty(), why);
+    }
+
+    void SetUp() override {
+        ScanProcess::SetUp();
+        set_runtime_dir(temp_dir() / "run");
+        ASSERT_TRUE(fs::create_directory(runtime_dir()));
+        std::string why;
+        std::optional<IioDummy> made = IioDummy::create(why);
+        if (!made.has_value()) {
+            FAIL() << why;
+        }
+        dummy_.emplace(std::move(*made));
+    }
+
+    void TearDown() override {
+        ScanProcess::TearDown();
+        // A device left behind fails the test (D-403): its directory stays
+        // in configfs.
+        if (dummy_.has_value()) {
+            EXPECT_TRUE(dummy_->remove()) << "the iio_dummy device was left";
+        }
+        dummy_.reset();
+    }
+
+    // The device; only after a SetUp that made it.
+    [[nodiscard]] IioDummy& dummy() {
+        if (!dummy_.has_value()) {
+            std::abort();
+        }
+        return *dummy_;
+    }
+
+    // scada-io on channel c1 of the dummy device, with `points` of device
+    // d1, each a FLOAT64 tag named in `tags`, against scada-tagd.
+    bool start_io(const std::vector<std::string>& tags,
+                  std::string_view points) {
+        std::vector<std::pair<std::string, std::string>> typed;
+        typed.reserve(tags.size());
+        for (const std::string& tag : tags) {
+            typed.emplace_back("d1." + tag, "float64");
+        }
+        start_tagd({ChannelTags{.name = "c1",
+                                .tags = {},
+                                .owner = "io.scan",
+                                .typed_tags = std::move(typed)}});
+        const std::string yaml =
+            "channels:\n"
+            "  - protocol: io\n"
+            "    file: drivers/io/c1.yaml\n"
+            "    channel: { name: c1, backend: iio, device: " +
+            dummy().name() +
+            ", reconnect: { min: 1s, max: 2s } }\n"
+            "    devices:\n"
+            "      - name: d1\n"
+            "        points:\n" +
+            std::string(points);
+        add_active(1, ID_A, yaml);
+        if (HasFatalFailure() || !launch()) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    // `tag` reads, GOOD, the value of the dummy's `channel`, as the device
+    // gives it now.
+    ::testing::AssertionResult reads_raw(const std::string& tag,
+                                         std::string_view channel) {
+        const std::optional<std::string> text = dummy().raw(channel);
+        std::int64_t integer = 0;
+        const bool parsed =
+            text.has_value() && from_chars_whole(*text, integer);
+        if (!parsed) {
+            return ::testing::AssertionFailure()
+                   << "the dummy gives no integer for " << channel << "_raw";
+        }
+        const auto want = static_cast<double>(integer);
+        return reads_so(tag, good_so([want](std::uint64_t value) {
+                            return std::bit_cast<double>(value) == want;
+                        }));
+    }
+
+    // SIGTERM ends scada-io with exit 0.
+    ::testing::AssertionResult stops() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The record of the channel's failed open, with `reason` in it.
+    ::testing::AssertionResult not_opened(const std::string& reason) {
+        if (driver().wait_for_error(
+                [&reason](std::string_view err) {
+                    return has_record(err,
+                                      {"io-iio-channel-not-opened", reason});
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << "no io-iio-channel-not-opened with " << reason << ": "
+               << driver().err();
+    }
+
+private:
+    std::optional<IioDummy> dummy_;
+};
+
+// A FLOAT64 input point `name` on IIO channel `channel`.
+std::string iio_input(std::string_view name, std::string_view channel) {
+    return "          - { name: " + std::string(name) +
+           ", value_type: float64, address: { channel: " +
+           std::string(channel) + " } }\n";
+}
+
+// A single-ended and a differential channel of the dummy reach their tags
+// GOOD, each the integer its `_raw` gives, through a helper thread with the
+// backend's fixed bound of 1 s (DI 13.1; D-403).
+TEST_F(IoIioDummy, TheInputsOfADummyDeviceReachTheirTags) {
+    ASSERT_TRUE(start_io({"single", "difference"},
+                         iio_input("single", "in_voltage0") +
+                             iio_input("difference", "in_voltage1-voltage2")));
+    EXPECT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    EXPECT_TRUE(reads_raw("d1.difference", "in_voltage1-voltage2"));
+    EXPECT_TRUE(has_record(driver().err(),
+                           {R"(MESSAGE_ID="io-channel-placement")",
+                            R"(CHANNEL="c1")", R"(PLACEMENT="helper")",
+                            R"(WHY="iio")", R"(CALL_BOUND_NS="1000000000")"}))
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// A device not on the unit at the start: the channel is ABSENT, with its
+// record, and is opened and read when the device appears, without a
+// restart (DI 13.5: an ABSENT open is retried at the maximum back-off).
+TEST_F(IoIioDummy, ADeviceThatAppearsLaterIsFoundWithoutARestart) {
+    ASSERT_TRUE(dummy().unplug());
+    ASSERT_TRUE(start_io({"single"}, iio_input("single", "in_voltage0")));
+    // The record's REASON escapes the quotes around the name (11.3).
+    ASSERT_TRUE(
+        not_opened(R"(no IIO device named \")" + dummy().name() + R"(\")"));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    ASSERT_TRUE(dummy().plug());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open")"));
+    EXPECT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    EXPECT_TRUE(stops());
+}
+
+// A channel the device does not have is ABSENT, naming its point.
+TEST_F(IoIioDummy, AChannelNotOnTheDeviceIsAbsent) {
+    ASSERT_TRUE(start_io({"missing"}, iio_input("missing", "in_voltage9")));
+    EXPECT_TRUE(not_opened("no channel in_voltage9 on the IIO device"));
+    EXPECT_TRUE(has_record(
+        driver().err(), {"io-iio-channel-not-opened", R"(POINTS="missing")"}))
+        << driver().err();
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(stops());
+}
+
+// A channel the device gives only processed (`in_steps_input`) is FAILED,
+// as the SCADA reviewer ruled (Q2 of the 107-h1 plan, D-403).
+TEST_F(IoIioDummy, AProcessedOnlyChannelIsFailed) {
+    ASSERT_TRUE(start_io({"steps"}, iio_input("steps", "in_steps")));
+    EXPECT_TRUE(not_opened(
+        "channel in_steps has no `_raw` (only `_input`); not supported"));
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="failed")"));
+    EXPECT_TRUE(stops());
+}
+
+// The device removed under the running backend: the held descriptors answer
+// ENODEV, and the points go BAD within the wait, with scada-io neither
+// crashing nor wedged, so it stops cleanly. What follows (the channel ended,
+// ABSENT, and read again when the device is back, as IoGpioSim's unplug
+// test has it) is 107-f2's: on a helper GONE is a failed call until then
+// (DI 13.5), so this test asserts only what holds either way, and 107-f2
+// extends it (D-403).
+TEST_F(IoIioDummy, ADeviceRemovedMakesItsPointsBadAndTheProcessStops) {
+    ASSERT_TRUE(start_io({"single"}, iio_input("single", "in_voltage0")));
+    ASSERT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    ASSERT_TRUE(dummy().unplug());
+    EXPECT_TRUE(reads_so("d1.single", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD;
+    }));
+    EXPECT_TRUE(stops());
+}
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 
