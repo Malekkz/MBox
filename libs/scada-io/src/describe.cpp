@@ -679,9 +679,28 @@ void refuse_not_applied(Describer& describer, NodeId address,
     }
 }
 
+// `invert: true` on a scada-io point, input or output (CF-672, #664): the
+// framework compiles `invert` for every protocol (CS 4.7), but a local line's
+// inversion is `active_low`. `invert: false`, the default, changes nothing
+// and is accepted; a value that is not a bool is the framework's CF-641.
+void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+    const std::optional<NodeId> invert = describer.child(node, "invert");
+    if (!invert) {
+        return;
+    }
+    const Result<bool> read = conf::to_bool(describer.document(), *invert);
+    if (read.ok() && read.value()) {
+        describer.refuse(CF_INVERT_ON_IO_LINE, *invert,
+                         std::string(name) +
+                             ": invert is not used on scada-io lines; use "
+                             "active_low");
+    }
+}
+
 // One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
                     std::string_view channel_name, CompiledPoint& out) {
+    refuse_invert(describer, node, out.name);
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
