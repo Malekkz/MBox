@@ -945,6 +945,27 @@ TEST_F(ScanTwoOutputsTest, TheSafeWritesGoBeforeTheOrders) {
     EXPECT_LT(lines_.last_safe_call, lines_.last_write_call);
 }
 
+// A failed set_safe_state keeps the result of each line (D-411): the row
+// whose line was written is APPLIED and not written again, the one whose
+// line is not known stays PENDING, counted as a refusal, and is repeated.
+TEST_F(ScanTwoOutputsTest, AFailedSetSafeStateKeepsTheResultOfEachLine) {
+    seen_up();
+    engine().request_fail_safe_shutdown();
+    lines_.failed_at_write = 1;
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(engine().counts(0).safe_failures, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags_.point(0, HORN).quality, tag::Quality::BAD);
+    clock_.advance(2 * RETRY_NS);
+    engine().scan();
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::APPLIED);
+    EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 1U);
+    EXPECT_EQ(safe_writes(), 1U);  // the lamp's, once
+}
+
 // A failed `write_outputs` makes the device unusable until a read
 // succeeds; that read is its return, and a PENDING row is sent at once,
 // not at its retry.

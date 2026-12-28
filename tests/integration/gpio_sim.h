@@ -58,6 +58,13 @@ public:
     // input line that nobody drives reads. False if the kernel refused.
     [[nodiscard]] bool pull(std::size_t bank, unsigned offset, bool high) const;
 
+    // The level of line `offset` of bank `bank` now: what an output drives
+    // it at, else its pull. A released line falls back to its pull, so a
+    // level opposite to it shows that the line is held. Nothing if the
+    // kernel gave none.
+    [[nodiscard]] std::optional<bool> level(std::size_t bank,
+                                            unsigned offset) const;
+
 private:
     struct Bank {
         std::string label;
@@ -65,6 +72,10 @@ private:
     };
 
     explicit GpioSim(TempDirectory item) : item_(std::move(item)) {}
+
+    // The attribute `name` of line `offset` of bank `bank` in sysfs.
+    [[nodiscard]] std::string line_attribute(std::size_t bank, unsigned offset,
+                                             const std::string& name) const;
 
     // Reads the live device's name and its chips' names; why not, or
     // empty.

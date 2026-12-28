@@ -367,6 +367,35 @@ TEST_F(ScanOrdersTest, AFailedWriteOutputsAnswersEveryOrderNotWritten) {
     EXPECT_FALSE(lines().lines[5].level);
 }
 
+// A failed call whose lines have results of their own (D-411): the order
+// that moved its line is answered OK and shown, the one whose line is not
+// known NO_RESPONSE, never "nothing sent"; the device is DEMOTED all the
+// same (D-344), with one error (11.1).
+TEST_F(ScanOrdersTest, AFailedCallKeepsTheResultOfEachLine) {
+    lines().failed_at_write = 1;
+    Order lamp = order(LAMP, OrderList::ON);
+    Order valve = order(VALVE, OrderList::ON);
+    admit(lamp);
+    admit(valve);
+    engine().scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 2U);
+    EXPECT_EQ(taken.at(0).status, SCADA_RESULT_OK);
+    EXPECT_EQ(taken.at(1).status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(taken.at(1).reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(taken.at(0).sent && taken.at(1).sent);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags().point(0, VALVE).quality, tag::Quality::BAD);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_EQ(engine().counts(0).write_failures, 1U);
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    EXPECT_EQ(counts.errors, 1U);
+    EXPECT_EQ(counts.last_status, static_cast<std::int64_t>(HalStatus::FAILED));
+}
+
 // 8.10: written, not confirmed.
 TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
     Order valve_on = order(VALVE, OrderList::ON);

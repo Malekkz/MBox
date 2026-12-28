@@ -86,6 +86,10 @@ struct TestLines {
     // before it are written and OK, it and the rest NOT_WRITTEN, the call
     // answers GONE and `gone` is set (a chip unplugged mid-call, #525).
     std::optional<std::uint32_t> gone_at_write;
+    // The next write call fails at its write of this index: that one is
+    // UNKNOWN, the others are written and OK, and the call answers FAILED, as
+    // a backend with a request for each line does (D-411).
+    std::optional<std::uint32_t> failed_at_write;
     std::uint32_t failing_writes = 0;   // the next N write_outputs fail
     std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
