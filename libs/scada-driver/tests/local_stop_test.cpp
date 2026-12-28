@@ -954,7 +954,8 @@ protected:
 
     // The next generation (D-355): its runner opens the channel, as the
     // kept lines name it, and its scan takes the state over and reads.
-    void run_next_generation() {
+    // The next generation's scan thread, started, its channels assigned.
+    void start_next() {
         next_thread_ = next_runner_.make_writer(nullptr, std::nullopt, clock_,
                                                 &scada_tag_write);
         ASSERT_TRUE(next_thread_->start().ok());
@@ -962,6 +963,57 @@ protected:
                         .assign(*next_thread_, next_.config.channels, clock_, 0,
                                 queue_, nullptr)
                         .ok());
+    }
+    // A generation change that hands the live channel over (D-404), in the
+    // driver's order (poll_local): reconfigure, the seeds, then the states;
+    // the next scan takes it over as HANDED, on a helper, and reads.
+    void hand_to_next() {
+        join_scan();
+        runner_.keep(kept_);
+        kept_.hand_over(next_.config);
+        ASSERT_TRUE(kept_.reopens().empty());  // live: handed, not reopened
+        start_next();
+        ASSERT_FALSE(HasFatalFailure());
+        std::uint64_t failures = 0;
+        kept_.reconfigure(next_.config, failures);
+        ASSERT_EQ(failures, 0U);
+        for (const detail::KeptLines::SeedAt& seeded : kept_.take_seeds()) {
+            next_runner_.seed(seeded.place, seeded.seed);
+        }
+        std::vector<detail::KeptLines::Handed> handed = kept_.take_handed();
+        ASSERT_EQ(handed.size(), 1U);
+        ASSERT_EQ(next_runner_.adopt_handed(handed.front().index,
+                                            std::move(handed.front().state)),
+                  nullptr);
+        kept_.close();
+        next_scan().begin(one_channel_begin());
+        (void)next_runner_.poll(clock_.monotonic_ns());
+        ASSERT_TRUE(
+            eventually([&] { return next_scan().counts(0).reads > 0; }));
+    }
+    // After a GONE on the next generation's channel: the scan takes it, the
+    // main thread takes the state back and closes it, then opens the
+    // channel again at the maximum back-off from then (13.5), polled past.
+    void closed_and_reopened() {
+        ASSERT_TRUE(
+            eventually([&] { return next_scan().counts(0).gone == 1U; }));
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns());
+            return lines_hal_.closes == 1U;
+        }));
+        const std::int64_t back_off =
+            next_.config.channels.at(0).connection.reconnect_max_ns;
+        ASSERT_TRUE(eventually([&] {
+            (void)next_runner_.poll(clock_.monotonic_ns() + back_off);
+            return lines_hal_.reopens == 1U;
+        }));
+    }
+    [[nodiscard]] detail::ScanThread& next_scan() {
+        return dynamic_cast<detail::ScanThread&>(*next_thread_);
+    }
+    void run_next_generation() {
+        start_next();
+        ASSERT_FALSE(HasFatalFailure());
         for (const std::size_t index : kept_.reopens()) {
             next_runner_.reopen_next(index);
         }
@@ -1127,6 +1179,29 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
                          "OUTPUT=lamp_cmd|EVENT=reopen|"
                          "CONDITION=none|FROM=none|TO=none|"),
               1U);
+}
+
+// f2a meets the hand-over (D-404, D-406; the lead on PR 654): a state
+// handed to the next generation is placed again, here on a helper, and
+// taken over as HANDED with no open. When its device goes away on that
+// helper, the GONE ends the channel as any other: the state is given back,
+// the opener closes it once and opens the channel again as a REOPEN.
+TEST_F(ScanRunnerKeep, AHandedStateOnAHelperThatGoesAwayIsClosedAndReopened) {
+    const std::uint32_t opens_before = lines_hal_.opens;
+    hand_to_next();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.opens, opens_before);  // handed: not opened
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    // Its device goes away under the helper's read.
+    lines_hal_.gone.store(true);
+    closed_and_reopened();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_hal_.closes, 1U);  // the handed state, once
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.opens, opens_before + 1U);
+    // Placed on a helper each time: the first generation's open, the
+    // hand-over and the reopen.
+    EXPECT_EQ(count_with(logged(), "PLACEMENT=helper"), 3U);
 }
 
 // The runner with a queue whose half is less than the records left.
