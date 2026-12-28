@@ -69,13 +69,16 @@ public:
     // bound, which the scan's stall rule of a helper channel reads (13.1;
     // D-359); the cap when not given, so that a stall is never early.
     // `reopen`: the open was a REOPEN, which the scan's take-over follows
-    // (13.5; D-351). Once, or again after `reclaim`.
+    // (13.5; D-351). `movable`: 13.1's slow-call rule may move the channel
+    // to a helper, its placement not being an explicit `every_cycle`
+    // (D-410). Once, or again after `reclaim`.
     void hand_over(HalChannelState* state, bool helper = false,
                    std::int64_t call_bound_ns = MAX_CALL_BOUND_NS,
-                   bool reopen = false) noexcept {
+                   bool reopen = false, bool movable = false) noexcept {
         call_bound_ns_.store(call_bound_ns, std::memory_order_release);
         helper_.store(helper, std::memory_order_release);
         reopen_.store(reopen, std::memory_order_release);
+        movable_.store(movable, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
     }
@@ -87,6 +90,11 @@ public:
     // (13.5; D-351), so its take-over is a reopen's.
     SCADA_RT [[nodiscard]] bool reopened() const noexcept {
         return reopen_.load(std::memory_order_acquire);
+    }
+    // Scan thread, after reading OPEN: 13.1's slow-call rule may move the
+    // channel (its placement is not an explicit `every_cycle`; D-410).
+    SCADA_RT [[nodiscard]] bool movable() const noexcept {
+        return movable_.load(std::memory_order_acquire);
     }
     // Scan thread, after reading OPEN: the call bound of the placement.
     SCADA_RT [[nodiscard]] std::int64_t call_bound_ns() const noexcept {
@@ -142,6 +150,7 @@ private:
     std::atomic<bool> adopted_{false};
     std::atomic<bool> helper_{false};
     std::atomic<bool> reopen_{false};
+    std::atomic<bool> movable_{false};
     std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };

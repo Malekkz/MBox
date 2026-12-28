@@ -150,6 +150,12 @@ public:
     // For tests only: called on the scan thread once its worker is built,
     // before the worker is published and runs; none by default. Main
     // thread, before `begin`.
+    // For tests only (D-410), main thread, before `begin`: the worker arms
+    // 13.1's slow-call rule whatever the scheduling
+    // (ScanWorker::assume_realtime_for_tests).
+    void assume_realtime_for_tests(bool assumed) noexcept {
+        assume_realtime_ = assumed;
+    }
     void set_built_hold(void (*hold)(void*), void* context) noexcept {
         built_hold_ = hold;
         built_hold_context_ = context;
@@ -238,6 +244,7 @@ private:
     int priority_ = 0;
     void (*built_hold_)(void*) = nullptr;
     void* built_hold_context_ = nullptr;
+    bool assume_realtime_ = false;
 
     std::span<const CompiledChannel> channels_;
     ChannelOpener* opener_ = nullptr;
@@ -354,6 +361,12 @@ public:
                TagWakeFn wake = &scada_tag_notify_wake) noexcept
         : hal_(&hal), period_ns_(period_ns), wake_(wake) {}
 
+    // For tests only (D-410), before `make_writer`: each scan thread made
+    // from now on arms 13.1's slow-call rule whatever its scheduling
+    // (DriverSettings::assume_realtime_for_tests).
+    void assume_realtime_for_tests(bool assumed) noexcept {
+        assume_realtime_ = assumed;
+    }
     // A ScanThread. May throw std::bad_alloc.
     [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
         scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
@@ -441,6 +454,13 @@ private:
     void log_demotions(std::int64_t now) noexcept;
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
+    // Logs `io-slow-calls` (DI 11.3, 13.1; D-410) for the slow calls of each
+    // channel whose slow-call rule is not armed (the normal scheduler, or an
+    // explicit `every_cycle`), limited as `io-helper-stalled` is: counted
+    // and alarmed, never moved. An armed channel's slow calls are 13.1's
+    // window's, and no record.
+    void log_slow_calls(std::int64_t now) noexcept;
+    bool log_slow_call(const StallLog::Record& record) noexcept;
     // Logs `io-sample-kind` once for each device whose scan has seen a
     // sample of another kind than its point's raw type (DI 5.1, 11.3;
     // D-376); one the queue refuses goes at a later poll.
@@ -485,6 +505,7 @@ private:
     const Hal* hal_;
     std::int64_t period_ns_;
     TagWakeFn wake_;
+    bool assume_realtime_ = false;
     std::unique_ptr<ChannelOpener> opener_;
     // Set at the assign.
     ScanThread* scan_ = nullptr;
@@ -500,6 +521,14 @@ private:
     std::vector<bool> kinds_logged_;
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
+    // `io-slow-calls`' limit, the same as the stalls' (D-410); per channel,
+    // the slow calls last seen, those of them not armed, and the scan's
+    // cycles at the channel's last record (its CYCLES).
+    std::optional<StallLog> slow_;
+    std::vector<StallLog::Record> slow_records_;
+    std::vector<std::uint64_t> slow_seen_;
+    std::vector<std::uint64_t> slow_unarmed_;
+    std::vector<std::uint64_t> slow_logged_cycles_;
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;

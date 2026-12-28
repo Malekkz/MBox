@@ -408,6 +408,7 @@ Status ScanThread::build() noexcept {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
     worker_holder_->set_log(log_);
+    worker_holder_->assume_realtime_for_tests(assume_realtime_);
     worker_holder_->set_cycle_hook(&ScanThread::after_cycle, this);
     engine_ready_.store(engine_.get(), std::memory_order_release);
     return {};
@@ -525,8 +526,10 @@ void ScanThread::run() noexcept {
 std::unique_ptr<ChannelThread> ScanRunner::make_writer(
     scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
     TagWriteFn write) const {
-    return std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
-                                        period_ns_, wake_);
+    auto made = std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
+                                             period_ns_, wake_);
+    made->assume_realtime_for_tests(assume_realtime_);
+    return made;
 }
 
 Status ScanRunner::assign(ChannelThread& thread,
@@ -553,6 +556,11 @@ Status ScanRunner::assign(ChannelThread& thread,
         demotions_.emplace(keys_.size());
         kinds_logged_.assign(keys_.size(), false);
         stalls_.emplace(channels.size());
+        slow_.emplace(channels.size());
+        slow_records_.reserve(2 * channels.size());
+        slow_seen_.assign(channels.size(), 0);
+        slow_unarmed_.assign(channels.size(), 0);
+        slow_logged_cycles_.assign(channels.size(), 0);
         helpers_.clear();
         helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
@@ -610,6 +618,7 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     }
     log_demotions(now);
     log_stalls(now);
+    log_slow_calls(now);
     log_sample_kinds();
     log_uncertain(now);
     drain_journal();
@@ -809,6 +818,59 @@ void ScanRunner::log_stalls(std::int64_t now) noexcept {
         if (!log_stall(record)) {
             stalls_->give_back(record);
         }
+    }
+}
+
+void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !slow_.has_value()) {
+        return;
+    }
+    // Within the room reserved at the assign: no allocation.
+    slow_records_.clear();
+    try {
+        for (std::size_t index = 0; index < slow_seen_.size(); ++index) {
+            const ScanCounts counts = scan_->counts(index);
+            const std::uint64_t added = counts.slow_calls - slow_seen_[index];
+            slow_seen_[index] = counts.slow_calls;
+            if (!counts.slow_rule_armed) {
+                slow_unarmed_[index] += added;
+            }
+            slow_->look(index, slow_unarmed_[index], now, slow_records_);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // not reached: the room was reserved (above)
+    }
+    for (const StallLog::Record& record : slow_records_) {
+        if (!log_slow_call(record)) {
+            slow_->give_back(record);
+        }
+    }
+}
+
+bool ScanRunner::log_slow_call(const StallLog::Record& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr ||
+        record.channel >= slow_logged_cycles_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const std::uint64_t cycles = scan_->counts(record.channel).cycles;
+    try {
+        const std::string count = std::to_string(record.episodes);
+        const std::string window =
+            std::to_string(cycles - slow_logged_cycles_[record.channel]);
+        const bool pushed = log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a local channel's HAL calls on the scan thread took longer than "
+            "1 ms: counted, not moved to a helper",
+            {{"MESSAGE_ID", "io-slow-calls"},
+             {"CHANNEL", scan_->channel_name(record.channel)},
+             {"SLOW_CALLS", count},
+             {"CYCLES", window}});
+        if (pushed) {
+            slow_logged_cycles_[record.channel] = cycles;
+        }
+        return pushed;
+    } catch (const std::bad_alloc&) {
+        return false;
     }
 }
 

@@ -61,6 +61,7 @@ constexpr std::string_view USAGE =
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
     "           [--gone-at-held-write] [--fail-level-opens K]\n"
+    "           [--assume-realtime]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -95,6 +96,9 @@ constexpr std::string_view USAGE =
     "GONE, and the reads too until the channel is closed.\n"
     "--fail-level-opens makes the next K opens of a channel with an output\n"
     "at the level written last answer FAILED.\n"
+    "--assume-realtime arms the slow-call rule of 13.1 as if the scan ran\n"
+    "under SCHED_FIFO, its scheduling unchanged (D-410). This program's\n"
+    "only; scada-io and the drivers refuse it.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
     "level=G` is printed on standard error once the HAL is destroyed, before\n"
@@ -299,6 +303,10 @@ private:
         }
         if (arg == "--helper") {
             options_.helper = true;
+            return true;
+        }
+        if (arg == "--assume-realtime") {
+            settings.assume_realtime_for_tests = true;
             return true;
         }
         if (arg == "--failing-warning-ms") {
