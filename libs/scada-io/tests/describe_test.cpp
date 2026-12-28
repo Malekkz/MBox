@@ -15,11 +15,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <utility>
 
 namespace scada::io {
 namespace {
@@ -342,34 +342,49 @@ std::optional<driver::AnalogRule> analog_of(const IoCompiled& compiled) {
 // kinds that take `channel`, and compiled to the framework's analog rule,
 // which clamps the scaled value and then filters it (B.2; DI 5.1, D-412).
 // CF-670 (D-405) is withdrawn.
+// One address's keys and the analog rule they compile to.
+struct AnalogCase {
+    const char* keys;
+    std::int64_t filter_ns;
+    bool clamp;
+    double min;
+    double max;
+};
+
+// `v` on `channel` with `each.keys` compiles, with no CF-670, to the rule
+// `each` gives.
+::testing::AssertionResult compiles_to(const char* channel,
+                                       const AnalogCase& each) {
+    const IoCompiled compiled = compile_analog(channel, each.keys);
+    if (!compiled.status.ok() ||
+        compiled.errors.find("CF-670") != std::string::npos) {
+        return ::testing::AssertionFailure() << compiled.errors;
+    }
+    const std::optional<driver::AnalogRule> rule = analog_of(compiled);
+    if (!rule.has_value()) {
+        return ::testing::AssertionFailure() << "no analog rule";
+    }
+    if (rule->filter_ns != each.filter_ns || rule->clamp != each.clamp ||
+        rule->min != each.min || rule->max != each.max) {
+        return ::testing::AssertionFailure()
+               << "filter_ns " << rule->filter_ns << " clamp " << rule->clamp
+               << " [" << rule->min << ", " << rule->max << "]";
+    }
+    return ::testing::AssertionSuccess();
+}
+
 TEST(IoDescribe, AFilterAndAClampCompileToTheAnalogRule) {
-    constexpr std::int64_t MS = 1'000'000;
-    struct Case {
-        const char* keys;
-        std::int64_t filter_ns;
-        bool clamp;
-        double min;
-        double max;
-    };
-    const std::array<Case, 5> cases = {{
-        {", filter: 1ms", MS, false, 0, 0},
-        {", filter: 60s", 60'000 * MS, false, 0, 0},
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    const std::array<AnalogCase, 5> cases = {{
+        {", filter: 1ms", NS_PER_MS, false, 0, 0},
+        {", filter: 60s", 60'000 * NS_PER_MS, false, 0, 0},
         {", clamp: [0, 5]", 0, true, 0, 5},
         {", clamp: [-1, -1]", 0, true, -1, -1},
-        {", filter: 1s, clamp: [0, 5]", 1'000 * MS, true, 0, 5},
+        {", filter: 1s, clamp: [0, 5]", 1'000 * NS_PER_MS, true, 0, 5},
     }};
     for (const char* channel : ANALOG_CHANNELS) {
-        for (const Case& each : cases) {
-            SCOPED_TRACE(std::string(channel) + each.keys);
-            const IoCompiled compiled = compile_analog(channel, each.keys);
-            ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-            EXPECT_EQ(compiled.errors.find("CF-670"), std::string::npos);
-            const std::optional<driver::AnalogRule> rule = analog_of(compiled);
-            ASSERT_TRUE(rule.has_value());
-            EXPECT_EQ(rule->filter_ns, each.filter_ns);
-            EXPECT_EQ(rule->clamp, each.clamp);
-            EXPECT_EQ(rule->min, each.min);
-            EXPECT_EQ(rule->max, each.max);
+        for (const AnalogCase& each : cases) {
+            EXPECT_TRUE(compiles_to(channel, each)) << channel << each.keys;
         }
     }
 }

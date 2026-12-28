@@ -133,8 +133,8 @@ TEST(HandOverClassify, AFilterOrClampChangeIsNotSame) {
         const std::array<LineChange, 3> out = classify({}, next);
         EXPECT_TRUE(is(out[1], LineChangeKind::RECONFIGURE, 1));
         EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
-        Keys same = next;
-        const std::array<LineChange, 3> unchanged = classify(next, same);
+        const Keys old = next;
+        const std::array<LineChange, 3> unchanged = classify(old, next);
         EXPECT_TRUE(is(unchanged[1], LineChangeKind::SAME, 1));
     }
 }
