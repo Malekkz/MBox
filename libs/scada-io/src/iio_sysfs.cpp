@@ -105,7 +105,8 @@ SCADA_RT std::optional<double> parse_raw(std::span<const char> text) noexcept {
         return std::nullopt;
     }
     const auto value = static_cast<double>(magnitude);
-    return negative ? -value : value;
+    // `-0` is 0, not the binary64's negative zero.
+    return negative && magnitude != 0 ? -value : value;
 }
 
 SysfsTree::SysfsTree(std::string root) noexcept : root_(std::move(root)) {}

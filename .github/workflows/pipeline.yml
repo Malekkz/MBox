@@ -208,6 +208,12 @@ jobs:
       - name: Probe for gpio-sim (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-gpio-sim.sh
+      # Whether the runner's kernel has the IIO dummy driver, for the iio
+      # backend's process test (#107, box 2): read only, loads nothing and
+      # never fails the job. Loading it is the owner's decision.
+      - name: Probe for the IIO dummy driver (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-iio-dummy.sh
       # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
       # the committee's approval): loaded on GitHub-hosted runners only,
       # which are discarded after the job, so it is never unloaded. A
@@ -350,6 +356,12 @@ jobs:
       - name: Probe for gpio-sim (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-gpio-sim.sh
+      # Whether the runner's kernel has the IIO dummy driver, for the iio
+      # backend's process test (#107, box 2): read only, loads nothing and
+      # never fails the job. Loading it is the owner's decision.
+      - name: Probe for the IIO dummy driver (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-iio-dummy.sh
       # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
       # the committee's approval): loaded on GitHub-hosted runners only,
       # which are discarded after the job, so it is never unloaded. A

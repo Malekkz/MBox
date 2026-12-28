@@ -108,7 +108,8 @@ private:
 // The value of a `_raw` attribute's text, the integer the converter gave:
 // an optional `-`, 1 to 16 decimal digits, at most 2^53 in magnitude (so
 // that the binary64 sample holds it exactly), and an optional newline;
-// nothing else. Empty for any other text. Outside input. Allocates nothing.
+// nothing else; `-0` is 0. Empty for any other text. Outside input. Allocates
+// nothing.
 SCADA_RT [[nodiscard]] std::optional<double> parse_raw(
     std::span<const char> text) noexcept;
 

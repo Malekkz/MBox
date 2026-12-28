@@ -806,6 +806,20 @@ protected:
         return lines_.snapshot();
     }
 
+    // The records the main thread's log queue holds.
+    [[nodiscard]] virtual std::size_t queue_records() const { return 16; }
+
+    // The scan ends with nothing begun, as at a failed start.
+    void end_scan() { join(); }
+
+    // The scan published row `row` APPLIED.
+    [[nodiscard]] bool applied(std::uint32_t row) {
+        return eventually([&] {
+            return scan().engine()->fail_safe_state(row) ==
+                   detail::FailSafeState::APPLIED;
+        });
+    }
+
     [[nodiscard]] TestLines& hal_lines() { return lines_hal_; }
     [[nodiscard]] detail::ScanRunner& runner() { return runner_; }
 
@@ -815,7 +829,8 @@ private:
             std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
         ASSERT_TRUE(logger.ok());
         logger_ = std::make_unique<Logger>(std::move(logger).value());
-        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        Result<std::shared_ptr<LogQueue>> queue =
+            logger_->make_queue(queue_records());
         ASSERT_TRUE(queue.ok());
         queue_ = queue.value();
     }
@@ -860,6 +875,24 @@ TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
     EXPECT_EQ(count_with(at_close, "TO=applied"), 1U);
     EXPECT_EQ(count_with(at_close, "EVENT=uncontrolled"), 1U);
     EXPECT_EQ(at_close, logged());
+}
+
+// The runner with a queue whose half is less than the records left.
+class ScanRunnerLastLook : public ScanRunnerEnd {
+protected:
+    [[nodiscard]] std::size_t queue_records() const override { return 4; }
+};
+
+// No look comes after the close, so it takes every record left, not the
+// half queue that a look takes (#640, D-399).
+TEST_F(ScanRunnerLastLook, TheCloseTakesEveryRecord) {
+    runner().generation_limit();
+    ASSERT_TRUE(applied(0));
+    end_scan();
+    ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
+    EXPECT_EQ(runner().close_all(), 0U);
+    // The lamp's: the start, the first write and its answer.
+    EXPECT_EQ(count_with(logged(), "io-failsafe|OUTPUT=lamp_cmd"), 3U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

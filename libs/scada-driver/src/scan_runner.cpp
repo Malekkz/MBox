@@ -624,7 +624,7 @@ void ScanRunner::feed_refusal(int code,
     }
 }
 
-void ScanRunner::drain_journal() noexcept {
+void ScanRunner::drain_journal(bool last) noexcept {
     ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
     if (engine == nullptr || engine->fail_safe_rows() == 0) {
         return;
@@ -638,7 +638,7 @@ void ScanRunner::drain_journal() noexcept {
         journal_ = std::move(made).value();
         journal_->set_log(log_);
     }
-    (void)journal_->drain(*engine);
+    (void)(last ? journal_->drain_last(*engine) : journal_->drain(*engine));
 }
 
 DemotionLog::DemotionLog(std::size_t devices)
@@ -968,11 +968,12 @@ std::size_t ScanRunner::close_all() noexcept {
         // Every row's end, then the journal, then the lines (13.5). The rows
         // still PENDING are journalled NOT_APPLIED there, a stuck helper's
         // included.
-        drain_journal();
+        drain_journal(true);
         return ending_
             ->finish([this](const FailSafeRecord& record) {
                 if (journal_ != nullptr && scan_ != nullptr &&
                     scan_->engine() != nullptr) {
+                    journal_->wait_for_room();
                     journal_->record(*scan_->engine(), record);
                 }
             })
@@ -989,7 +990,7 @@ std::size_t ScanRunner::close_all() noexcept {
     }
     // The journal before the lines are released (the owner's ruling on
     // #528). It is best-effort and holds nothing back (8.13.5).
-    drain_journal();
+    drain_journal(true);
     return opener_->close_all();
 }
 
