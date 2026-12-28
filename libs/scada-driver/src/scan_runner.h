@@ -503,7 +503,7 @@ private:
     // OPEN on the helper; or, if no helper could be had, OPEN on the scan
     // thread again, never to move. Each move is logged and remembered.
     void finish_moves() noexcept;
-    // Channel `index` moved (or, at a generation change, is to): its name
+    // Channel `index` moved (or, at the end of its generation, is to): its name
     // kept for every later generation (D-410), and `io-channel-moved`
     // logged with THREAD (`none` when it has no helper yet).
     void note_moved(std::size_t index, std::string_view thread) noexcept;

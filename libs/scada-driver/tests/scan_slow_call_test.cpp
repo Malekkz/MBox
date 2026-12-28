@@ -497,6 +497,29 @@ TEST_F(SlowCallRunnerTest, AMovedChannelStaysOnAHelperInTheNextGeneration) {
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
 }
 
+// A channel the scan set MOVING when its generation ended, before a poll
+// gave it to its helper: the end logs the move with THREAD `none`, and the
+// next generation places it on a helper (D-410).
+TEST_F(SlowCallRunnerTest, AChannelMovingAtItsGenerationsEndIsMovedByTheNext) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
+    end_generation();  // no poll since: the slot is MOVING
+    ASSERT_FALSE(HasFatalFailure());
+    std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"),
+              1U);
+    EXPECT_EQ(count_with(lines, "|THREAD=none"), 1U);
+    launch(true);
+    ASSERT_FALSE(HasFatalFailure());
+    lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                                "PLACEMENT=helper|WHY=moved|"),
+              1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
+}
+
 // --- The opener's placement of a moved channel -------------------------------
 
 // A HelperHost that always has a helper.

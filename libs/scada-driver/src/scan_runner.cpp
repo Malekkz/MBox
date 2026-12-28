@@ -1014,11 +1014,6 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
         scan_ == nullptr ? nullptr : scan_->engine();
     if (engine != nullptr && opener_ != nullptr) {
         for (std::size_t index = 0; index < opener_->size(); ++index) {
-            if (opener_->slot(index).status() == OpenStatus::MOVING) {
-                // The scan ended before this thread's poll took the move:
-                // the next generation places the channel on a helper.
-                note_moved(index, "none");
-            }
             if (!kept.plans(index)) {
                 continue;
             }
@@ -1037,6 +1032,14 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
 std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
+    }
+    // Every generation ends here. A channel the scan set MOVING that no
+    // poll took (D-410): its state is this thread's, held or closed as an
+    // open one's, and the next generation places it on a helper.
+    for (std::size_t index = 0; index < opener_->size(); ++index) {
+        if (opener_->slot(index).status() == OpenStatus::MOVING) {
+            note_moved(index, "none");
+        }
     }
     // The helpers after the scan, before any channel is closed (D-305 step
     // 4): no helper holds a state its channel's close frees.
