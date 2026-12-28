@@ -597,6 +597,21 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
         << driver().err();
 }
 
+// b2r. The tests' assumption of realtime (D-410): scada-drv-scan-test's
+// --assume-realtime reaches the scan, which logs it once at its start, and
+// the run is otherwise a plain one. Its thresholds are the unit tests'.
+TEST_F(ScanProcess, TheTestsRealtimeAssumptionIsLoggedOnce) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--assume-realtime"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-realtime-assumed")"))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-realtime-assumed")"),
+              1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
