@@ -583,8 +583,8 @@ endif()
 add_test(NAME scada-io-iio-dummy-root-test
   COMMAND scada-driver-scan-integration-test "--gtest_filter=IoIioDummy.*")
 # D-270's rule (2.4 times the longest CI time, rounded up to 30 s, at least
-# 120 s): 120 s until the first CI run is measured. RESOURCE_LOCK: one
-# iio_dummy test at a time on a machine.
+# 120 s): 5.55 s on ARM64 and on x86-64 in the first run (D-403) give
+# 120 s. RESOURCE_LOCK: one iio_dummy test at a time on a machine.
 set_tests_properties(scada-io-iio-dummy-root-test PROPERTIES
   LABELS "root;board"
   TIMEOUT 120
