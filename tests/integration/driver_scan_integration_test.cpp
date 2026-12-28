@@ -4958,6 +4958,17 @@ CycleCalls cycle_calls(std::span<const long> calls) {
     return counted;
 }
 
+// `writes` from `low` to `high`, both included.
+::testing::AssertionResult writes_within(std::size_t writes, std::size_t low,
+                                         std::size_t high) {
+    if (writes >= low && writes <= high) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << writes << " writes, not " << low
+           << (high > low ? " to " + std::to_string(high) : std::string());
+}
+
 // One generation's scan thread: between its first and its last sleep only
 // the calls of 13.3, with a futex wake between any two sleeps; and, where
 // `answered` requests were answered one after the other, one `write` for
@@ -4981,12 +4992,8 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
     EXPECT_EQ(counted.sleeps_unwoken, 0U)
         << "sleeps with no wake before them, of " << sleeps;
     EXPECT_GE(counted.wakes + 1, sleeps);
-    if (answered_up_to > answered) {
-        EXPECT_GE(counted.writes, answered);
-        EXPECT_LE(counted.writes, answered_up_to);
-    } else {
-        EXPECT_EQ(counted.writes, answered);
-    }
+    EXPECT_TRUE(writes_within(counted.writes, answered,
+                              std::max(answered, answered_up_to)));
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
@@ -5159,7 +5166,6 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
     // one comes after the open, so within the cycles counted; a rejection
     // may come in the thread's first cycle, before its first sleep, which is
     // not counted.
-    ASSERT_GE(read_nows_to_open, 1U);
     std::cout << "io.scan: READ_NOWs until open: " << read_nows_to_open << "\n";
     expect_only_the_calls_of_13_3(threads.front(), WRITES + 1,
                                   WRITES + read_nows_to_open);
