@@ -869,6 +869,10 @@ public:
         HalChannelState& state) const noexcept override {
         return inner_.reconfigure_channel(old, next, changes, state);
     }
+    [[nodiscard]] bool reconfigures(
+        const CompiledChannel& channel) const noexcept override {
+        return inner_.reconfigures(channel);
+    }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override {

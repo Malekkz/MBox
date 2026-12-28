@@ -2406,7 +2406,7 @@ TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
     constexpr std::int64_t SOURCE_TIME_NS = 1'234;
     seed.state.source_time_ns = SOURCE_TIME_NS;
     opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
-    opener_->adopt_handed(0, std::move(state));
+    EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
     EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::HANDED);
     EXPECT_EQ(lines_hal_.opens, opens);  // no open_channel for HANDED
     engine_->scan();
@@ -2417,6 +2417,78 @@ TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_TRUE(journal(*engine_).empty());
+}
+
+// The C++ review of PR 663: a seed that G6 set to its safe value (M7) is
+// shown as an OK write of it, UNCERTAIN with LOCAL_TIME; one whose write's
+// result was not known (M9) BAD with NOT_INIT. `written` follows the seed.
+TEST_F(ScanOpenTest, AHandedOverTargetShowsWhatTheLimitLeft) {
+    for (const bool known : {true, false}) {
+        build();
+        std::unique_ptr<HalChannelState> state;
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels[0], OpenKind::START, state),
+            HalStatus::OK);
+        detail::OutputSeed seed;
+        seed.state.value = bool_value(true);  // the value before the limit
+        seed.state.quality = tag::Quality::UNCERTAIN;
+        seed.shown = known ? detail::OutputSeed::Shown::SAFE
+                           : detail::OutputSeed::Shown::NOT_KNOWN;
+        opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+        EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+        engine_->scan();
+        const RecordingTags::Written lamp = tags_.point(0, LAMP);
+        if (known) {  // the lamp's safe value is off
+            EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+            EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+            EXPECT_EQ(lamp.value, 0);
+        } else {
+            EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+            EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+        }
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    }
+}
+
+// The C++ review of PR 663 (nit): a state the opener cannot take is given
+// back for its close, never dropped.
+TEST_F(ScanOpenTest, AHandedStateOutOfRangeIsGivenBack) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    HalChannelState* const raw = state.get();
+    std::unique_ptr<HalChannelState> back =
+        opener_->adopt_handed(config_.channels.size(), std::move(state));
+    EXPECT_EQ(back.get(), raw);
+    ASSERT_NE(back, nullptr);
+    hal_.close_channel(config_.channels[0], *back);
+}
+
+// M12: the seed of an output of a channel's second device goes to that
+// output's own point, counted past the first device's points.
+TEST(ChannelOpenerSeed, AnOutputOfTheSecondDeviceGetsItsOwnSeed) {
+    CompiledChannel channel;
+    channel.devices.resize(2);
+    channel.devices[0].points.resize(2);
+    channel.devices[1].points.resize(2);
+    channel.devices[0].outputs.resize(1);
+    channel.devices[0].outputs[0].point = 1;
+    channel.devices[1].outputs.resize(1);
+    channel.devices[1].outputs[0].point = 1;
+    const std::array<CompiledChannel, 1> channels{std::move(channel)};
+    TestLines lines;
+    const TestHal hal(lines);
+    const StepClock clock;
+    ChannelOpener opener(hal, channels, clock);
+    opener.seed(OutputAt{.channel = 0, .device = 1, .output = 0},
+                detail::OutputSeed{});
+    const std::span<std::optional<detail::OutputSeed>> seeds =
+        opener.slot(0).seeds();
+    ASSERT_EQ(seeds.size(), 4U);
+    for (std::size_t point = 0; point < seeds.size(); ++point) {
+        EXPECT_EQ(seeds[point].has_value(), point == 3) << point;
+    }
 }
 
 }  // namespace scada::driver

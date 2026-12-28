@@ -229,6 +229,16 @@ void KeptLines::reconfigure(const CompiledConfig& next,
         const LineHandOver& handover = *held.handover;
         const CompiledChannel& old = config_->channels[held.index];
         const CompiledChannel& channel = next.channels[handover.new_channel];
+        if (!hal_->reconfigures(old)) {
+            // Expected, not a defect: a backend that does not reconfigure
+            // yet (`gpio` and `iio` until 107-g3; the C++ review of PR
+            // 663). Closed once and opened as a REOPEN; not counted.
+            hal_->close_channel(old, *held.state);
+            held.state.reset();
+            reopens_.push_back(handover.new_channel);
+            log_reopened(channel.name);
+            continue;
+        }
         if (hal_->reconfigure_channel(old, channel, handover.changes,
                                       *held.state) == HalStatus::OK) {
             log_reconfigured(channel, handover.changes);
@@ -370,6 +380,18 @@ void KeptLines::log_reconfigured(
         }
         first += device.points.size();
     }
+}
+
+void KeptLines::log_reopened(std::string_view channel) const noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                     "the channel is opened again as a reopen: its backend "
+                     "does not yet reconfigure its lines (107-g3)",
+                     {{"MESSAGE_ID", "io-channel-reopened"},
+                      {"CHANNEL", channel},
+                      {"REASON", "the backend does not reconfigure"}});
 }
 
 void KeptLines::log_handover_failed(std::string_view channel,

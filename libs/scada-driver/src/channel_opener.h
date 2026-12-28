@@ -261,8 +261,10 @@ public:
     // from the previous generation's channel (D-404), is placed and handed
     // to the scan as HANDED, with no open. Its placement is asked again; one
     // refused closes the state, and the channel's opens are reopens.
-    void adopt_handed(std::size_t index,
-                      std::unique_ptr<HalChannelState> state) noexcept;
+    // A state not taken (`index` out of range) is given back, for its
+    // close (13.5): never dropped.
+    [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
+        std::size_t index, std::unique_ptr<HalChannelState> state) noexcept;
     // Main thread, before `adopt_handed` of `place.channel`: output `place`
     // shows `seed` at its take-over (D-404).
     void seed(const OutputAt& place, const OutputSeed& seed) noexcept;

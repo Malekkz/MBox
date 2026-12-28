@@ -3328,7 +3328,12 @@ void Driver::Impl::poll_local(std::int64_t now) noexcept {
             scan_->seed(seeded.place, seeded.seed);
         }
         for (detail::KeptLines::Handed& handed : kept_lines_->take_handed()) {
-            scan_->adopt_handed(handed.index, std::move(handed.state));
+            std::unique_ptr<HalChannelState> left =
+                scan_->adopt_handed(handed.index, std::move(handed.state));
+            if (left != nullptr && handed.index < config_->channels.size()) {
+                // Not taken: its lines are released, never leaked (13.5).
+                hal_->close_channel(config_->channels[handed.index], *left);
+            }
         }
         kept_lines_->close();
         kept_lines_.reset();

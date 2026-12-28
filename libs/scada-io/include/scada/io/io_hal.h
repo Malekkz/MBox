@@ -220,6 +220,9 @@ public:
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<const driver::LineChange> changes,
         driver::HalChannelState& state) const noexcept override;
+    // The simulator reconfigures; `gpio` and `iio` do not yet (107-g3).
+    [[nodiscard]] bool reconfigures(
+        const driver::CompiledChannel& channel) const noexcept override;
 
     // Scan thread. A `gpio` channel: one `get values` call per line
     // request, one sample per input line, a line whose debounce the kernel

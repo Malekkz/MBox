@@ -171,6 +171,12 @@ public:
         reconfigures_.fetch_add(1, std::memory_order_relaxed);
         return HalStatus::FAILED;
     }
+    // It claims to reconfigure, so that its FAILED is the fallback's WARNING
+    // path (D-404), not the quiet reopen of a backend that does not.
+    [[nodiscard]] bool reconfigures(
+        const CompiledChannel& /*channel*/) const noexcept override {
+        return true;
+    }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override;

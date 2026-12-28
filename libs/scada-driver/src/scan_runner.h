@@ -387,11 +387,14 @@ public:
     // Main thread, after `assign` and before the first `poll`: channel
     // `index` takes `state`, handed over from the previous generation
     // (D-404), with no open.
-    void adopt_handed(std::size_t index,
-                      std::unique_ptr<HalChannelState> state) noexcept {
-        if (opener_) {
-            opener_->adopt_handed(index, std::move(state));
+    // A state not taken (no opener, or `index` out of range) is given
+    // back, for its close (13.5): never dropped.
+    [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
+        std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
+        if (!opener_) {
+            return state;
         }
+        return opener_->adopt_handed(index, std::move(state));
     }
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device

@@ -209,21 +209,22 @@ void ChannelOpener::seed(const OutputAt& place,
     slots_[place.channel]->seed(point, seed);
 }
 
-void ChannelOpener::adopt_handed(
+std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
     std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
     if (index >= entries_.size() || state == nullptr) {
-        return;
+        return state;
     }
     Entry& entry = entries_[index];
     if (place(index, *state, TakeOver::HANDED)) {
         entry.state = std::move(state);
         note(index, OpenStatus::OPEN);
-        return;
+        return nullptr;
     }
     // Refused by its placement (D-359): its lines are released, and the
     // open that follows is a reopen's, as after the fallback (D-404).
     hal_->close_channel(channels_[index], *state);
     entry.reopen_due = true;
+    return nullptr;
 }
 
 void ChannelOpener::note_limited(std::size_t type, std::size_t channel,

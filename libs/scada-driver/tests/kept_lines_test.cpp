@@ -164,6 +164,10 @@ protected:
         ASSERT_FALSE(kept_->plans(1));
         kept_->hold(0, std::move(state));
         kept_->written([&written](const OutputAt&) { return written; });
+        // Each output's target as the scan left it: its seed (D-404).
+        kept_->seeds([](const OutputAt&) {
+            return std::optional<detail::OutputSeed>(detail::OutputSeed{});
+        });
         kept_->drop_not_held();
         left_ = std::move(left);
         ASSERT_FALSE(kept_->empty());
@@ -372,4 +376,75 @@ TEST_F(KeptLinesTest, AChannelNeverOpenIsNotHeld) {
 }
 
 }  // namespace
+// The C++ review of PR 663 (M7): G6 wrote each output's safe value while
+// the lines were held; the hand-over seeds it as that safe value, shown as
+// an OK write, its level last written being that value.
+TEST_F(KeptLinesTest, ALimitWriteIsSeededAsTheSafeValue) {
+    hold();
+    kept_->limit_passed();
+    correspond();
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    const std::vector<KeptLines::SeedAt> seeds = kept_->take_seeds();
+    ASSERT_EQ(seeds.size(), 2U);
+    for (const KeptLines::SeedAt& seeded : seeds) {
+        EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::SAFE);
+        ASSERT_TRUE(seeded.seed.written.has_value());
+        const std::uint32_t line =
+            seeded.place.output == LAMP.output ? LAMP_LINE : HORN_LINE;
+        EXPECT_EQ(seeded.seed.written->pattern,
+                  lines_.lines[line].level ? 1U : 0U);
+    }
+    for (KeptLines::Handed& handed : kept_->take_handed()) {
+        hal_.close_channel(next_.channels.at(handed.index), *handed.state);
+    }
+}
+
+// M9: that write's result was not known: no level is known, so the target
+// is shown BAD with NOT_INIT, never the old value.
+TEST_F(KeptLinesTest, AnUnknownLimitWriteIsSeededAsNotKnown) {
+    hold();
+    lines_.unknown_writes = 2;
+    kept_->limit_passed();
+    correspond();
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    const std::vector<KeptLines::SeedAt> seeds = kept_->take_seeds();
+    ASSERT_EQ(seeds.size(), 2U);
+    for (const KeptLines::SeedAt& seeded : seeds) {
+        EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::NOT_KNOWN);
+        EXPECT_FALSE(seeded.seed.written.has_value());
+    }
+    for (KeptLines::Handed& handed : kept_->take_handed()) {
+        hal_.close_channel(next_.channels.at(handed.index), *handed.state);
+    }
+}
+
+// The C++ review of PR 663: a backend that does not reconfigure yet (`gpio`
+// and `iio` until 107-g3) is no defect: no `reconfigure_channel`, the state
+// closed once and the channel opened as a reopen, logged at NOTICE, not
+// counted as a failed hand-over.
+TEST_F(KeptLinesTest, ABackendThatDoesNotReconfigureIsReopenedQuietly) {
+    log();
+    hold();
+    correspond();
+    lines_.not_reconfiguring = true;
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-reopened|"}), 1U);
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-handover-failed|"}),
+              0U);
+}
+
 }  // namespace scada::driver

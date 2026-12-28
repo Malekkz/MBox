@@ -175,6 +175,9 @@ private:
     // `changes` has RECONFIGURE (11.3).
     void log_reconfigured(const CompiledChannel& channel,
                           std::span<const LineChange> changes) const noexcept;
+    // `io-channel-reopened` (11.3, NOTICE): a channel whose backend does not
+    // reconfigure, opened again as a REOPEN.
+    void log_reopened(std::string_view channel) const noexcept;
     // `io-channel-handover-failed` (11.3): `count` is the process's total.
     void log_handover_failed(std::string_view channel,
                              std::uint64_t count) const noexcept;
