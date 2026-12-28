@@ -909,10 +909,56 @@ void check_size(Describer& describer, NodeId root,
     }
 }
 
+// Stage 7's refusal of each output on a `gpio` or `iio` channel, or on a
+// simulator channel with `scan: helper`, at its target line (CF-671; D-305,
+// D-355): no build serves those outputs yet, so such a tree is not
+// committed. A run-time compile does not refuse it: a tree
+// active before an upgrade runs with that channel not run. Only an output
+// whose target is a digital output line, which `describe_outputs` let
+// stand: any other target is refused there already, once.
+void refuse_unserved_outputs(Describer& describer, const std::string& channel,
+                             const ChannelBinding& binding,
+                             std::span<const NodeId> point_nodes,
+                             const CompiledDevice& device) {
+    // Why this build serves no output of the channel, or empty if it does.
+    std::string why;
+    if (binding.backend == Backend::GPIO) {
+        why = "a gpio channel serves no outputs yet";
+    } else if (binding.backend == Backend::IIO) {
+        why = "an iio channel serves no outputs yet";
+    } else if (binding.scan == Scan::HELPER) {
+        why =
+            "outputs on a helper channel are not served by this build "
+            "(D-355)";
+    }
+    if (why.empty()) {
+        return;
+    }
+    for (const CompiledOutput& output : device.outputs) {
+        if (output.point >= point_nodes.size() ||
+            output.point >= device.points.size()) {
+            continue;
+        }
+        const PointBinding* line = point_binding(device.points[output.point]);
+        if (line == nullptr || !line->digital ||
+            line->direction != Direction::OUTPUT) {
+            continue;
+        }
+        std::string message = "channel ";
+        message.append(channel)
+            .append(": output ")
+            .append(output.name)
+            .append(": ")
+            .append(why);
+        describer.refuse(CF_OUTPUT_NOT_SERVED, point_nodes[output.point],
+                         std::move(message));
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
-                driver::ConfigErrors& errors) {
+                driver::ConfigErrors& errors, bool checking) {
     Describer describer(*config.document, config.tree, errors);
     LineUse lines;
     std::size_t channel_index = 0;
@@ -945,6 +991,10 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                             device.points[index]);
             }
             describe_outputs(describer, points, device);
+            if (checking) {
+                refuse_unserved_outputs(describer, channel.name, *binding,
+                                        points, device);
+            }
         }
         refuse_gpio_outputs(channel);
         refuse_helper_outputs(channel);
