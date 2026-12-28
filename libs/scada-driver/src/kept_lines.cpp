@@ -222,48 +222,91 @@ void KeptLines::reconfigure(const CompiledConfig& next,
     if (config_ == nullptr) {
         return;
     }
+    // Every release before the first request, over all the channels (13.5;
+    // D-404): a line that moves between two of them is then free when its
+    // new channel requests it. A channel closed here frees its lines too.
     for (Held& held : channels_) {
-        if (held.handover == nullptr || held.state == nullptr) {
-            continue;
+        if (held.state != nullptr) {
+            release_channel(held, next, failures);
+        }
+    }
+    for (Held& held : channels_) {
+        if (held.state == nullptr) {
+            continue;  // closed above
         }
         const LineHandOver& handover = *held.handover;
         const CompiledChannel& old = config_->channels[held.index];
         const CompiledChannel& channel = next.channels[handover.new_channel];
-        if (!hal_->reconfigures(old) || !hal_->reconfigures(channel)) {
-            // Expected, not a defect: a backend that does not reconfigure
-            // yet (`gpio` and `iio` until 107-g3; the C++ review of PR
-            // 663), in either version: a channel that keeps its name and
-            // changes its backend too. Closed once and opened as a REOPEN;
-            // not counted.
-            hal_->close_channel(old, *held.state);
-            held.state.reset();
-            reopens_.push_back(handover.new_channel);
-            log_reopened(channel.name);
-            continue;
-        }
         if (hal_->reconfigure_channel(old, channel, handover.changes,
-                                      *held.state) == HalStatus::OK) {
-            log_reconfigured(channel, handover.changes);
-            seed_outputs(held, next);
-            handed_.push_back(Handed{.index = handover.new_channel,
-                                     .state = std::move(held.state)});
+                                      *held.state) != HalStatus::OK) {
+            fall_back(held, channel.name, "reconfigure_channel answered FAILED",
+                      failures);
             continue;
         }
-        // The fallback (D-404): the state is good only for its close, once,
-        // and the levels of its output lines are not known; the open that
-        // follows is a reopen's. A defect of the backend or the unit.
-        hal_->close_channel(old, *held.state);
-        held.state.reset();
-        reopens_.push_back(handover.new_channel);
-        ++failures;
-        log_handover_failed(channel.name, failures);
+        log_reconfigured(channel, handover.changes);
+        seed_outputs(held, next);
+        handed_.push_back(Handed{.index = handover.new_channel,
+                                 .state = std::move(held.state)});
     }
-    // Their outputs are not ended at the close: handed, or of a state
-    // closed whose lines are not known (13.4's rules of a crash).
-    std::erase_if(channels_, [](const Held& held) {
-        return held.handover != nullptr && held.state == nullptr;
-    });
+    // Their outputs are not ended at the close: handed, ended above, or of
+    // a state closed whose lines are not known (13.4's rules of a crash).
+    std::erase_if(channels_,
+                  [](const Held& held) { return held.state == nullptr; });
     drop_not_held();
+}
+
+void KeptLines::release_channel(Held& held, const CompiledConfig& next,
+                                std::uint64_t& failures) noexcept {
+    const CompiledChannel& old = config_->channels[held.index];
+    if (held.handover == nullptr) {
+        // No channel of `next` takes it over, or its device went away while
+        // it was held (`hand_over`): ended and closed, as `close` would.
+        end_gone(held.index);
+        close_held(held);
+        return;
+    }
+    const LineHandOver& handover = *held.handover;
+    const CompiledChannel& channel = next.channels[handover.new_channel];
+    if (!hal_->reconfigures(old, channel)) {
+        // Expected, not a defect: a backend that does not reconfigure yet
+        // (`gpio` and `iio` until 107-g3; the C++ review of PR 663), or a
+        // channel that keeps its name and changes its backend. Closed once and
+        // opened as a REOPEN; not counted.
+        close_held(held);
+        reopens_.push_back(handover.new_channel);
+        log_reopened(channel.name);
+        return;
+    }
+    if (hal_->release_lines(old, channel, handover.changes, *held.state) !=
+        HalStatus::OK) {
+        fall_back(held, channel.name, "release_lines answered FAILED",
+                  failures);
+    }
+}
+
+void KeptLines::fall_back(Held& held, std::string_view channel,
+                          std::string_view reason,
+                          std::uint64_t& failures) noexcept {
+    // The fallback (D-404): the state is good only for its close, once, and
+    // the levels of its output lines are not known; the open that follows
+    // is a reopen's. A defect of the backend or the unit.
+    close_held(held);
+    reopens_.push_back(held.handover->new_channel);
+    ++failures;
+    log_handover_failed(channel, reason, failures);
+}
+
+void KeptLines::close_held(Held& held) noexcept {
+    hal_->close_channel(config_->channels[held.index], *held.state);
+    held.state.reset();
+}
+
+void KeptLines::end_gone(std::size_t channel) noexcept {
+    for (Output& output : outputs_) {
+        if (output.gone && output.place.channel == channel) {
+            end_output(output);
+        }
+    }
 }
 
 void KeptLines::end_output(Output& output) noexcept {
@@ -281,12 +324,8 @@ void KeptLines::end_output(Output& output) noexcept {
 }
 
 void KeptLines::close() noexcept {
-    if (config_ != nullptr) {
-        for (Output& output : outputs_) {
-            if (output.gone) {
-                end_output(output);
-            }
-        }
+    for (const Held& held : channels_) {
+        end_gone(held.index);
     }
     release();
 }
@@ -397,6 +436,7 @@ void KeptLines::log_reopened(std::string_view channel) const noexcept {
 }
 
 void KeptLines::log_handover_failed(std::string_view channel,
+                                    std::string_view reason,
                                     std::uint64_t count) const noexcept {
     if (log_ == nullptr) {
         return;
@@ -412,7 +452,7 @@ void KeptLines::log_handover_failed(std::string_view channel,
         "again as a reopen (a defect of the backend or the unit)",
         {{"MESSAGE_ID", "io-channel-handover-failed"},
          {"CHANNEL", channel},
-         {"REASON", "reconfigure_channel answered FAILED"},
+         {"REASON", reason},
          {"COUNT", std::string_view(digits.data(), made.ptr)}});
 }
 

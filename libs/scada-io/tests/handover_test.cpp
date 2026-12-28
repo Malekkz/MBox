@@ -271,6 +271,18 @@ std::array<LineChange, 3> changes_of(const HandedOver& handed) {
     return out;
 }
 
+// Both halves of the hand-over, as the framework makes them (DI 13.5).
+HalStatus hand_over(const HandedOver& handed,
+                    std::span<const LineChange> changes) {
+    const CompiledChannel& old = handed.old->config.channels.at(0);
+    const CompiledChannel& next = handed.next->config.channels.at(0);
+    const HalStatus released =
+        handed.hal->release_lines(old, next, changes, *handed.state);
+    return released != HalStatus::OK ? released
+                                     : handed.hal->reconfigure_channel(
+                                           old, next, changes, *handed.state);
+}
+
 // A kept output keeps the level it was written, through a change elsewhere
 // and through a move within the channel; nothing is placed again.
 TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
@@ -281,10 +293,7 @@ TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
@@ -301,10 +310,7 @@ TEST(HandOverReconfigure, AKeptActiveLowOutputStaysInverted) {
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
     ASSERT_NE(changes[2].kind, LineChangeKind::REPLACE);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
     const std::array<HalWrite, 1> writes{
         HalWrite{.point = 2, .value = driver::raw_bool(false)}};
@@ -342,11 +348,7 @@ TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
         ASSERT_FALSE(HasFatalFailure());
         const std::array<LineChange, 3> changes = changes_of(handed);
         ASSERT_EQ(changes[2].kind, LineChangeKind::REPLACE);
-        ASSERT_EQ(
-            handed.hal->reconfigure_channel(handed.old->config.channels.at(0),
-                                            handed.next->config.channels.at(0),
-                                            changes, *handed.state),
-            HalStatus::OK);
+        ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
         EXPECT_EQ(detail::simulator_level(*handed.state, 2), each.wire)
             << each.next_lamp;
     }
@@ -361,13 +363,55 @@ TEST(HandOverReconfigure, AFailedReconfigurationChangesNothing) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     std::array<LineChange, 3> changes = changes_of(handed);
-    EXPECT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0),
-                  std::span<const LineChange>(changes).first(2), *handed.state),
+    EXPECT_EQ(hand_over(handed, std::span<const LineChange>(changes).first(2)),
               HalStatus::FAILED);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
     handed.hal->close_channel(handed.old->config.channels.at(0), *handed.state);
+}
+
+// The second half only after the first, and once (the C++ review of the
+// 107-g3c plan; D-404).
+TEST(HandOverReconfigure, TheSecondHalfNeedsTheFirstAndRunsOnce) {
+    HandedOver handed;
+    open_and_write(handed, {}, {});
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    const CompiledChannel& old = handed.old->config.channels.at(0);
+    const CompiledChannel& next = handed.next->config.channels.at(0);
+    EXPECT_EQ(
+        handed.hal->reconfigure_channel(old, next, changes, *handed.state),
+        HalStatus::FAILED);
+    EXPECT_EQ(hand_over(handed, changes), HalStatus::OK);
+    EXPECT_EQ(
+        handed.hal->reconfigure_channel(old, next, changes, *handed.state),
+        HalStatus::FAILED);
+    handed.hal->close_channel(next, *handed.state);
+}
+
+// What the first half makes ready is the state's own: `old`, `next` and the
+// changes it was given may all go, equal ones serving the second half (under
+// the address sanitizer).
+TEST(HandOverReconfigure, TheFirstHalfKeepsNoPointer) {
+    HandedOver handed;
+    Keys next;
+    next.button_first = false;
+    open_and_write(handed, {}, next);
+    ASSERT_FALSE(HasFatalFailure());
+    {
+        const std::array<LineChange, 3> changes = changes_of(handed);
+        ASSERT_EQ(handed.hal->release_lines(handed.old->config.channels.at(0),
+                                            handed.next->config.channels.at(0),
+                                            changes, *handed.state),
+                  HalStatus::OK);
+    }
+    handed.old = std::make_unique<IoCompiled>(compiled({}));
+    handed.next = std::make_unique<IoCompiled>(compiled(next));
+    const std::array<LineChange, 3> again = changes_of(handed);
+    EXPECT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), again, *handed.state),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
 // After an OK reconfiguration the state refers to `next` only (C++ (d) 1 of
@@ -380,10 +424,7 @@ TEST(HandOverReconfigure, TheOldConfigurationMayGoOnceReconfigured) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     handed.old.reset();
     const CompiledChannel& channel = handed.next->config.channels.at(0);
     std::array<driver::DeliveredSample, 4> storage{};
@@ -454,10 +495,7 @@ void move_button(HandedOver& handed, LineChangeKind kind = LineChangeKind::SAME,
                  std::size_t point = 1) {
     const std::array<LineChange, 3> changes = changes_of(handed);
     ASSERT_TRUE(is(changes.at(point), kind, 0));
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     handed.old.reset();
 }
 
@@ -523,8 +561,12 @@ TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
     ASSERT_FALSE(gpio.config.channels.empty());
     const TestClock clock;
     const IoHal hal(clock);
-    EXPECT_TRUE(hal.reconfigures(simulator.config.channels.at(0)));
-    EXPECT_FALSE(hal.reconfigures(gpio.config.channels.at(0)));
+    const CompiledChannel& first = simulator.config.channels.at(0);
+    const CompiledChannel& second = gpio.config.channels.at(0);
+    EXPECT_TRUE(hal.reconfigures(first, first));
+    EXPECT_FALSE(hal.reconfigures(first, second));
+    EXPECT_FALSE(hal.reconfigures(second, first));
+    EXPECT_FALSE(hal.reconfigures(second, second));
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
