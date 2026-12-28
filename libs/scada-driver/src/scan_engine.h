@@ -178,6 +178,9 @@ struct ScanCounts {
     std::uint64_t reads = 0;          // read_inputs calls
     std::uint64_t read_failures = 0;  // of them FAILED
     std::uint64_t slow_calls = 0;     // HAL calls above SLOW_HAL_CALL_NS
+    // Of them, the scan thread's own: a helper's calls may sleep on a bus,
+    // and are neither 13.1's window nor `io-slow-calls` (D-410).
+    std::uint64_t scan_slow_calls = 0;
     // Samples naming no input point (out of range, or an output's point),
     // and samples beyond the buffer, which the sink dropped.
     std::uint64_t stray_samples = 0;
@@ -329,6 +332,11 @@ public:
     // armed (SCHED_FIFO applied, or assumed by a test; D-410). Unarmed,
     // slow calls are counted only.
     void arm_slow_rule(bool armed) noexcept { slow_rule_armed_ = armed; }
+    // Main thread: the slowest of channel `index`'s slow calls on the scan
+    // thread since the last take, in ns, 0 if none; then 0 again (D-410).
+    [[nodiscard]] std::int64_t take_slow_max_ns(std::size_t index) noexcept;
+    // Main thread: `slowest` taken and not logged, kept for the next take.
+    void keep_slow_max_ns(std::size_t index, std::int64_t slowest) noexcept;
     void request_generation_limit() noexcept {
         generation_requested_.store(true, std::memory_order_release);
     }
@@ -455,6 +463,10 @@ private:
         std::atomic<bool> move_wanted{false};
         std::atomic<std::uint64_t> move_window_cycles{0};
         std::atomic<bool> slow_rule_armed{false};
+        std::atomic<std::uint64_t> scan_slow_calls{0};
+        // The slowest of the scan thread's slow calls since the main thread
+        // last took it (`io-slow-calls`' MAX_US; D-410).
+        std::atomic<std::int64_t> slow_max_ns{0};
     };
 
     // One device's demotions, written by the scan thread and read by any.

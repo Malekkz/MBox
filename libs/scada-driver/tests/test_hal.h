@@ -104,6 +104,10 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // The same at the start of each write_outputs and of each
+    // set_safe_state call (13.1's slow calls, D-410).
+    std::function<void()> before_write;
+    std::function<void()> before_safe;
     // Called at the start of each close_channel when set: what a test must
     // see done before the lines are released.
     std::function<void()> before_close;

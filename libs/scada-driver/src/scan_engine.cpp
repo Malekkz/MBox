@@ -40,6 +40,16 @@ namespace {
 // No companion inputs: a local point has none (CS annex B).
 constexpr std::span<const CompanionInput> NO_COMPANIONS{};
 
+// `slowest` = max(`slowest`, `value`), lock-free: the scan thread raises it
+// and the main thread takes it (D-410). No system call.
+SCADA_RT void keep_max(std::atomic<std::int64_t>& slowest,
+                       std::int64_t value) noexcept {
+    std::int64_t seen = slowest.load(std::memory_order_relaxed);
+    while (value > seen && !slowest.compare_exchange_weak(
+                               seen, value, std::memory_order_relaxed)) {
+    }
+}
+
 // Whether the scan serves `device`: neither it nor its channel is disabled
 // (3.5; #517).
 SCADA_RT bool serves(const CompiledChannel& channel,
@@ -442,6 +452,8 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .reads = counters.reads.load(std::memory_order_relaxed),
         .read_failures = counters.read_failures.load(std::memory_order_relaxed),
         .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
+        .scan_slow_calls =
+            counters.scan_slow_calls.load(std::memory_order_relaxed),
         .stray_samples = counters.stray_samples.load(std::memory_order_relaxed),
         .missing_samples =
             counters.missing_samples.load(std::memory_order_relaxed),
@@ -469,8 +481,14 @@ SCADA_RT void ScanEngine::note_call(Channel& channel,
         return;
     }
     channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    // A helper's calls may sleep on a bus: the rule is the scan thread's.
-    if (channel.on_helper || !slow_rule_armed_ || !channel.movable) {
+    // A helper's calls may sleep on a bus: the rule and the record are the
+    // scan thread's (D-410).
+    if (channel.on_helper) {
+        return;
+    }
+    channel.counters->scan_slow_calls.fetch_add(1, std::memory_order_relaxed);
+    keep_max(channel.counters->slow_max_ns, duration_ns);
+    if (!slow_rule_armed_ || !channel.movable) {
         return;
     }
     // The window holds the last SLOW_CALLS_TO_MOVE slow calls, oldest
@@ -487,6 +505,20 @@ SCADA_RT void ScanEngine::note_call(Channel& channel,
                                                    std::memory_order_relaxed);
         channel.counters->move_wanted.store(true, std::memory_order_relaxed);
         channel.move_due = true;
+    }
+}
+
+std::int64_t ScanEngine::take_slow_max_ns(std::size_t index) noexcept {
+    return index < channels_.size()
+               ? channels_[index].counters->slow_max_ns.exchange(
+                     0, std::memory_order_relaxed)
+               : 0;
+}
+
+void ScanEngine::keep_slow_max_ns(std::size_t index,
+                                  std::int64_t slowest) noexcept {
+    if (index < channels_.size()) {
+        keep_max(channels_[index].counters->slow_max_ns, slowest);
     }
 }
 

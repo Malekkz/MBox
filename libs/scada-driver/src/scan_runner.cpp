@@ -61,6 +61,7 @@ namespace scada::driver::detail {
 namespace {
 
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_US = 1'000;
 
 // The thread's stack (13.1): 256 KiB, the build setting the protocol
 // workers and the scan worker share; the sanitizer builds give it more.
@@ -838,10 +839,15 @@ void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
     // Within the room reserved at the assign: no allocation.
     slow_records_.clear();
     try {
-        for (std::size_t index = 0; index < slow_seen_.size(); ++index) {
+        // The scan thread's slow calls only (a helper's are not the scan
+        // thread's), and of them those not armed: an armed channel's are
+        // the window's, and its move `io-channel-moved`'s (D-410).
+        for (std::size_t index = 0; index < slow_logged_cycles_.size();
+             ++index) {
             const ScanCounts counts = scan_->counts(index);
-            const std::uint64_t added = counts.slow_calls - slow_seen_[index];
-            slow_seen_[index] = counts.slow_calls;
+            const std::uint64_t added =
+                counts.scan_slow_calls - slow_seen_[index];
+            slow_seen_[index] = counts.scan_slow_calls;
             if (!counts.slow_rule_armed) {
                 slow_unarmed_[index] += added;
             }
@@ -863,25 +869,35 @@ bool ScanRunner::log_slow_call(const StallLog::Record& record) noexcept {
         return true;  // nowhere to log it: dropped, as any record is
     }
     const std::uint64_t cycles = scan_->counts(record.channel).cycles;
+    ScanEngine* const engine = scan_->engine();
+    // The slowest since the channel's last record, kept again if this one
+    // is not logged.
+    const std::int64_t slowest =
+        engine != nullptr ? engine->take_slow_max_ns(record.channel) : 0;
+    bool pushed = false;
     try {
         const std::string count = std::to_string(record.episodes);
         const std::string window =
             std::to_string(cycles - slow_logged_cycles_[record.channel]);
-        const bool pushed = log_->push(
+        const std::string max_us = std::to_string(slowest / NS_PER_US);
+        pushed = log_->push(
             LogLevel::WARNING, clock_->realtime_ns(),
             "a local channel's HAL calls on the scan thread took longer than "
             "1 ms: counted, not moved to a helper",
             {{"MESSAGE_ID", "io-slow-calls"},
              {"CHANNEL", scan_->channel_name(record.channel)},
              {"SLOW_CALLS", count},
-             {"CYCLES", window}});
-        if (pushed) {
-            slow_logged_cycles_[record.channel] = cycles;
-        }
-        return pushed;
+             {"CYCLES", window},
+             {"MAX_US", max_us}});
     } catch (const std::bad_alloc&) {
-        return false;
+        pushed = false;
     }
+    if (pushed) {
+        slow_logged_cycles_[record.channel] = cycles;
+    } else if (engine != nullptr) {
+        engine->keep_slow_max_ns(record.channel, slowest);
+    }
+    return pushed;
 }
 
 bool ScanRunner::log_stall(const StallLog::Record& record) noexcept {
