@@ -775,14 +775,58 @@ void IoHal::classify_change(const CompiledChannel& old,
 
 bool IoHal::reconfigures(const CompiledChannel& old,
                          const CompiledChannel& next) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return true;
+    }
+#endif
     return simulated(old) && simulated(next);
 }
+
+#if SCADA_IO_GPIO_V2
+HalStatus IoHal::note_hand_over(
+    const CompiledChannel& next,
+    const detail::GpioOpened& outcome) const noexcept {
+    if (outcome.status == HalStatus::OK) {
+        try {
+            if (!outcome.decode_points.empty()) {
+                note_decode(next, outcome);
+            }
+        } catch (const std::bad_alloc&) {
+            return HalStatus::OK;  // the record is lost; the outcome stands
+        }
+        return HalStatus::OK;
+    }
+    if (logger_ != nullptr) {
+        const std::string_view message = "gpio channel not handed over";
+        const std::string_view message_id = "io-gpio-channel-not-handed-over";
+        if (outcome.points.empty()) {
+            logger_->log(LogLevel::WARNING, message,
+                         {{"MESSAGE_ID", message_id},
+                          {"CHANNEL", next.name},
+                          {"REASON", outcome.reason}});
+        } else {
+            logger_->log(LogLevel::WARNING, message,
+                         {{"MESSAGE_ID", message_id},
+                          {"CHANNEL", next.name},
+                          {"REASON", outcome.reason},
+                          {"POINTS", outcome.points}});
+        }
+    }
+    // ABSENT, a chip or a line that is not there, is a hand-over's FAILED.
+    return HalStatus::FAILED;
+}
+#endif
 
 HalStatus IoHal::release_lines(const CompiledChannel& old,
                                const CompiledChannel& next,
                                std::span<const driver::LineChange> changes,
                                HalChannelState& state) const noexcept {
-    // Never called for `gpio` and `iio` (`reconfigures`) before 107-g3.
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return note_hand_over(next, detail::gpio_release(next, changes, state));
+    }
+#endif
     auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(old) || !simulated(next) ||
         changes.size() != detail::points_of(next)) {
@@ -807,6 +851,11 @@ HalStatus IoHal::reconfigure_channel(
     const CompiledChannel& old, const CompiledChannel& next,
     std::span<const driver::LineChange> changes,
     HalChannelState& state) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return note_hand_over(next, detail::gpio_reconfigure(state));
+    }
+#endif
     auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
     if (lines == nullptr || !simulated(old) || !simulated(next)) {
         return HalStatus::FAILED;

@@ -8,6 +8,7 @@
 #if SCADA_IO_GPIO_V2
 
 #include "gpio_uapi.h"
+#include "handover.h"
 #include "open_level.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
@@ -35,6 +36,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -64,6 +66,8 @@ constexpr std::int64_t NS_PER_US = 1'000;
 constexpr std::uint64_t ONLY_LINE = 1;
 // A point that is no output line of the channel.
 constexpr std::uint32_t NO_OUTPUT = UINT32_MAX;
+// No point of the channel.
+constexpr std::uint32_t NO_POINT = UINT32_MAX;
 
 // One line request of inputs: its descriptor, the mask of its lines, and each
 // line's point by its index within the channel, in the order of the request.
@@ -73,102 +77,6 @@ struct Request {
     std::uint64_t mask = 0;
     std::uint64_t bits = 0;  // the values of the last read
     std::array<std::uint32_t, MAX_LINES> point{};
-};
-
-// A channel's open lines. Its destructor releases every line, so a state
-// dropped half-built on a failed open releases what it holds (DI 13.5's
-// strong guarantee).
-class GpioChannel final : public HalChannelState {
-public:
-    explicit GpioChannel(const gpio::Kernel& kernel) noexcept
-        : kernel_(&kernel) {}
-    ~GpioChannel() override { release(); }
-    GpioChannel(const GpioChannel&) = delete;
-    GpioChannel& operator=(const GpioChannel&) = delete;
-    GpioChannel(GpioChannel&&) = delete;
-    GpioChannel& operator=(GpioChannel&&) = delete;
-
-    void release() noexcept {
-        for (Request& request : requests_) {
-            kernel_->close(request.descriptor);
-            request.descriptor = -1;
-        }
-        requests_.clear();
-        for (int& output : outputs_) {
-            kernel_->close(std::exchange(output, -1));
-        }
-        outputs_.clear();
-        std::fill(output_of_.begin(), output_of_.end(), NO_OUTPUT);
-    }
-
-    // Takes a request whose lines the kernel granted. May throw
-    // std::bad_alloc, after which the caller still holds `request`.
-    void add(const Request& request) { requests_.push_back(request); }
-
-    // One debounce in the decode per point of the channel, each passing its
-    // samples as they are until `debounce_in_decode` (D-350): sized here, at
-    // the open, so that the read never allocates. May throw std::bad_alloc.
-    void size_points(std::size_t points) {
-        debounce_.assign(points, LineDebounce{});
-        output_of_.assign(points, NO_OUTPUT);
-        found_.assign(points, driver::LineLevel::NOT_KNOWN);
-    }
-
-    // Takes the request `descriptor` of the output line of `point`, one of
-    // `size_points`'s. May throw std::bad_alloc, and nothing else, after
-    // which the caller still holds it: the place is noted before the
-    // descriptor is taken, and `output` gives no place past the last.
-    void add_output(std::uint32_t point, int descriptor) {
-        output_of_[point] = static_cast<std::uint32_t>(outputs_.size());
-        outputs_.push_back(descriptor);
-    }
-
-    // The line of `point`, one of `size_points`'s, was found at `high` and is
-    // held there.
-    void found(std::uint32_t point, bool high) noexcept {
-        found_[point] = high ? driver::LineLevel::HIGH : driver::LineLevel::LOW;
-    }
-    [[nodiscard]] std::span<const driver::LineLevel> found() const noexcept {
-        return found_;
-    }
-
-    // The request of the output line of `point`, -1 if it is none.
-    SCADA_RT [[nodiscard]] int output(std::uint32_t point) const noexcept {
-        const std::uint32_t place =
-            point < output_of_.size() ? output_of_[point] : NO_OUTPUT;
-        return place < outputs_.size() ? outputs_[place] : -1;
-    }
-
-    // The point's line is debounced in the decode for `period_ns`.
-    void debounce_in_decode(std::uint32_t point,
-                            std::int64_t period_ns) noexcept {
-        if (point < debounce_.size() && period_ns > 0) {
-            debounce_[point] = LineDebounce(period_ns);
-            decodes_ = true;
-        }
-    }
-
-    // Whether a line of the channel is debounced in the decode.
-    [[nodiscard]] bool decodes() const noexcept { return decodes_; }
-    [[nodiscard]] std::span<LineDebounce> debounce() noexcept {
-        return debounce_;
-    }
-
-    [[nodiscard]] const gpio::Kernel& kernel() const noexcept {
-        return *kernel_;
-    }
-    [[nodiscard]] std::span<Request> requests() noexcept { return requests_; }
-
-private:
-    const gpio::Kernel* kernel_;
-    std::vector<Request> requests_;
-    std::vector<LineDebounce> debounce_;  // by the point's index
-    // Each output line's request, of that line alone (DI 13.5), and where a
-    // point's is in it.
-    std::vector<int> outputs_;
-    std::vector<std::uint32_t> output_of_;
-    std::vector<driver::LineLevel> found_;  // by the point's index
-    bool decodes_ = false;
 };
 
 // A descriptor, a chip's or a line request's, held while the open runs.
@@ -206,7 +114,7 @@ struct Wanted {
     std::uint32_t debounce_us = 0;
     std::int64_t debounce_ns = 0;  // the configured duration, for the decode
     std::uint32_t point = 0;
-    std::string_view name;  // the point's, for the records
+    std::string name;  // the point's, for the records
 };
 
 // One output line to request: as Wanted, with the level the request drives
@@ -216,7 +124,172 @@ struct WantedOutput {
     std::uint64_t flags = 0;  // ACTIVE_LOW and the bias, no direction
     std::optional<bool> level;
     std::uint32_t point = 0;
-    std::string_view name;
+    std::string name;
+};
+
+// The lines the channel wants of the chip.
+struct WantedLines {
+    std::vector<Wanted> inputs;
+    std::vector<WantedOutput> outputs;
+};
+
+// A request being built: the uapi struct and each line's point.
+struct Building {
+    gpio_v2_line_request request{};
+    Request lines;
+};
+
+// One output line held: its request, of that line alone (DI 13.5), and the
+// level it was driven at last; none after a write of unknown result.
+struct HeldOutput {
+    int descriptor = -1;
+    std::optional<bool> level;
+};
+
+// The tables of a channel's lines, by the point's index but for the two
+// lists of requests.
+struct Lines {
+    std::vector<Request> requests;
+    std::vector<HeldOutput> outputs;
+    std::vector<std::uint32_t> output_of;  // a point's place in `outputs`
+    std::vector<LineDebounce> debounce;
+    std::vector<driver::LineLevel> found;
+    bool decodes = false;  // a line is debounced in the decode
+};
+
+// What a hand-over's first half made ready for its second (DI 13.5, D-404):
+// copies of its own, nothing of either configuration.
+struct HandOver {
+    std::unique_ptr<Descriptor> chip;
+    std::vector<Wanted> wanted;          // every input of the new channel
+    std::vector<Building> inputs;        // the input requests to make
+    std::vector<WantedOutput> outputs;   // the output lines to request
+    std::vector<WantedOutput> in_place;  // those to reconfigure
+    std::int64_t scan_period_ns = 0;
+};
+
+// A channel's open lines. Its destructor releases every line, so a state
+// dropped half-built on a failed open releases what it holds (DI 13.5's
+// strong guarantee).
+class GpioChannel final : public HalChannelState {
+public:
+    explicit GpioChannel(const gpio::Kernel& kernel) noexcept
+        : kernel_(&kernel) {}
+    ~GpioChannel() override { release(); }
+    GpioChannel(const GpioChannel&) = delete;
+    GpioChannel& operator=(const GpioChannel&) = delete;
+    GpioChannel(GpioChannel&&) = delete;
+    GpioChannel& operator=(GpioChannel&&) = delete;
+
+    // Every line, exactly once, and what a hand-over made ready.
+    void release() noexcept {
+        hand_over_.reset();
+        for (const Request& request : lines_.requests) {
+            kernel_->close(request.descriptor);
+        }
+        lines_.requests.clear();
+        for (const HeldOutput& output : lines_.outputs) {
+            kernel_->close(output.descriptor);
+        }
+        lines_.outputs.clear();
+        std::fill(lines_.output_of.begin(), lines_.output_of.end(), NO_OUTPUT);
+    }
+
+    // Takes a request whose lines the kernel granted. May throw
+    // std::bad_alloc, after which the caller still holds `request`.
+    void add(const Request& request) { lines_.requests.push_back(request); }
+
+    // One debounce in the decode per point of the channel, each passing its
+    // samples as they are until `debounce_in_decode` (D-350): sized here, at
+    // the open, so that the read never allocates. May throw std::bad_alloc.
+    void size_points(std::size_t points) {
+        lines_.debounce.assign(points, LineDebounce{});
+        lines_.output_of.assign(points, NO_OUTPUT);
+        lines_.found.assign(points, driver::LineLevel::NOT_KNOWN);
+    }
+
+    // Takes the request of the output line of `point`, one of
+    // `size_points`'s. May throw std::bad_alloc, and nothing else, after
+    // which the caller still holds it: the place is noted before the
+    // descriptor is taken, and `output` gives no place past the last.
+    void add_output(std::uint32_t point, const HeldOutput& output) {
+        lines_.output_of[point] =
+            static_cast<std::uint32_t>(lines_.outputs.size());
+        lines_.outputs.push_back(output);
+    }
+
+    // The line of `point`, one of `size_points`'s, was found at `high` and is
+    // held there.
+    void found(std::uint32_t point, bool high) noexcept {
+        lines_.found[point] =
+            high ? driver::LineLevel::HIGH : driver::LineLevel::LOW;
+    }
+
+    // The output line held of `point`, null if it is none.
+    SCADA_RT [[nodiscard]] HeldOutput* output(std::uint32_t point) noexcept {
+        const std::uint32_t place = point < lines_.output_of.size()
+                                        ? lines_.output_of[point]
+                                        : NO_OUTPUT;
+        return place < lines_.outputs.size() ? &lines_.outputs[place] : nullptr;
+    }
+
+    // The point's line is debounced in the decode for `period_ns`, from what
+    // its debounce there knew of it before, if anything.
+    void debounce_in_decode(std::uint32_t point,
+                            std::int64_t period_ns) noexcept {
+        if (point < lines_.debounce.size() && period_ns > 0) {
+            lines_.debounce[point] =
+                lines_.debounce[point].with_period(period_ns);
+            lines_.decodes = true;
+        }
+    }
+
+    [[nodiscard]] const Lines& lines() const noexcept { return lines_; }
+    [[nodiscard]] Lines& lines() noexcept { return lines_; }
+    [[nodiscard]] const gpio::Kernel& kernel() const noexcept {
+        return *kernel_;
+    }
+
+    // A hand-over's first half, all of it ready: every request that `kept`
+    // has not is released, `kept` is what the channel holds, and `ready` is
+    // for the second half. In place, so that nothing else of the channel
+    // changes.
+    void keep(Lines&& kept, std::unique_ptr<HandOver> ready) noexcept {
+        for (const HeldOutput& output : lines_.outputs) {
+            if (!holds(kept.outputs, output.descriptor)) {
+                kernel_->close(output.descriptor);
+            }
+        }
+        for (const Request& request : lines_.requests) {
+            if (!holds(kept.requests, request.descriptor)) {
+                kernel_->close(request.descriptor);
+            }
+        }
+        lines_ = std::move(kept);
+        hand_over_ = std::move(ready);
+    }
+    // Whether the first half was done and the second not.
+    [[nodiscard]] bool handing_over() const noexcept {
+        return hand_over_ != nullptr;
+    }
+    // What `keep` was given, once.
+    [[nodiscard]] std::unique_ptr<HandOver> take_hand_over() noexcept {
+        return std::move(hand_over_);
+    }
+
+private:
+    template <typename Held>
+    [[nodiscard]] static bool holds(const std::vector<Held>& held,
+                                    int descriptor) noexcept {
+        return std::any_of(held.begin(), held.end(),
+                           [descriptor](const Held& each) {
+                               return each.descriptor == descriptor;
+                           });
+    }
+
+    const gpio::Kernel* kernel_;
+    Lines lines_;
+    std::unique_ptr<HandOver> hand_over_;
 };
 
 GpioOpened failed(std::string reason, std::string points = {}) {
@@ -430,12 +503,6 @@ GpioOpened resolve(ChipLines& chip, const CompiledPoint& point,
     return opened();
 }
 
-// The lines the channel wants of the chip.
-struct WantedLines {
-    std::vector<Wanted> inputs;
-    std::vector<WantedOutput> outputs;
-};
-
 // The name of the point of `wanted` that is line `offset`, empty if none.
 std::string_view user_of(const WantedLines& wanted,
                          std::uint32_t offset) noexcept {
@@ -533,12 +600,6 @@ void give_levels(const CompiledChannel& channel, driver::OpenKind kind,
     }
 }
 
-// A request being built: the uapi struct and each line's point.
-struct Building {
-    gpio_v2_line_request request{};
-    Request lines;
-};
-
 // Whether `slot` is the attribute `flags` (`debounce` false) or the
 // debounce period `value` (`debounce` true).
 bool same_attribute(const gpio_v2_line_config_attribute& slot, bool debounce,
@@ -586,6 +647,16 @@ gpio_v2_line_config_attribute* attribute(gpio_v2_line_config& config,
     return &slot;
 }
 
+// Gives the attribute for `value` to the lines of `mask`. The request has
+// room for it (`pack` checked).
+void mark(gpio_v2_line_config& config, bool debounce, std::uint64_t value,
+          std::uint64_t mask) noexcept {
+    if (gpio_v2_line_config_attribute* const slot =
+            attribute(config, debounce, value)) {
+        slot->mask |= mask;
+    }
+}
+
 // How many attributes `line` adds to `request`.
 std::uint32_t added_attributes(gpio_v2_line_request& request,
                                const Wanted& line) noexcept {
@@ -611,15 +682,20 @@ void add_line(Building& building, const Wanted& line) noexcept {
     if (bit == 0) {
         request.config.flags = line.flags;
     } else if (line.flags != request.config.flags) {
-        attribute(request.config, false, line.flags)->mask |= mask;
+        mark(request.config, false, line.flags, mask);
     }
     if (line.debounce_us != 0) {
-        attribute(request.config, true, line.debounce_us)->mask |= mask;
+        mark(request.config, true, line.debounce_us, mask);
     }
     building.lines.point.at(bit) = line.point;
     building.lines.lines = request.num_lines;
     building.lines.mask |= mask;
 }
+
+// Outputs are never in a shared request, one made again at a hand-over
+// included (DI 13.5, D-411): a line of theirs is no line for one.
+static_assert(
+    !std::is_invocable_v<decltype(add_line), Building&, const WantedOutput&>);
 
 // The requests for `wanted`: in order, each with at most 64 lines and 10
 // attributes (D-345).
@@ -640,8 +716,8 @@ std::vector<Building> pack(const std::vector<Wanted>& wanted) {
 }
 
 // The points of a request, for the record.
-std::string points_of(const Building& building,
-                      const std::vector<Wanted>& wanted) {
+std::string names_of(const Building& building,
+                     const std::vector<Wanted>& wanted) {
     std::string text;
     for (std::uint32_t bit = 0; bit < building.request.num_lines; ++bit) {
         for (const Wanted& line : wanted) {
@@ -885,7 +961,10 @@ GpioOpened open_outputs(const gpio::Kernel& kernel, int chip,
             if (error != 0) {
                 return refused(error, std::string(line.name));
             }
-            held.add_output(line.point, request.get());
+            held.add_output(
+                line.point,
+                HeldOutput{.descriptor = request.get(),
+                           .level = line.level ? line.level : level_found});
             (void)request.release();
             if (level_found) {
                 held.found(line.point, *level_found);
@@ -932,15 +1011,16 @@ GpioOpened check_channel(const gpio::Kernel& kernel,
     return opened();
 }
 
-GpioOpened open_lines(const gpio::Kernel& kernel,
+// The chip of `channel`, opened into `chip`, and the lines it wants there,
+// each output at its level for an open of `kind`. Requests nothing.
+GpioOpened find_lines(const gpio::Kernel& kernel,
                       const CompiledChannel& channel, driver::OpenKind kind,
-                      std::unique_ptr<HalChannelState>& state) {
+                      Descriptor& chip, WantedLines& wanted) {
     const ChannelBinding* binding = channel_binding(channel);
     if (GpioOpened checked = check_channel(kernel, binding);
         checked.status != HalStatus::OK) {
         return checked;
     }
-    Descriptor chip(kernel);
     std::string name;
     gpiochip_info info{};
     if (GpioOpened found = find_chip(kernel, binding->chip, chip, name, info);
@@ -958,61 +1038,279 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
                     .count = info.lines,
                     .names = {},
                     .names_read = false};
-    WantedLines wanted;
     if (GpioOpened found = wanted_lines(lines, channel, wanted);
         found.status != HalStatus::OK) {
         return found;
     }
-    auto held = std::make_unique<GpioChannel>(kernel);
-    std::size_t points = 0;
-    for (const CompiledDevice& device : channel.devices) {
-        points += device.points.size();
-    }
-    held->size_points(points);
-    give_levels(channel, kind, points, wanted);
-    Decoded decoded;
-    // The inputs first: a request of theirs refused then moves no output.
-    for (Building& building : pack(wanted.inputs)) {
+    give_levels(channel, kind, points_of(channel), wanted);
+    return opened();
+}
+
+// The input requests `inputs`, whose lines are of `wanted`, made and taken
+// into `held`; `decoded` gathers the lines debounced in the decode.
+GpioOpened open_inputs(const gpio::Kernel& kernel, int chip,
+                       std::vector<Building>& inputs,
+                       const std::vector<Wanted>& wanted,
+                       std::int64_t scan_period_ns, GpioChannel& held,
+                       Decoded& decoded) {
+    for (Building& building : inputs) {
         const gpio_v2_line_request asked = building.request;
-        int error = kernel.request_lines(chip.get(), building.request);
+        int error = kernel.request_lines(chip, building.request);
         std::string why;
         const bool retried =
             (error == EINVAL || error == ENXIO) && debounces(asked);
         if (retried) {
-            error = retry_without_debounce(kernel, chip.get(), building, asked,
-                                           error, why);
+            error = retry_without_debounce(kernel, chip, building, asked, error,
+                                           why);
         }
         if (error != 0) {
-            return refused(error, points_of(building, wanted.inputs));
+            return refused(error, names_of(building, wanted));
         }
+        Descriptor request(kernel);
+        request.take(building.request.fd);
         if (retried) {
-            note_decoded(building, wanted.inputs, binding->scan_period_ns,
-                         *held, why, decoded);
+            note_decoded(building, wanted, scan_period_ns, held, why, decoded);
         }
-        building.lines.descriptor = building.request.fd;
-        try {
-            held->add(building.lines);
-        } catch (const std::bad_alloc&) {
-            kernel.close(building.lines.descriptor);
-            throw;
-        }
+        building.lines.descriptor = request.get();
+        held.add(building.lines);
+        (void)request.release();
     }
-    if (GpioOpened outputs =
-            open_outputs(kernel, chip.get(), wanted.outputs, *held);
-        outputs.status != HalStatus::OK) {
-        return outputs;
-    }
-    state = std::move(held);
+    return opened();
+}
+
+// OK, with the record of the lines debounced in the decode.
+GpioOpened opened_with(Decoded& decoded) {
     GpioOpened outcome = opened();
     outcome.decode_points = std::move(decoded.points);
     outcome.decode_reason = std::move(decoded.reason);
-    outcome.decode_periods = decoded.same ? duration_text(decoded.first_ns)
-                                          : std::move(decoded.each_period);
-    if (outcome.decode_points.empty()) {
-        outcome.decode_periods.clear();
+    if (!outcome.decode_points.empty()) {
+        outcome.decode_periods = decoded.same ? duration_text(decoded.first_ns)
+                                              : std::move(decoded.each_period);
     }
     outcome.decode_below_scan = decoded.below_scan;
     return outcome;
+}
+
+GpioOpened open_lines(const gpio::Kernel& kernel,
+                      const CompiledChannel& channel, driver::OpenKind kind,
+                      std::unique_ptr<HalChannelState>& state) {
+    Descriptor chip(kernel);
+    WantedLines wanted;
+    if (GpioOpened found = find_lines(kernel, channel, kind, chip, wanted);
+        found.status != HalStatus::OK) {
+        return found;
+    }
+    auto held = std::make_unique<GpioChannel>(kernel);
+    held->size_points(points_of(channel));
+    Decoded decoded;
+    // The inputs first: a request of theirs refused then moves no output.
+    std::vector<Building> inputs = pack(wanted.inputs);
+    if (GpioOpened made = open_inputs(kernel, chip.get(), inputs, wanted.inputs,
+                                      channel_binding(channel)->scan_period_ns,
+                                      *held, decoded);
+        made.status != HalStatus::OK) {
+        return made;
+    }
+    if (GpioOpened made =
+            open_outputs(kernel, chip.get(), wanted.outputs, *held);
+        made.status != HalStatus::OK) {
+        return made;
+    }
+    state = std::move(held);
+    return opened_with(decoded);
+}
+
+// By an old point's index, the new point that keeps its line; NO_POINT for
+// a line that no new point keeps. Empty when `changes` names an old point
+// that is not there, or one twice.
+std::vector<std::uint32_t> kept_by(std::span<const driver::LineChange> changes,
+                                   std::size_t old_points) {
+    std::vector<std::uint32_t> out(old_points, NO_POINT);
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        const driver::LineChange& change = changes[index];
+        if (change.kind == driver::LineChangeKind::REPLACE) {
+            continue;
+        }
+        if (change.old_point >= out.size() ||
+            out[change.old_point] != NO_POINT) {
+            return {};
+        }
+        out[change.old_point] = static_cast<std::uint32_t>(index);
+    }
+    return out;
+}
+
+// Whether `request` holds the lines of `building`, all of them SAME and no
+// other: it then stays as it is, its kernel debounce with it.
+bool stays(const Request& request, const Building& building,
+           std::span<const driver::LineChange> changes) noexcept {
+    if (request.lines != building.lines.lines) {
+        return false;
+    }
+    const auto old_points = std::span(request.point).first(request.lines);
+    const auto points =
+        std::span(building.lines.point).first(building.lines.lines);
+    return std::all_of(points.begin(), points.end(), [&](std::uint32_t point) {
+        return changes[point].kind == driver::LineChangeKind::SAME &&
+               std::find(old_points.begin(), old_points.end(),
+                         changes[point].old_point) != old_points.end();
+    });
+}
+
+// The input requests of `ready.wanted`: one that a request of `held` serves
+// as it is goes to `kept`, its points by their new index; the others to
+// `ready.inputs`.
+void sort_inputs(const Lines& held, std::span<const driver::LineChange> changes,
+                 std::span<const std::uint32_t> new_point, Lines& kept,
+                 HandOver& ready) {
+    for (const Building& building : pack(ready.wanted)) {
+        const auto same =
+            std::find_if(held.requests.begin(), held.requests.end(),
+                         [&](const Request& request) {
+                             return stays(request, building, changes);
+                         });
+        if (same == held.requests.end()) {
+            ready.inputs.push_back(building);
+            continue;
+        }
+        Request request = *same;
+        for (std::uint32_t& point :
+             std::span(request.point).first(request.lines)) {
+            point = new_point[point];
+        }
+        kept.requests.push_back(request);
+    }
+}
+
+// The output lines of `wanted`: one that is kept goes to `kept`, and to
+// `ready.in_place` when its settings change; the others to `ready.outputs`.
+GpioOpened sort_outputs(GpioChannel& held, std::vector<WantedOutput> wanted,
+                        std::span<const driver::LineChange> changes,
+                        Lines& kept, HandOver& ready) {
+    for (WantedOutput& line : wanted) {
+        const driver::LineChange& change = changes[line.point];
+        if (change.kind == driver::LineChangeKind::REPLACE) {
+            ready.outputs.push_back(std::move(line));
+            continue;
+        }
+        const HeldOutput* const output = held.output(change.old_point);
+        if (output == nullptr) {
+            return failed("an output to be kept is not held", line.name);
+        }
+        if (change.kind == driver::LineChangeKind::RECONFIGURE) {
+            if (!output->level) {
+                return failed(
+                    "the level of an output to be reconfigured is not known",
+                    line.name);
+            }
+            line.level = output->level;
+            ready.in_place.push_back(line);
+        }
+        kept.output_of[line.point] =
+            static_cast<std::uint32_t>(kept.outputs.size());
+        kept.outputs.push_back(*output);
+    }
+    return opened();
+}
+
+// What the decode's debounces of `held` know, by the new points: that of a
+// line whose request stays as it is; that of one whose request is made again
+// passes its samples until the kernel refuses its debounce there.
+void carry_debounces(const Lines& held,
+                     std::span<const driver::LineChange> changes,
+                     Lines& kept) noexcept {
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        if (changes[index].kind != driver::LineChangeKind::REPLACE) {
+            kept.debounce[index] =
+                held.debounce[changes[index].old_point].with_period(0);
+        }
+    }
+    for (const Request& request : kept.requests) {
+        for (const std::uint32_t point :
+             std::span(request.point).first(request.lines)) {
+            kept.debounce[point] = held.debounce[changes[point].old_point];
+            kept.decodes = kept.decodes || kept.debounce[point].period_ns() > 0;
+        }
+    }
+}
+
+// The first half of a hand-over: all is made ready before the first line is
+// released (DI 13.5, D-404).
+GpioOpened release_lines(const CompiledChannel& next,
+                         std::span<const driver::LineChange> changes,
+                         GpioChannel& held) {
+    const Lines& lines = held.lines();
+    if (held.handing_over() || changes.size() != points_of(next)) {
+        return failed("a hand-over out of its order");
+    }
+    const std::vector<std::uint32_t> new_point =
+        kept_by(changes, lines.output_of.size());
+    if (new_point.size() != lines.output_of.size()) {
+        return failed("a hand-over of a line that is not there");
+    }
+    auto ready = std::make_unique<HandOver>();
+    ready->chip = std::make_unique<Descriptor>(held.kernel());
+    WantedLines wanted;
+    // A line not kept is requested as at a START (13.5).
+    if (GpioOpened found = find_lines(
+            held.kernel(), next, driver::OpenKind::START, *ready->chip, wanted);
+        found.status != HalStatus::OK) {
+        return found;
+    }
+    ready->scan_period_ns = channel_binding(next)->scan_period_ns;
+    ready->wanted = std::move(wanted.inputs);
+    Lines kept;
+    kept.outputs.reserve(wanted.outputs.size());
+    kept.output_of.assign(changes.size(), NO_OUTPUT);
+    kept.debounce.assign(changes.size(), LineDebounce{});
+    kept.found.assign(changes.size(), driver::LineLevel::NOT_KNOWN);
+    sort_inputs(lines, changes, new_point, kept, *ready);
+    if (GpioOpened sorted = sort_outputs(held, std::move(wanted.outputs),
+                                         changes, kept, *ready);
+        sorted.status != HalStatus::OK) {
+        return sorted;
+    }
+    carry_debounces(lines, changes, kept);
+    held.keep(std::move(kept), std::move(ready));
+    return opened();
+}
+
+// The second half: the outputs, those that stay first, and the inputs last.
+// On a failure `held` has the lines it kept and those requested so far.
+GpioOpened request_released(GpioChannel& held) {
+    const std::unique_ptr<HandOver> ready = held.take_hand_over();
+    if (ready == nullptr) {
+        return failed("a hand-over out of its order");
+    }
+    const gpio::Kernel& kernel = held.kernel();
+    for (const WantedOutput& line : ready->in_place) {
+        const HeldOutput* const output = held.output(line.point);
+        if (output == nullptr || !line.level) {
+            return failed("an output to be reconfigured is not held",
+                          line.name);
+        }
+        gpio_v2_line_config config{};
+        drive(config, line.flags, *line.level);
+        if (const int error = kernel.set_config(output->descriptor, config);
+            error != 0) {
+            return refused(error, line.name);
+        }
+    }
+    if (GpioOpened made =
+            open_outputs(kernel, ready->chip->get(), ready->outputs, held);
+        made.status != HalStatus::OK) {
+        return made;
+    }
+    // Inputs only: `ready->inputs` is made of `Wanted` lines, never of an
+    // output's.
+    Decoded decoded;
+    if (GpioOpened made =
+            open_inputs(kernel, ready->chip->get(), ready->inputs,
+                        ready->wanted, ready->scan_period_ns, held, decoded);
+        made.status != HalStatus::OK) {
+        return made;
+    }
+    return opened_with(decoded);
 }
 
 }  // namespace
@@ -1020,7 +1318,7 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
 std::span<const driver::LineLevel> gpio_found(
     const HalChannelState& state) noexcept {
     const auto* const lines = dynamic_cast<const GpioChannel*>(&state);
-    return lines != nullptr ? lines->found()
+    return lines != nullptr ? std::span(lines->lines().found)
                             : std::span<const driver::LineLevel>{};
 }
 
@@ -1042,6 +1340,28 @@ void gpio_close(HalChannelState& state) noexcept {
     }
 }
 
+GpioOpened gpio_release(const CompiledChannel& next,
+                        std::span<const driver::LineChange> changes,
+                        HalChannelState& state) noexcept {
+    auto* const held = dynamic_cast<GpioChannel*>(&state);
+    try {
+        return held != nullptr ? release_lines(next, changes, *held)
+                               : failed("not a gpio channel's state");
+    } catch (const std::bad_alloc&) {
+        return {};  // before the first release; no memory for a reason
+    }
+}
+
+GpioOpened gpio_reconfigure(HalChannelState& state) noexcept {
+    auto* const held = dynamic_cast<GpioChannel*>(&state);
+    try {
+        return held != nullptr ? request_released(*held)
+                               : failed("not a gpio channel's state");
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
 SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
                              driver::SampleSink& out) noexcept {
     auto* lines = dynamic_cast<GpioChannel*>(&state);
@@ -1049,14 +1369,14 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
         return HalStatus::FAILED;
     }
     // Every request first, so that a failed one gives no sample at all.
-    for (Request& request : lines->requests()) {
+    for (Request& request : lines->lines().requests) {
         gpio_v2_line_values values{};
         values.mask = request.mask;
         const int error =
             lines->kernel().get_values(request.descriptor, values);
         if (error != 0) {
             // As at the open: the next good sample is taken at once (D-350).
-            for (LineDebounce& line : lines->debounce()) {
+            for (LineDebounce& line : lines->lines().debounce) {
                 line.reset();
             }
             // ENODEV: the chip was unplugged; its requests are dead for
@@ -1070,10 +1390,10 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
         request.bits = values.bits;
     }
     // One read of the clock, and only where a line is debounced here.
-    const bool decodes = lines->decodes();
+    const bool decodes = lines->lines().decodes;
     const std::int64_t now_ns = decodes ? clock.monotonic_ns() : 0;
-    const std::span<LineDebounce> debounce = lines->debounce();
-    for (const Request& request : lines->requests()) {
+    const std::span<LineDebounce> debounce = lines->lines().debounce;
+    for (const Request& request : lines->lines().requests) {
         const std::span<const std::uint32_t> points =
             std::span(request.point).first(request.lines);
         std::uint32_t bit = 0;
@@ -1093,14 +1413,14 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
 SCADA_RT HalStatus gpio_write(HalChannelState& state,
                               std::span<const HalWrite> writes,
                               std::span<HalWriteResult> results) noexcept {
-    const auto* lines = dynamic_cast<const GpioChannel*>(&state);
+    auto* lines = dynamic_cast<GpioChannel*>(&state);
     if (lines == nullptr || results.size() != writes.size()) {
         return HalStatus::FAILED;
     }
     HalStatus status = HalStatus::OK;
     for (std::size_t each = 0; each < writes.size(); ++each) {
-        const int request = lines->output(writes[each].point);
-        if (request < 0) {
+        HeldOutput* const output = lines->output(writes[each].point);
+        if (output == nullptr) {
             results[each] = HalWriteResult::REFUSED;
             continue;
         }
@@ -1109,8 +1429,10 @@ SCADA_RT HalStatus gpio_write(HalChannelState& state,
         // The pattern: a list's fixed value and every fail-safe value carry
         // nothing else (8.4).
         values.bits = writes[each].value.pattern & ONLY_LINE;
-        const int error = lines->kernel().set_values(request, values);
+        const int error =
+            lines->kernel().set_values(output->descriptor, values);
         if (error == 0) {
+            output->level = values.bits != 0;
             results[each] = HalWriteResult::OK;
             continue;
         }
@@ -1126,6 +1448,7 @@ SCADA_RT HalStatus gpio_write(HalChannelState& state,
         // demotes the device (D-344).
         results[each] = failed_write(error);
         if (results[each] == HalWriteResult::UNKNOWN) {
+            output->level.reset();
             status = HalStatus::FAILED;
         }
     }

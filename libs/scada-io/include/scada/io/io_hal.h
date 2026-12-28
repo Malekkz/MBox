@@ -232,8 +232,15 @@ public:
     // not sized to `next`. The second places each REPLACE output by its
     // `at_start`, as a START open does (with the shared state, reported),
     // and takes the new lines. FAILED: without the first, a second time, or
-    // when the shared state refuses a placement. Any other backend: both
-    // FAILED (`reconfigures`).
+    // when the shared state refuses a placement.
+    //
+    // A `gpio` channel (107-g3; `gpio_release` and `gpio_reconfigure` of
+    // `gpio_backend.h`): the first finds the new channel's lines and builds
+    // its requests, then closes the requests not kept; the second makes
+    // them. FAILED with one WARNING record of the reason ("gpio channel not
+    // handed over", CHANNEL, REASON and, when it concerns some, POINTS).
+    //
+    // Any other backend, or two backends: both FAILED (`reconfigures`).
     [[nodiscard]] driver::HalStatus release_lines(
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<const driver::LineChange> changes,
@@ -242,8 +249,8 @@ public:
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<const driver::LineChange> changes,
         driver::HalChannelState& state) const noexcept override;
-    // True for two simulator channels; `gpio` and `iio` do not reconfigure
-    // yet (107-g3).
+    // True for two simulator channels and for two `gpio` channels; `iio`
+    // does not reconfigure yet.
     [[nodiscard]] bool reconfigures(
         const driver::CompiledChannel& old,
         const driver::CompiledChannel& next) const noexcept override;
@@ -313,6 +320,12 @@ private:
     // in the decode, once per change (D-350). May throw std::bad_alloc.
     void note_decode(const driver::CompiledChannel& channel,
                      const detail::GpioOpened& opened) const;
+    // A half of a `gpio` hand-over's status, OK or FAILED, with its records:
+    // the WARNING of a failure, or the NOTICE of note_decode for the
+    // requests made again.
+    [[nodiscard]] driver::HalStatus note_hand_over(
+        const driver::CompiledChannel& next,
+        const detail::GpioOpened& outcome) const noexcept;
 
     const driver::Clock* clock_;
     Logger* logger_;

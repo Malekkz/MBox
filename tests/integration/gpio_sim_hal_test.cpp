@@ -15,9 +15,15 @@
 #include "scada/io/io_hal.h"
 #include "scada/test/skip.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <linux/gpio.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -25,6 +31,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace scada::io {
 namespace {
@@ -123,6 +130,7 @@ protected:
     }
 
     [[nodiscard]] GpioSim& sim() { return *sim_; }
+    [[nodiscard]] const IoHal& hal() const { return hal_; }
 
 private:
     [[nodiscard]] const driver::CompiledChannel& channel() const {
@@ -214,6 +222,145 @@ TEST_F(IoGpioSimHal, AnUnpluggedChipIsGoneAndReopensAtTheSafeState) {
     ASSERT_TRUE(sim().pull(0, LAMP, true));
     ASSERT_EQ(open(OpenKind::REOPEN), HalStatus::OK);
     EXPECT_EQ(sim().level(0, LAMP), false);
+}
+
+// The kernel's own record of what is done to a line, through a chip opened
+// for it alone: each request, release and reconfiguration, by whomever.
+class LineWatch {
+public:
+    LineWatch(const std::string& device, std::uint32_t offset)
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the system call has no other form
+        : chip_(::open(device.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)) {
+        gpio_v2_line_info info{};
+        info.offset = offset;
+        const int answer =
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the system call has no other form
+            ::ioctl(chip_, GPIO_V2_GET_LINEINFO_WATCH_IOCTL, &info);
+        watching_ = answer == 0;
+    }
+    ~LineWatch() { (void)::close(chip_); }
+    LineWatch(const LineWatch&) = delete;
+    LineWatch& operator=(const LineWatch&) = delete;
+    LineWatch(LineWatch&&) = delete;
+    LineWatch& operator=(LineWatch&&) = delete;
+
+    [[nodiscard]] bool watching() const { return watching_; }
+    // What was done, by the kernel's event type, in order, to the release
+    // numbered `releases`, or less when nothing more comes within 5 s. Since
+    // Linux 6.13 the kernel notes a change a little after it, in the order
+    // of the changes.
+    [[nodiscard]] std::vector<std::uint32_t> wait(int releases) const {
+        constexpr int WAIT_MS = 5000;
+        std::vector<std::uint32_t> out;
+        pollfd ready{.fd = chip_, .events = POLLIN, .revents = 0};
+        while (releases > 0 && ::poll(&ready, 1, WAIT_MS) == 1) {
+            gpio_v2_line_info_changed change{};
+            if (::read(chip_, &change, sizeof change) <= 0) {
+                break;
+            }
+            out.push_back(change.event_type);
+            releases -=
+                change.event_type == GPIO_V2_LINE_CHANGED_RELEASED ? 1 : 0;
+        }
+        return out;
+    }
+    // Whether nothing was noted so far.
+    [[nodiscard]] bool nothing() const {
+        pollfd ready{.fd = chip_, .events = POLLIN, .revents = 0};
+        return ::poll(&ready, 1, 0) == 0;
+    }
+
+private:
+    int chip_;
+    bool watching_ = false;
+};
+
+// A channel on the chip `label` whose outputs, each `at_start: hold` with no
+// feedback, are the lines `lines`.
+test::IoCompiled outputs_on(const std::string& label,
+                            const std::vector<unsigned>& lines) {
+    std::string points;
+    std::string outputs;
+    for (const unsigned line : lines) {
+        const std::string number = std::to_string(line);
+        points.append("          - { name: p")
+            .append(number)
+            .append(", access: rw, storage: volatile, address: { line: ")
+            .append(number)
+            .append(", direction: output, at_start: hold } }\n");
+        outputs.append("  - { name: o")
+            .append(number)
+            .append(", area: a, safe_state: off, kind: single, target: d1.p")
+            .append(number)
+            .append(", no_feedback: true }\n");
+    }
+    return test::compile_io(
+        test::io_tree("backend: gpio, chip: " + label, points, outputs));
+}
+
+// One channel, open, between two versions.
+struct HandOver {
+    test::IoCompiled old;
+    test::IoCompiled next;
+    std::vector<driver::LineChange> changes;
+    std::unique_ptr<driver::HalChannelState> state;
+};
+
+HandOver opened(const IoHal& hal, const std::string& label,
+                const std::vector<unsigned>& old_lines,
+                const std::vector<unsigned>& next_lines) {
+    HandOver out{.old = outputs_on(label, old_lines),
+                 .next = outputs_on(label, next_lines),
+                 .changes = std::vector<driver::LineChange>(next_lines.size()),
+                 .state = nullptr};
+    EXPECT_TRUE(out.old.status.ok()) << out.old.errors;
+    EXPECT_TRUE(out.next.status.ok()) << out.next.errors;
+    const driver::CompiledChannel& old = out.old.config.channels.at(0);
+    EXPECT_EQ(hal.open_channel(old, OpenKind::START, out.state), HalStatus::OK);
+    hal.classify_change(old, out.next.config.channels.at(0), out.changes);
+    return out;
+}
+
+HalStatus release(const IoHal& hal, const HandOver& each) {
+    return hal.release_lines(each.old.config.channels.at(0),
+                             each.next.config.channels.at(0), each.changes,
+                             *each.state);
+}
+
+HalStatus request(const IoHal& hal, const HandOver& each) {
+    return hal.reconfigure_channel(each.old.config.channels.at(0),
+                                   each.next.config.channels.at(0),
+                                   each.changes, *each.state);
+}
+
+// A line that moves between two channels of one chip (D-404): the real
+// kernel refuses it while its old channel holds it, so it is released before
+// it is requested. The output that stays keeps its level against its pull,
+// and the kernel notes nothing done to its line.
+TEST_F(IoGpioSimHal, ALineMovesBetweenChannelsAndItsNeighbourIsNotTouched) {
+    ASSERT_TRUE(sim().pull(0, 1, true));
+    const HandOver first = opened(hal(), sim().label(0), {1, 2}, {1});
+    const HandOver second = opened(hal(), sim().label(0), {3}, {3, 2});
+    ASSERT_TRUE(first.state != nullptr && second.state != nullptr);
+    ASSERT_TRUE(sim().pull(0, 1, false));
+    const LineWatch kept(sim().device(0), 1);
+    const LineWatch moved(sim().device(0), 2);
+    ASSERT_TRUE(kept.watching() && moved.watching());
+    EXPECT_EQ(release(hal(), second), HalStatus::OK);
+    EXPECT_EQ(release(hal(), first), HalStatus::OK);
+    EXPECT_EQ(sim().level(0, 1), true);
+    EXPECT_EQ(request(hal(), second), HalStatus::OK);
+    EXPECT_EQ(request(hal(), first), HalStatus::OK);
+    EXPECT_EQ(sim().level(0, 1), true);
+    hal().close_channel(second.next.config.channels.at(0), *second.state);
+    // The close is the last thing done to any line so far.
+    const std::vector<std::uint32_t> done = moved.wait(2);
+    ASSERT_GE(done.size(), 3U);
+    EXPECT_EQ(done[0], std::uint32_t{GPIO_V2_LINE_CHANGED_RELEASED});
+    EXPECT_EQ(done[1], std::uint32_t{GPIO_V2_LINE_CHANGED_REQUESTED});
+    EXPECT_EQ(done.back(), std::uint32_t{GPIO_V2_LINE_CHANGED_RELEASED});
+    EXPECT_TRUE(kept.nothing());
+    hal().close_channel(first.next.config.channels.at(0), *first.state);
 }
 
 }  // namespace

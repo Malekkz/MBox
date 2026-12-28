@@ -89,6 +89,14 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     - Name a line the same way in every version, by its offset or by its
       name: a change from one to the other is taken as another line, so the
       output takes its `on_shutdown` and then its `at_start` (D-404, D-411).
+    - A generation change or a reload hands the lines over (D-404, D-411):
+      an output whose line is the same stays in its request, untouched. A
+      request of inputs is kept when none of its lines changes, else made
+      again whole, and the kernel's debounce of its lines starts again. A
+      hand-over that fails is one WARNING, "gpio channel not handed over"
+      (MESSAGE_ID `io-gpio-channel-not-handed-over`), with CHANNEL, REASON
+      and POINTS; the channel is then closed and opened again, each
+      output that has a safe value at it.
     - The level found at a `hold` open is shown as the output's target,
       UNCERTAIN, until the first write (D-411).
     - `hold` needs a controller that can read back an output line; where it
