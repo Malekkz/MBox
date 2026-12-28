@@ -38,6 +38,7 @@ liveness (`scada-tagd`), and the simulator writer (`scada-sim`).
 | `scripts/run-ctest-test.sh` | Runs one CTest test directly, without its time limit, for the 10-minute runs (decision D-57). |
 | `scripts/measure-arenas.sh` | Measures a 5-channel driver's malloc arenas, VmPeak and VmHWM at a generation change, with the default arenas and with `MALLOC_ARENA_MAX=1` (decision D-263). |
 | `scripts/probe-gpio-sim.sh` | Says, read only, whether this machine's kernel has the gpio-sim module, configfs and the GPIO bus, for the gpio-sim test; the pipeline runs it in each architecture's `unit` share (#107, decision D-345). |
+| `scripts/probe-iio-dummy.sh` | Says, read only, whether this machine's kernel has the IIO dummy driver (`iio_dummy`) and the IIO modules and configfs support it needs, and how the kernel was configured for them, for a process test of the `iio` backend; the pipeline runs it in each architecture's `unit` share. It loads nothing: loading the driver is the owner's decision (#107). |
 | `docs/reports/` | Phase reports: the figures a phase is accepted on. |
 
 ## Building
