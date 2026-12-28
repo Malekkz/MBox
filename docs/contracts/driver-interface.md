@@ -3820,7 +3820,9 @@ public:
     result BAD with COMM_FAIL, and NOT_INIT if it was never written: a
     hand-over adds no doubt and takes none away. `placement` is asked again
     on the handed state.
-  - **A backend that does not reconfigure** (`reconfigures` false; 0.59):
+  - **A backend that does not reconfigure** (`reconfigures` false for the
+    old or the new version of the channel, its backend changed under the
+    same name included; 0.59):
     no `reconfigure_channel` is made; the channel is closed, once, and
     opened as a REOPEN, as the fallback is, but logged
     `io-channel-reopened` (NOTICE) and not counted: the expected path of a

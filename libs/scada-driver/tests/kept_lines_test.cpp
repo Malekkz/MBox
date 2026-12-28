@@ -452,4 +452,27 @@ TEST_F(KeptLinesTest, ABackendThatDoesNotReconfigureIsReopenedQuietly) {
               0U);
 }
 
+// The C++ review of PR 663: `reconfigures` is asked of both versions, so
+// a channel whose new version does not reconfigure (its backend changed
+// under the same name) is reopened quietly too, not a counted fallback.
+TEST_F(KeptLinesTest, ANextVersionThatDoesNotReconfigureIsReopenedQuietly) {
+    log();
+    hold();
+    correspond();
+    lines_.not_reconfiguring_channel = &next_.channels.at(0);
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-reopened|"}), 1U);
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-handover-failed|"}),
+              0U);
+}
+
 }  // namespace scada::driver

@@ -229,10 +229,12 @@ void KeptLines::reconfigure(const CompiledConfig& next,
         const LineHandOver& handover = *held.handover;
         const CompiledChannel& old = config_->channels[held.index];
         const CompiledChannel& channel = next.channels[handover.new_channel];
-        if (!hal_->reconfigures(old)) {
+        if (!hal_->reconfigures(old) || !hal_->reconfigures(channel)) {
             // Expected, not a defect: a backend that does not reconfigure
             // yet (`gpio` and `iio` until 107-g3; the C++ review of PR
-            // 663). Closed once and opened as a REOPEN; not counted.
+            // 663), in either version: a channel that keeps its name and
+            // changes its backend too. Closed once and opened as a REOPEN;
+            // not counted.
             hal_->close_channel(old, *held.state);
             held.state.reset();
             reopens_.push_back(handover.new_channel);

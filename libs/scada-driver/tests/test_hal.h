@@ -49,6 +49,8 @@ struct TestLines {
     // reconfigure_channel answers FAILED (D-404's fallback); its calls.
     bool failing_reconfigure = false;
     bool not_reconfiguring = false;  // reconfigures() answers false
+    // reconfigures() answers false for this channel only, when set.
+    const CompiledChannel* not_reconfiguring_channel = nullptr;
     std::uint32_t reconfigures = 0;
     std::uint32_t failing_opens = 0;  // the next N open_channel are FAILED
     // Called at the start of each open_channel when set, after `opens` is
@@ -196,8 +198,9 @@ public:
         return lines_->failing_reconfigure ? HalStatus::FAILED : HalStatus::OK;
     }
     [[nodiscard]] bool reconfigures(
-        const CompiledChannel& /*channel*/) const noexcept override {
-        return !lines_->not_reconfiguring;
+        const CompiledChannel& channel) const noexcept override {
+        return !lines_->not_reconfiguring &&
+               &channel != lines_->not_reconfiguring_channel;
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
