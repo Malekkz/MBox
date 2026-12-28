@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -276,6 +277,14 @@ TEST(IioRaw, TheConvertersIntegerIsItsValue) {
     }
 }
 
+// `-0` is 0, never the binary64's negative zero (the C++ review of PR 652).
+TEST(IioRaw, MinusZeroIsZero) {
+    const std::optional<double> zero = parse("-0\n");
+    ASSERT_TRUE(zero.has_value());
+    EXPECT_EQ(zero.value_or(1.0), 0.0);
+    EXPECT_FALSE(std::signbit(zero.value_or(-1.0)));
+}
+
 TEST(IioRaw, AnyOtherTextIsNoValue) {
     for (const std::string_view bad :
          {"", "\n", "-", "-\n", "+5\n", " 5\n", "5 \n", "5\n\n", "5x\n",
@@ -298,8 +307,8 @@ TEST(IioSysfs, AnAttributeNameIsLettersDigitsUnderscoresAndHyphens) {
     EXPECT_TRUE(iio::attribute_name("in_voltage0_raw"));
     EXPECT_TRUE(iio::attribute_name("in_voltage1-voltage2_raw"));
     EXPECT_TRUE(iio::attribute_name("name"));
-    for (const std::string_view bad :
-         {"", "../name", "a/b", ".", "..", "in voltage", "x.y", "a:b"}) {
+    for (const std::string_view bad : {"", "../name", "../x", "a/b", ".", "..",
+                                       "in..", "in voltage", "x.y", "a:b"}) {
         EXPECT_FALSE(iio::attribute_name(bad)) << bad;
     }
     EXPECT_FALSE(iio::attribute_name(std::string(65, 'a')));
