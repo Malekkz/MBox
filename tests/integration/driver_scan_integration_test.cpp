@@ -251,6 +251,19 @@ bool has_record(std::string_view err,
     return false;
 }
 
+// Waits until one line of `process`'s standard error holds every one of
+// `parts`: a record logged while the process runs reaches the captured
+// error some time after the effect the test saw (#666).
+::testing::AssertionResult logs_record(
+    ChildProcess& process, const std::vector<std::string_view>& parts) {
+    if (process.wait_for_error(
+            [&](std::string_view err) { return has_record(err, parts); },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << "no record in: " << process.err();
+}
+
 bool good(const scada_value& value, std::int64_t expected) {
     return good_with(value, expected);
 }
@@ -723,15 +736,12 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                   R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}));
     EXPECT_TRUE(
-        has_record(driver().err(),
-                   {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-                    R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}))
-        << driver().err();
-    EXPECT_TRUE(
-        has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",
-                                    R"(CHANNEL="c1")", R"(THREAD="io.h0")"}))
-        << driver().err();
+        logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
+                               R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
@@ -2035,10 +2045,8 @@ TEST_F(IoProcess, ThePeriodComesFromTheFileAndIsRetimedLive) {
     ASSERT_TRUE(reads("d1.button", 1));
     add_active(2, ID_B, SIM_INPUTS, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
-    EXPECT_TRUE(
-        has_record(driver().err(), {RETIMED, R"(OLD_PERIOD_NS="50000000")",
-                                    R"(NEW_PERIOD_NS="20000000")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(driver(), {RETIMED, R"(OLD_PERIOD_NS="50000000")",
+                                       R"(NEW_PERIOD_NS="20000000")"}));
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_TRUE(stops());
@@ -2108,7 +2116,7 @@ TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     add_active(2, ID_B, yaml, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
-    EXPECT_TRUE(has_record(driver().err(), {RETIMED}));
+    EXPECT_TRUE(logs_record(driver(), {RETIMED}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_GE(scada::monotonic_ns() - set_ns, DEBOUNCE_NS);
     EXPECT_TRUE(stops());
@@ -3227,15 +3235,13 @@ TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
     ASSERT_FALSE(HasFatalFailure());
     launch_serving();
     ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs_record(driver(), {R"(MESSAGE_ID="driver-channel-not-run")",
+                                       R"(CHANNEL="c2")"}));
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-outputs-not-served")",
+                   "ERROR scada-io: an output of this channel is not served",
+                   R"(CHANNEL="c2")", R"(OUTPUT="lamp_cmd")"}));
     const std::string& err = driver().err();
-    EXPECT_TRUE(has_record(
-        err, {R"(MESSAGE_ID="driver-channel-not-run")", R"(CHANNEL="c2")"}))
-        << err;
-    EXPECT_TRUE(has_record(
-        err, {R"(MESSAGE_ID="io-outputs-not-served")",
-              "ERROR scada-io: an output of this channel is not served",
-              R"(CHANNEL="c2")", R"(OUTPUT="lamp_cmd")"}))
-        << err;
     EXPECT_FALSE(
         has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
         << err;
@@ -3547,11 +3553,8 @@ protected:
         prepare_tag_set({output_tags(true)});
         ASSERT_FALSE(HasFatalFailure());
         restart_tagd();
-        ASSERT_TRUE(logs(driver(), R"(CONDITION="generation")"))
-            << driver().err();
-        ASSERT_TRUE(has_record(driver().err(),
-                               {FAILSAFE, LAMP, R"(CONDITION="generation")"}))
-            << driver().err();
+        ASSERT_TRUE(logs_record(driver(),
+                                {FAILSAFE, LAMP, R"(CONDITION="generation")"}));
         add_active(3, ID_C, OUTPUTS);
         changed_and_open();
     }
@@ -3625,10 +3628,9 @@ TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
     ASSERT_FALSE(HasFatalFailure());
     change_past_the_limit();
     ASSERT_FALSE(HasFatalFailure());
-    EXPECT_TRUE(has_record(
-        driver().err(),
-        {FAILSAFE, LAMP, R"(CONDITION="generation")", R"(TO="failed")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(
+        driver(),
+        {FAILSAFE, LAMP, R"(CONDITION="generation")", R"(TO="failed")"}));
     expect_taken_over_as_a_reopen();
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.start, 1U);  // the first open
@@ -5874,11 +5876,10 @@ TEST_F(IoIioDummy, TheInputsOfADummyDeviceReachTheirTags) {
                              iio_input("difference", "in_voltage1-voltage2")));
     EXPECT_TRUE(reads_raw("d1.single", "in_voltage0"));
     EXPECT_TRUE(reads_raw("d1.difference", "in_voltage1-voltage2"));
-    EXPECT_TRUE(has_record(driver().err(),
-                           {R"(MESSAGE_ID="io-channel-placement")",
-                            R"(CHANNEL="c1")", R"(PLACEMENT="helper")",
-                            R"(WHY="iio")", R"(CALL_BOUND_NS="1000000000")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                   R"(PLACEMENT="helper")", R"(WHY="iio")",
+                   R"(CALL_BOUND_NS="1000000000")"}));
     EXPECT_TRUE(stops());
 }
 
