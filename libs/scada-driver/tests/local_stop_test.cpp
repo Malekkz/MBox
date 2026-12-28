@@ -337,7 +337,7 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_GT(report.journalled, 0U);
 }
 
-const detail::ChannelEnd EVERY{.every = true, .gone = {}};
+const detail::ChannelEnd EVERY{.every = true, .gone = {}, .handovers = {}};
 const detail::ChannelEnd NONE{};
 
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
@@ -440,7 +440,8 @@ TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
     open_and_run();
     EXPECT_FALSE(engine_->last_written(OutputAt{}).has_value());
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     ASSERT_EQ(gone.gone.size(), 2U);
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
@@ -469,7 +470,8 @@ TEST_F(LocalStopTest, TheRecordOfAGoneOutputCarriesItsLastLevel) {
     engine_->scan();
     ASSERT_TRUE(lines_hal_.lines[HORN_LINE].level);
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -502,7 +504,8 @@ TEST_F(LocalStopTest, AWriteOfUnknownResultLeavesNoLevel) {
     ASSERT_TRUE(link_.admit(again));
     engine_->scan();
     EXPECT_FALSE(engine_->last_written(HORN_CMD).has_value());
-    const detail::ChannelEnd gone{.every = false, .gone = {HORN_CMD}};
+    const detail::ChannelEnd gone{
+        .every = false, .gone = {HORN_CMD}, .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -848,8 +851,9 @@ private:
 // first line is released: the scan's own, the lamp's safe write, and the
 // one the end makes, the horn's, which is held and served no longer.
 TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
-    run_end(
-        {.every = true, .gone = {{.channel = 0, .device = 0, .output = 1}}});
+    run_end({.every = true,
+             .gone = {{.channel = 0, .device = 0, .output = 1}},
+             .handovers = {}});
     // Nothing posted yet: what the close sees is close_all's own.
     ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
     std::vector<std::string> at_close;

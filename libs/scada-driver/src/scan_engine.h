@@ -313,6 +313,11 @@ public:
     [[nodiscard]] std::optional<RawValue> last_written(
         const OutputAt& place) const noexcept;
 
+    // Main thread, after the scan thread has ended: output `place`'s seed;
+    // none out of range.
+    [[nodiscard]] std::optional<OutputSeed> output_seed(
+        const OutputAt& place) const noexcept;
+
     // The channels and the name of channel `index` (empty out of range);
     // any thread.
     [[nodiscard]] std::size_t channel_count() const noexcept {
@@ -628,6 +633,9 @@ private:
     // NOT_INIT, its level not known, with its reopen counted for the main
     // thread.
     SCADA_RT void reopen_outputs(Channel& channel) noexcept;
+    // The HANDED take-over (D-404): each output seeded shows its target as
+    // the previous generation left it; the seeds are taken.
+    SCADA_RT void show_seeds(Channel& channel, ChannelSlot& slot) noexcept;
     // Writes the target `point_index` of `device` BAD with NOT_INIT, as
     // before any write: a level not known (reopen_outputs).
     SCADA_RT void show_not_init(Channel& channel, std::uint32_t device,

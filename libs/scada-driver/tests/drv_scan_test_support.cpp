@@ -97,9 +97,10 @@ constexpr std::string_view USAGE =
     "at the level written last answer FAILED.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
-    "level=G` is printed on standard error once the HAL is destroyed, before\n"
-    "the tag database is detached: E and F count the opens by kind, G the\n"
-    "STARTs with an output at the level written last.\n"
+    "level=G reconfigures=H` is printed on standard error once the HAL is\n"
+    "destroyed, before the tag database is detached: E and F count the opens\n"
+    "by kind, G the STARTs with an output at the level written last, H the\n"
+    "calls of reconfigure_channel (each answered FAILED).\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -393,7 +394,9 @@ void ScriptedHal::print_counts() const {
         " reopen=" +
         std::to_string(reopen_attempts_.load(std::memory_order_relaxed)) +
         " level=" +
-        std::to_string(level_attempts_.load(std::memory_order_relaxed)) + "\n";
+        std::to_string(level_attempts_.load(std::memory_order_relaxed)) +
+        " reconfigures=" +
+        std::to_string(reconfigures_.load(std::memory_order_relaxed)) + "\n";
     std::cerr << line << std::flush;
 }
 

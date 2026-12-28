@@ -13,10 +13,10 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -51,10 +51,18 @@ KeptLines::~KeptLines() {
 void KeptLines::plan(const CompiledConfig& config,
                      std::span<const OutputAt> staying) {
     channels_.reserve(config.channels.size());
+    // `hand_over` and `reconfigure` take no memory: one of each per
+    // channel held at most.
+    reopens_.reserve(config.channels.size());
+    handed_.reserve(config.channels.size());
+    seeds_.reserve(staying.size());
     outputs_.reserve(staying.size());
     for (const OutputAt& place : staying) {
-        outputs_.push_back(
-            Output{.place = place, .written = std::nullopt, .gone = false});
+        outputs_.push_back(Output{.place = place,
+                                  .written = std::nullopt,
+                                  .gone = false,
+                                  .seed = std::nullopt,
+                                  .touched = false});
     }
     config_ = &config;
 }
@@ -98,6 +106,7 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
         .value =
             fail_safe_raw(device.points[compiled.point], compiled, choice)}};
     std::array<HalWriteResult, 1> results{HalWriteResult::NOT_WRITTEN};
+    output.touched = true;
     const HalStatus status =
         hal_->set_safe_state(channel, *held->state, writes, results);
     const bool applied =
@@ -172,58 +181,70 @@ bool KeptLines::gone_while_held(std::size_t channel) const noexcept {
 }
 
 void KeptLines::hand_over(CompiledConfig& next) noexcept {
+    // `next` is not changed any more: a channel handed over is not opened,
+    // so no `at_start` of LEVEL is set (D-404 supersedes D-355's gap).
+    (void)next;
+    reopens_.clear();
     if (config_ == nullptr) {
         return;
     }
-    try {
-        reopens_.clear();
-        const std::vector<OutputAt> gone = gone_outputs(*config_, next);
-        const std::vector<OutputAt> served = served_outputs(next);
-        for (Output& output : outputs_) {
-            output.gone = std::ranges::find(gone, output.place) != gone.end();
-            if (output.gone) {
-                continue;
+    for (Held& held : channels_) {
+        const auto found = std::ranges::find(handovers_, held.index,
+                                             &LineHandOver::old_channel);
+        if (found == handovers_.end()) {
+            // No channel of `next` takes its lines (the driver ended its
+            // outputs already, as gone): any left end at the close.
+            for (Output& output : outputs_) {
+                output.gone = output.gone || output.place.channel == held.index;
             }
-            const std::string_view name =
-                output_of(*config_, output.place).name;
-            const auto found =
-                std::ranges::find(served, name, [&next](const OutputAt& place) {
-                    return std::string_view(output_of(next, place).name);
-                });
-            if (found == served.end()) {
-                output.gone = true;
-                continue;
-            }
-            OutputFailSafe& keys = next.channels[found->channel]
-                                       .devices[found->device]
-                                       .outputs[found->output]
-                                       .fail_safe;
-            if (gone_while_held(output.place.channel)) {
-                // Its device went away while held: the open that follows is
-                // a reopen's (D-351): the safe value where it has one, else
-                // as found, never the level written last, which the device
-                // that came back would replay.
-                keys.at_start =
-                    keys.safe.has_value() ? AtStart::SAFE : AtStart::HOLD;
-                keys.start_level = RawValue{};
-                if (std::ranges::find(reopens_, found->channel) ==
-                    reopens_.end()) {
-                    reopens_.push_back(found->channel);
-                }
-                continue;
-            }
-            keys.at_start =
-                output.written.has_value() ? AtStart::LEVEL : AtStart::HOLD;
-            keys.start_level = output.written.value_or(RawValue{});
+            continue;
         }
-    } catch (const std::bad_alloc&) {
-        // Not known which stay: each takes its end, the safe side (Q5); no
-        // output stays, so no channel needs to be marked a reopen.
-        reopens_.clear();
-        for (Output& output : outputs_) {
-            output.gone = true;
+        if (held.gone) {
+            // Its device went away while held: not handed, but closed and
+            // opened as a reopen (D-351): the safe value where an output has
+            // one, else as found, never the level written last.
+            reopens_.push_back(found->new_channel);
+            continue;
         }
+        held.handover = &*found;
     }
+}
+
+void KeptLines::reconfigure(const CompiledConfig& next,
+                            std::uint64_t& failures) noexcept {
+    if (config_ == nullptr) {
+        return;
+    }
+    for (Held& held : channels_) {
+        if (held.handover == nullptr || held.state == nullptr) {
+            continue;
+        }
+        const LineHandOver& handover = *held.handover;
+        const CompiledChannel& old = config_->channels[held.index];
+        const CompiledChannel& channel = next.channels[handover.new_channel];
+        if (hal_->reconfigure_channel(old, channel, handover.changes,
+                                      *held.state) == HalStatus::OK) {
+            log_reconfigured(channel, handover.changes);
+            seed_outputs(held, next);
+            handed_.push_back(Handed{.index = handover.new_channel,
+                                     .state = std::move(held.state)});
+            continue;
+        }
+        // The fallback (D-404): the state is good only for its close, once,
+        // and the levels of its output lines are not known; the open that
+        // follows is a reopen's. A defect of the backend or the unit.
+        hal_->close_channel(old, *held.state);
+        held.state.reset();
+        reopens_.push_back(handover.new_channel);
+        ++failures;
+        log_handover_failed(channel.name, failures);
+    }
+    // Their outputs are not ended at the close: handed, or of a state
+    // closed whose lines are not known (13.4's rules of a crash).
+    std::erase_if(channels_, [](const Held& held) {
+        return held.handover != nullptr && held.state == nullptr;
+    });
+    drop_not_held();
 }
 
 void KeptLines::end_output(Output& output) noexcept {
@@ -262,10 +283,114 @@ void KeptLines::end() noexcept {
     release();
 }
 
+void KeptLines::seed_outputs(const Held& held,
+                             const CompiledConfig& next) noexcept {
+    const LineHandOver& handover = *held.handover;
+    const CompiledChannel& channel = next.channels[handover.new_channel];
+    std::size_t first = 0;
+    for (std::uint32_t device = 0; device < channel.devices.size(); ++device) {
+        const CompiledDevice& each = channel.devices[device];
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const std::size_t point = first + each.outputs[output].point;
+            if (!each.enabled || point >= handover.changes.size()) {
+                continue;
+            }
+            const LineChange& change = handover.changes[point];
+            if (change.kind == LineChangeKind::REPLACE ||
+                change.old_point == LineChange::NO_POINT) {
+                continue;  // a new output: its `at_start`, as at a START
+            }
+            const auto kept = std::ranges::find_if(
+                outputs_, [this, &held, &change](const Output& each_kept) {
+                    return each_kept.place.channel == held.index &&
+                           each_kept.seed.has_value() &&
+                           flat_point(each_kept.place) == change.old_point;
+                });
+            if (kept == outputs_.end()) {
+                continue;
+            }
+            const std::optional<OutputSeed>& taken = kept->seed;
+            if (!taken.has_value()) {
+                continue;
+            }
+            OutputSeed seed = *taken;
+            if (kept->touched) {
+                seed.written = kept->written;
+                seed.shown = kept->written.has_value()
+                                 ? OutputSeed::Shown::SAFE
+                                 : OutputSeed::Shown::NOT_KNOWN;
+            }
+            seeds_.push_back(
+                SeedAt{.place = OutputAt{.channel = static_cast<std::uint32_t>(
+                                             handover.new_channel),
+                                         .device = device,
+                                         .output = output},
+                       .seed = seed});
+        }
+        first += each.points.size();
+    }
+}
+
+std::uint32_t KeptLines::flat_point(const OutputAt& place) const noexcept {
+    const CompiledChannel& channel = config_->channels[place.channel];
+    std::size_t first = 0;
+    for (std::uint32_t device = 0; device < place.device; ++device) {
+        first += channel.devices[device].points.size();
+    }
+    return static_cast<std::uint32_t>(
+        first + channel.devices[place.device].outputs[place.output].point);
+}
+
+void KeptLines::log_reconfigured(
+    const CompiledChannel& channel,
+    std::span<const LineChange> changes) const noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledOutput& output : device.outputs) {
+            const std::size_t point = first + output.point;
+            if (device.enabled && point < changes.size() &&
+                changes[point].kind == LineChangeKind::RECONFIGURE) {
+                (void)log_->push(LogLevel::INFO, clock_->realtime_ns(),
+                                 "the hand-over reconfigured the output's "
+                                 "line in place, at the level it held",
+                                 {{"MESSAGE_ID", "io-output-reconfigured"},
+                                  {"CHANNEL", channel.name},
+                                  {"OUTPUT", output.name}});
+            }
+        }
+        first += device.points.size();
+    }
+}
+
+void KeptLines::log_handover_failed(std::string_view channel,
+                                    std::uint64_t count) const noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    // A 64-bit count fits 20 digits.
+    constexpr std::size_t COUNT_DIGITS = 20;
+    std::array<char, COUNT_DIGITS> digits{};
+    const auto made =
+        std::to_chars(digits.data(), digits.data() + digits.size(), count);
+    (void)log_->push(
+        LogLevel::WARNING, clock_->realtime_ns(),
+        "the channel's lines could not be handed over: closed and opened "
+        "again as a reopen (a defect of the backend or the unit)",
+        {{"MESSAGE_ID", "io-channel-handover-failed"},
+         {"CHANNEL", channel},
+         {"REASON", "reconfigure_channel answered FAILED"},
+         {"COUNT", std::string_view(digits.data(), made.ptr)}});
+}
+
 void KeptLines::release() noexcept {
     if (config_ != nullptr) {
         for (Held& held : channels_) {
-            hal_->close_channel(config_->channels[held.index], *held.state);
+            if (held.state != nullptr) {
+                hal_->close_channel(config_->channels[held.index], *held.state);
+            }
         }
     }
     channels_.clear();

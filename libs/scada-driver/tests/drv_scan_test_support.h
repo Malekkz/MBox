@@ -141,7 +141,7 @@ public:
         const HalChannelState& state) const noexcept override;
     // A hand-over (D-404): a point of `next` is SAME as the point of `old`
     // of its device's name and its own; every other is REPLACE with no old
-    // point. No reconfiguration yet: FAILED, the framework's fallback.
+    // point. No reconfiguration: FAILED, the framework's fallback; counted.
     void classify_change(const CompiledChannel& old,
                          const CompiledChannel& next,
                          std::span<LineChange> out) const noexcept override {
@@ -171,6 +171,7 @@ public:
         const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
         std::span<const LineChange> /*changes*/,
         HalChannelState& /*state*/) const noexcept override {
+        reconfigures_.fetch_add(1, std::memory_order_relaxed);
         return HalStatus::FAILED;
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
@@ -211,6 +212,7 @@ private:
     mutable std::atomic<std::uint64_t> start_attempts_{0};
     mutable std::atomic<std::uint64_t> reopen_attempts_{0};
     mutable std::atomic<std::uint64_t> level_attempts_{0};
+    mutable std::atomic<std::uint64_t> reconfigures_{0};
     mutable std::atomic<std::uint32_t> fail_level_left_;
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;

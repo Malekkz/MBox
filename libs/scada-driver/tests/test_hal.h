@@ -44,8 +44,11 @@ struct TestLines {
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
     };
     std::array<Line, TEST_HAL_LINES> lines{};
-    bool absent = false;              // open_channel answers ABSENT
-    bool failing_open = false;        // open_channel answers FAILED
+    bool absent = false;        // open_channel answers ABSENT
+    bool failing_open = false;  // open_channel answers FAILED
+    // reconfigure_channel answers FAILED (D-404's fallback); its calls.
+    bool failing_reconfigure = false;
+    std::uint32_t reconfigures = 0;
     std::uint32_t failing_opens = 0;  // the next N open_channel are FAILED
     // Called at the start of each open_channel when set, after `opens` is
     // counted: a test changes the lines between two opens here.
@@ -182,11 +185,14 @@ public:
             }
         }
     }
+    // As a backend that can hand its lines over: they stay requested at
+    // their levels (D-404), unless `failing_reconfigure`.
     [[nodiscard]] HalStatus reconfigure_channel(
         const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
         std::span<const LineChange> /*changes*/,
         HalChannelState& /*state*/) const noexcept override {
-        return HalStatus::FAILED;
+        ++lines_->reconfigures;
+        return lines_->failing_reconfigure ? HalStatus::FAILED : HalStatus::OK;
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,

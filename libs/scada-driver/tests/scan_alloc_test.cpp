@@ -147,6 +147,7 @@ using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
+using detail::TakeOver;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
@@ -603,7 +604,8 @@ void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
         if (cycle == run.hand_at && run.reopened != nullptr) {
             // A try after a GONE is a REOPEN, as the opener hands it over
             // (D-351).
-            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS, true);
+            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS,
+                           TakeOver::REOPEN);
         }
         engine.scan();
     }

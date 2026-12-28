@@ -73,6 +73,7 @@ using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
+using detail::TakeOver;
 using test::compile_with;
 using test::ControlHost;
 using test::HalCompiled;
@@ -1131,7 +1132,7 @@ protected:
         lines_hal_.lines[LAMP_LINE].level = true;  // found high
         ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
         EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
-        EXPECT_TRUE(opener_->slot(0).reopened());
+        EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::REOPEN);
         EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // at its safe value
         the_take_over_is_the_rows_write();
     }
@@ -1539,7 +1540,7 @@ TEST_F(ScanGoneOutputTest, AStartIsNotTakenOverAsAReopen) {
     pending_before_the_open();
     ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
     EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
-    EXPECT_FALSE(opener_->slot(0).reopened());
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::START);
     engine_->scan();
     const std::vector<detail::FailSafeRecord> records = journal(*engine_);
     EXPECT_EQ(count_of(records, detail::FailSafeEvent::REOPEN), 0U);
@@ -1674,7 +1675,7 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    const detail::ChannelEnd every{.every = true, .gone = {}};
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
     engine_->request_channel_end(every);
     engine_->scan();
     ASSERT_GT(engine_->stop_cycles(), 0U);
