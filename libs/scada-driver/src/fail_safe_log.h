@@ -55,11 +55,27 @@ public:
         log_ = std::move(queue);
     }
 
-    // Main thread: every journal record taken from `engine` as a log record
-    // (`record`), then a record for any growth of `safe_unjournalled`, then
-    // one for each channel whose disagreement started or ended since the
-    // last call. Returns the journal records taken.
+    // Main thread, at each look: journal records taken from `engine` as log
+    // records (`record`), then a record for any growth of
+    // `safe_unjournalled`, then one for each channel whose disagreement
+    // started or ended since the last call. It takes no more than the log
+    // queue has room for, and at most half the queue's capacity: the rest
+    // stays in the ring for the next look, so a burst larger than the queue
+    // (a reopen of many outputs) loses no record (#640, D-399). Returns the
+    // journal records taken.
     std::size_t drain(ScanEngine& engine) noexcept;
+
+    // The same for the last look, when no next one comes (the scan thread
+    // has ended): takes every record, and waits for room as `wait_for_room`
+    // does.
+    std::size_t drain_last(ScanEngine& engine) noexcept;
+
+    // Waits while the log queue is full, for at most ROOM_WAITS waits of
+    // ROOM_WAIT_NS in the life of this object: the lines are released after
+    // the journal, and it may hold that back only so long (8.13.5). After
+    // that a record the queue has no room for is dropped, and the queue
+    // counts it.
+    void wait_for_room() noexcept;
 
     // One journal record as a log record, MESSAGE_ID `io-failsafe`: the
     // output, the EVENT, and for a state change FROM and TO. The level is
@@ -69,7 +85,17 @@ public:
                 const FailSafeRecord& record) noexcept;
 
 private:
+    static constexpr long ROOM_WAIT_NS = 1'000'000;  // 1 ms
+    static constexpr int ROOM_WAITS = 100;
+
+    // True when a record pushed now would be dropped.
+    [[nodiscard]] bool full() const noexcept;
+    // The counts' and the disagreements' records; what finds no room is
+    // logged at the next look.
+    void log_counts(ScanEngine& engine) noexcept;
+
     const Clock* clock_;
+    int waits_left_ = ROOM_WAITS;
     std::shared_ptr<LogQueue> log_;
     std::vector<bool> disagrees_;
     std::uint64_t unjournalled_ = 0;
