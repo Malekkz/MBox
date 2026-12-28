@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string_view>
 
@@ -1275,6 +1276,42 @@ private:
     LogLines* lines_;
 };
 
+// Shut until `open`.
+class Gate {
+public:
+    void open() {
+        {
+            const std::scoped_lock lock(mutex_);
+            open_ = true;
+        }
+        opened_.notify_all();
+    }
+    void pass() {
+        std::unique_lock lock(mutex_);
+        opened_.wait(lock, [this] { return open_; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable opened_;
+    bool open_ = false;
+};
+
+// LogLinesSink behind a gate: until it opens the logger's thread, and so
+// its queues, stand still.
+class GatedSink final : public LogSink {
+public:
+    GatedSink(LogLines& lines, Gate& gate) : sink_(lines), gate_(&gate) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        gate_->pass();
+        return sink_.write(record);
+    }
+
+private:
+    LogLinesSink sink_;
+    Gate* gate_;
+};
+
 std::size_t lines_with(const std::vector<std::string>& lines,
                        std::string_view part) {
     std::size_t count = 0;
@@ -1399,7 +1436,157 @@ TEST_F(FailSafeLogTest, AnActionTakenByAReopenIsANoticeWithItsChange) {
                          "CONDITION=control_lost|FROM=pending|TO=applied|"
                          "CONTROL=down|MONO_NS=9"),
               1U);
-    EXPECT_EQ(lines_with(lines, "L5|output's fail-safe action taken"), 1U);
+    EXPECT_EQ(lines_with(lines, "L5|output's level set by the reopen: "), 1U);
+}
+
+// The same record for an output in normal control (#640, D-399).
+TEST_F(FailSafeLogTest, AReopenInNormalControlIsANoticeFromNoneToNone) {
+    log_->record(
+        engine(),
+        FailSafeRecord{
+            .mono_ns = 11, .row = 0, .event = detail::FailSafeEvent::REOPEN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "L5|output's level set by the reopen: its channel's "
+                         "open requested it at its safe value|"
+                         "MESSAGE_ID=io-failsafe|OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=none|FROM=none|TO=none|MONO_NS=11"),
+              1U);
+}
+
+// A burst of journal records larger than the log queue (D-399): each look
+// takes what the queue has room for, the rest waits in the ring.
+class FailSafeBurstTest : public FailSafeLogTest {
+protected:
+    static constexpr std::size_t RING = 4096;
+    static constexpr std::size_t BURST = 1500;  // more than the queue
+    static constexpr std::size_t QUEUE = 1024;  // the main thread's
+
+    // The log over a queue of `capacity`, the engine over a ring of RING,
+    // which holds at least BURST records.
+    void burst(std::size_t capacity) {
+        Result<Logger> made =
+            Logger::create(std::make_unique<GatedSink>(log_lines_, gate_),
+                           {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(capacity);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto engine = ScanEngine::create(
+            hal_, channels, clock_,
+            detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                     .journal_capacity = RING});
+        ASSERT_TRUE(engine.ok());
+        engine_ = std::move(engine).value();
+        log_->set_log(queue_);
+        // A control loss and its end journal four records.
+        for (std::size_t made_so_far = 0; made_so_far < BURST;
+             made_so_far += 4) {
+            seen_up();
+            host_.set(true, ControlRead::DOWN);
+            clock_.advance(1);
+            this->engine().scan();
+        }
+        ASSERT_EQ(this->engine().safe_unjournalled(), 0U);
+    }
+    void TearDown() override { gate_.open(); }
+
+    struct Looks {
+        std::size_t taken = 0;  // by all looks
+        std::size_t most = 0;   // by one look
+        std::size_t looks = 0;  // that took any
+        bool flushed = true;    // each time, within its limit
+    };
+    // What `times` looks take, the queue not written out between them.
+    std::size_t look_times(int times) {
+        std::size_t taken = 0;
+        for (int look = 0; look < times; ++look) {
+            taken += log_->drain(engine());
+        }
+        return taken;
+    }
+    // Looks until one takes nothing, the queue written out before each.
+    Looks look_until_empty() {
+        Looks all;
+        for (;;) {
+            all.flushed =
+                all.flushed && logger_->flush(std::chrono::seconds(30)).ok();
+            const std::size_t now = log_->drain(engine());
+            if (now == 0 || !all.flushed) {
+                return all;
+            }
+            all.taken += now;
+            all.most = std::max(all.most, now);
+            ++all.looks;
+        }
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
+    Gate gate_;
+    std::shared_ptr<LogQueue> queue_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+TEST_F(FailSafeBurstTest, ABurstLargerThanTheQueueTakesSeveralLooks) {
+    burst(QUEUE);
+    ASSERT_FALSE(HasFatalFailure());
+    gate_.open();
+    const Looks all = look_until_empty();
+    ASSERT_TRUE(all.flushed);
+    // Half the queue: the main thread's other records keep their room.
+    EXPECT_LE(all.most, QUEUE / 2);
+    EXPECT_GE(all.taken, BURST - 4);
+    EXPECT_GT(all.looks, 2U);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    EXPECT_EQ(lines_with(logged(), "io-failsafe|"), all.taken);
+}
+
+// The queue stands still: the looks fill it and no more, and what waits is
+// logged once it moves again. The ring's own losses are not marked logged.
+TEST_F(FailSafeBurstTest, AQueueThatStandsStillLosesNothing) {
+    burst(16);
+    ASSERT_FALSE(HasFatalFailure());
+    std::size_t taken = look_times(50);
+    EXPECT_LT(taken, BURST / 2);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    gate_.open();
+    const Looks rest = look_until_empty();
+    ASSERT_TRUE(rest.flushed);
+    taken += rest.taken;
+    EXPECT_GE(taken, BURST - 4);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    EXPECT_EQ(lines_with(logged(), "io-failsafe|"), taken);
+}
+
+// The last look takes every record and waits for room, but only for 100 ms
+// in all: the lines are released after it. Here the queue stands still, so
+// the rest is dropped, and counted: by the queue, and in the logger's own
+// record of the drop.
+TEST_F(FailSafeBurstTest, TheLastLookWaitsForRoomAndGivesUp) {
+    burst(16);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t taken = log_->drain_last(engine());
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(100));
+    EXPECT_GE(taken, BURST - 4);
+    FailSafeRecord left{};
+    EXPECT_FALSE(engine().take_fail_safe_record(left));
+    EXPECT_GT(queue_->dropped(), 0U);
+    gate_.open();
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "io-failsafe|") + queue_->dropped(), taken);
+    EXPECT_EQ(
+        lines_with(lines, "log records dropped: the queue was full|DROPPED=" +
+                              std::to_string(queue_->dropped())),
+        1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.

@@ -26,7 +26,9 @@ class SpscRing {
 
 public:
     // `capacity` records, at least 1 (0 is taken as 1). Allocates once.
-    // May throw std::bad_alloc.
+    // May throw std::bad_alloc. Every slot is written here, so its pages
+    // are touched, and under a process's MCL_ONFAULT lock locked, on this
+    // thread: the producer's first pushes do not fault (#640, D-399).
     explicit SpscRing(std::size_t capacity)
         : slots_(capacity == 0 ? 1 : capacity) {}
 

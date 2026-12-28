@@ -342,7 +342,7 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_GT(report.journalled, 0U);
 }
 
-const detail::ChannelEnd EVERY{.every = true, .gone = {}};
+const detail::ChannelEnd EVERY{.every = true, .gone = {}, .handovers = {}};
 const detail::ChannelEnd NONE{};
 
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
@@ -445,7 +445,8 @@ TEST_F(LocalStopTest, AGoneOutputThatHoldsIsRecordedAndNotWritten) {
     open_and_run();
     EXPECT_FALSE(engine_->last_written(OutputAt{}).has_value());
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     ASSERT_EQ(gone.gone.size(), 2U);
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
@@ -474,7 +475,8 @@ TEST_F(LocalStopTest, TheRecordOfAGoneOutputCarriesItsLastLevel) {
     engine_->scan();
     ASSERT_TRUE(lines_hal_.lines[HORN_LINE].level);
     const detail::ChannelEnd gone{.every = false,
-                                  .gone = detail::served_outputs(config_)};
+                                  .gone = detail::served_outputs(config_),
+                                  .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -507,7 +509,8 @@ TEST_F(LocalStopTest, AWriteOfUnknownResultLeavesNoLevel) {
     ASSERT_TRUE(link_.admit(again));
     engine_->scan();
     EXPECT_FALSE(engine_->last_written(HORN_CMD).has_value());
-    const detail::ChannelEnd gone{.every = false, .gone = {HORN_CMD}};
+    const detail::ChannelEnd gone{
+        .every = false, .gone = {HORN_CMD}, .handovers = {}};
     detail::EndFailureLimit failures;
     stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, gone, failures);
     EXPECT_EQ(run_stop().uncontrolled, 1U);
@@ -811,6 +814,20 @@ protected:
         return lines_.snapshot();
     }
 
+    // The records the main thread's log queue holds.
+    [[nodiscard]] virtual std::size_t queue_records() const { return 16; }
+
+    // The scan ends with nothing begun, as at a failed start.
+    void end_scan() { join(); }
+
+    // The scan published row `row` APPLIED.
+    [[nodiscard]] bool applied(std::uint32_t row) {
+        return eventually([&] {
+            return scan().engine()->fail_safe_state(row) ==
+                   detail::FailSafeState::APPLIED;
+        });
+    }
+
     [[nodiscard]] TestLines& hal_lines() { return lines_hal_; }
     [[nodiscard]] detail::ScanRunner& runner() { return runner_; }
 
@@ -820,7 +837,8 @@ private:
             std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
         ASSERT_TRUE(logger.ok());
         logger_ = std::make_unique<Logger>(std::move(logger).value());
-        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(16);
+        Result<std::shared_ptr<LogQueue>> queue =
+            logger_->make_queue(queue_records());
         ASSERT_TRUE(queue.ok());
         queue_ = queue.value();
     }
@@ -853,8 +871,9 @@ private:
 // first line is released: the scan's own, the lamp's safe write, and the
 // one the end makes, the horn's, which is held and served no longer.
 TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
-    run_end(
-        {.every = true, .gone = {{.channel = 0, .device = 0, .output = 1}}});
+    run_end({.every = true,
+             .gone = {{.channel = 0, .device = 0, .output = 1}},
+             .handovers = {}});
     // Nothing posted yet: what the close sees is close_all's own.
     ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
     std::vector<std::string> at_close;
@@ -1094,11 +1113,30 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
                          "OUTPUT=horn_cmd"),
               1U);
     EXPECT_EQ(count_with(lines, "OUTPUT=lamp_cmd|EPISODES"), 0U);
-    // No `reopen` record as D-351 stands: no row of a new generation is
-    // PENDING at the safe value (FailSafeTable::reopened). #640 gives every
-    // output a REOPEN sets to its safe value one; this line then expects
-    // one for the lamp.
-    EXPECT_EQ(count_with(lines, "EVENT=reopen"), 0U);
+    // One `reopen` record, the lamp's, set to its safe value by the open
+    // (#640, D-399): its row is new, so it moves from none to none.
+    EXPECT_EQ(count_with(lines, "EVENT=reopen"), 1U);
+    EXPECT_EQ(count_with(lines, "OUTPUT=lamp_cmd|EVENT=reopen|"
+                                "CONDITION=none|FROM=none|TO=none|"),
+              1U);
+}
+
+// The runner with a queue whose half is less than the records left.
+class ScanRunnerLastLook : public ScanRunnerEnd {
+protected:
+    [[nodiscard]] std::size_t queue_records() const override { return 4; }
+};
+
+// No look comes after the close, so it takes every record left, not the
+// half queue that a look takes (#640, D-399).
+TEST_F(ScanRunnerLastLook, TheCloseTakesEveryRecord) {
+    runner().generation_limit();
+    ASSERT_TRUE(applied(0));
+    end_scan();
+    ASSERT_EQ(count_with(logged(), "io-failsafe"), 0U);
+    EXPECT_EQ(runner().close_all(), 0U);
+    // The lamp's: the start, the first write and its answer.
+    EXPECT_EQ(count_with(logged(), "io-failsafe|OUTPUT=lamp_cmd"), 3U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

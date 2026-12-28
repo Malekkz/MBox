@@ -29,6 +29,7 @@
 #include "helper_mailbox.h"
 #include "system_tags.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -123,18 +124,32 @@ struct ScanChannel {
 // again.
 inline constexpr std::uint32_t RECOVERY_CYCLES = 10;
 
-// The fail-safe journal's default capacity in records (D-272).
+// The fail-safe journal's least capacity in records (D-272).
 inline constexpr std::size_t FAIL_SAFE_JOURNAL_CAPACITY = 64;
 
+// The most records one row can add in the cycle that takes a reopen over:
+// the reopen's, and a condition that starts, its first write and its answer
+// (#640, D-399).
+inline constexpr std::size_t FAIL_SAFE_RECORDS_PER_ROW = 4;
+
+// The journal's capacity for `rows` rows: every output of the process may
+// be reopened in one cycle, and none of their records may be lost.
+[[nodiscard]] constexpr std::size_t fail_safe_journal_capacity(
+    std::size_t rows) noexcept {
+    return std::max(FAIL_SAFE_JOURNAL_CAPACITY,
+                    rows * FAIL_SAFE_RECORDS_PER_ROW);
+}
+
 // The fail-safe table's settings (8.13; D-272): `control_attach_grace`
-// (8.13.2 rule 3) and the records its journal ring holds.
+// (8.13.2 rule 3) and the records its journal ring holds, 0 for
+// `fail_safe_journal_capacity` of the engine's rows.
 // `budgets` holds the write budget of every row whose target has
 // `write_limits`, shared with the command thread (D-272); built for the
 // scanned channels in their order, it must outlive the engine. A row with
 // such a target and no budget is refused at create().
 struct FailSafeSettings {
     std::int64_t grace_ns = 0;
-    std::size_t journal_capacity = FAIL_SAFE_JOURNAL_CAPACITY;
+    std::size_t journal_capacity = 0;
     FailSafeBudgets* budgets = nullptr;
 };
 
@@ -311,6 +326,11 @@ public:
     // The same as the HAL got it: what the next generation requests the line
     // at (AtStart::LEVEL).
     [[nodiscard]] std::optional<RawValue> last_written(
+        const OutputAt& place) const noexcept;
+
+    // Main thread, after the scan thread has ended: output `place`'s seed;
+    // none out of range.
+    [[nodiscard]] std::optional<OutputSeed> output_seed(
         const OutputAt& place) const noexcept;
 
     // The channels and the name of channel `index` (empty out of range);
@@ -629,6 +649,9 @@ private:
     // NOT_INIT, its level not known, with its reopen counted for the main
     // thread.
     SCADA_RT void reopen_outputs(Channel& channel) noexcept;
+    // The HANDED take-over (D-404): each output seeded shows its target as
+    // the previous generation left it; the seeds are taken.
+    SCADA_RT void show_seeds(Channel& channel, ChannelSlot& slot) noexcept;
     // Writes the target `point_index` of `device` BAD with NOT_INIT, as
     // before any write: a level not known (reopen_outputs).
     SCADA_RT void show_not_init(Channel& channel, std::uint32_t device,

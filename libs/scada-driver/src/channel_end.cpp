@@ -1,12 +1,16 @@
 #include "channel_end.h"
 
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/reload.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -43,6 +47,31 @@ bool same_line(const CompiledConfig& old, const OutputAt& before,
            old_device.digests.reset == new_device.digests.reset &&
            old_device.outputs[before.output].digest ==
                new_device.outputs[after.output].digest;
+}
+
+// Whether `channel` is run by a backend and enabled (D-334, 11.3).
+bool runs(const CompiledChannel& channel) noexcept {
+    return channel.enabled && channel.not_run.empty();
+}
+
+// A channel's points in one index, device by device, as a backend's
+// `classify_change` counts them.
+std::size_t points_of(const CompiledChannel& channel) noexcept {
+    std::size_t points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        points += device.points.size();
+    }
+    return points;
+}
+
+// The index of point `point` of device `device` in that count.
+std::size_t flat_point(const CompiledChannel& channel, std::size_t device,
+                       std::size_t point) noexcept {
+    std::size_t index = point;
+    for (std::size_t each = 0; each < device; ++each) {
+        index += channel.devices[each].points.size();
+    }
+    return index;
 }
 
 std::string_view name_of(const CompiledConfig& config, const OutputAt& place) {
@@ -86,6 +115,62 @@ std::vector<OutputAt> gone_outputs(const CompiledConfig& old,
     for (const OutputAt& place : served_outputs(old)) {
         const auto found = kept.find(name_of(old, place));
         if (found == kept.end() || !same_line(old, place, now, found->second)) {
+            gone.push_back(place);
+        }
+    }
+    return gone;
+}
+
+std::vector<OutputAt> gone_lines(const CompiledConfig& old,
+                                 const CompiledConfig& now, const Hal& hal,
+                                 std::vector<LineHandOver>& handovers) {
+    handovers.clear();
+    for (std::uint32_t next = 0; next < now.channels.size(); ++next) {
+        const CompiledChannel& channel = now.channels[next];
+        if (!runs(channel)) {
+            continue;
+        }
+        const auto found = std::ranges::find(old.channels, channel.name,
+                                             &CompiledChannel::name);
+        if (found == old.channels.end() || !runs(*found)) {
+            continue;
+        }
+        LineHandOver handover{
+            .old_channel =
+                static_cast<std::uint32_t>(found - old.channels.begin()),
+            .new_channel = next,
+            .changes = std::vector<LineChange>(points_of(channel))};
+        hal.classify_change(*found, channel, handover.changes);
+        handovers.push_back(std::move(handover));
+    }
+    // The old points, by channel and index, that an output of `now` keeps.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> kept;
+    for (const LineHandOver& handover : handovers) {
+        const CompiledChannel& channel = now.channels[handover.new_channel];
+        for (std::size_t device = 0; device < channel.devices.size();
+             ++device) {
+            const CompiledDevice& each = channel.devices[device];
+            if (!each.enabled) {
+                continue;
+            }
+            for (const CompiledOutput& output : each.outputs) {
+                const LineChange& change =
+                    handover.changes[flat_point(channel, device, output.point)];
+                if (change.kind != LineChangeKind::REPLACE &&
+                    change.old_point != LineChange::NO_POINT) {
+                    kept.emplace_back(handover.old_channel, change.old_point);
+                }
+            }
+        }
+    }
+    std::vector<OutputAt> gone;
+    for (const OutputAt& place : served_outputs(old)) {
+        const CompiledChannel& channel = old.channels[place.channel];
+        const auto point = static_cast<std::uint32_t>(flat_point(
+            channel, place.device,
+            channel.devices[place.device].outputs[place.output].point));
+        if (std::ranges::find(kept, std::pair{place.channel, point}) ==
+            kept.end()) {
             gone.push_back(place);
         }
     }

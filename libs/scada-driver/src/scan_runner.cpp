@@ -624,7 +624,7 @@ void ScanRunner::feed_refusal(int code,
     }
 }
 
-void ScanRunner::drain_journal() noexcept {
+void ScanRunner::drain_journal(bool last) noexcept {
     ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
     if (engine == nullptr || engine->fail_safe_rows() == 0) {
         return;
@@ -638,7 +638,7 @@ void ScanRunner::drain_journal() noexcept {
         journal_ = std::move(made).value();
         journal_->set_log(log_);
     }
-    (void)journal_->drain(*engine);
+    (void)(last ? journal_->drain_last(*engine) : journal_->drain(*engine));
 }
 
 DemotionLog::DemotionLog(std::size_t devices)
@@ -929,6 +929,14 @@ void ScanRunner::generation_limit() noexcept {
     }
 }
 
+void ScanRunner::seed(const OutputAt& place, const OutputSeed& seed) noexcept {
+    // In the channel's slot, not the engine: the scan thread may not have
+    // built its engine yet (D-404's hazard 5).
+    if (opener_) {
+        opener_->seed(place, seed);
+    }
+}
+
 void ScanRunner::keep(KeptLines& kept) noexcept {
     // No helper has a state any more that is held from here on (D-359).
     if (!join_helpers()) {
@@ -962,6 +970,9 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
         kept.written([engine](const OutputAt& place) {
             return engine->last_written(place);
         });
+        kept.seeds([engine](const OutputAt& place) {
+            return engine->output_seed(place);
+        });
     }
     kept.drop_not_held();
 }
@@ -977,11 +988,12 @@ std::size_t ScanRunner::close_all() noexcept {
         // Every row's end, then the journal, then the lines (13.5). The rows
         // still PENDING are journalled NOT_APPLIED there, a stuck helper's
         // included.
-        drain_journal();
+        drain_journal(true);
         return ending_
             ->finish([this](const FailSafeRecord& record) {
                 if (journal_ != nullptr && scan_ != nullptr &&
                     scan_->engine() != nullptr) {
+                    journal_->wait_for_room();
                     journal_->record(*scan_->engine(), record);
                 }
             })
@@ -998,7 +1010,7 @@ std::size_t ScanRunner::close_all() noexcept {
     }
     // The journal before the lines are released (the owner's ruling on
     // #528). It is best-effort and holds nothing back (8.13.5).
-    drain_journal();
+    drain_journal(true);
     return opener_->close_all();
 }
 
