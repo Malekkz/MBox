@@ -229,6 +229,7 @@ protected:
         hal_ = std::make_unique<IoHal>(clock_, nullptr, writer);
     }
 
+    [[nodiscard]] const IoHal& hal() const { return *hal_; }
     [[nodiscard]] SimState& tool() { return tool_; }
     [[nodiscard]] SteppingClock& clock() { return clock_; }
     [[nodiscard]] const std::string& state_path() const { return state_path_; }
@@ -266,6 +267,33 @@ public:
 private:
     std::vector<std::string>* lines_;
 };
+
+// The C++ review of PR 655: a REPLACE output is placed by its `at_start` in
+// the shared state too, as a START open places it. The lamp, held (no level
+// in the shared state), becomes `active_low` with `at_start: safe`.
+TEST_F(IoSimHal, AReplacedOutputIsPlacedInTheSharedState) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    ASSERT_EQ(tool().levels(0).at(LAMP).level, std::nullopt);
+    std::string text = tree();
+    constexpr std::string_view HELD =
+        "line: 2, direction: output, at_start: hold";
+    text.replace(
+        text.find(HELD), HELD.size(),
+        "line: 2, direction: output, at_start: safe, active_low: true");
+    const test::IoCompiled next = test::compile_io(text);
+    ASSERT_TRUE(next.status.ok()) << next.errors;
+    const driver::CompiledChannel& after = next.config.channels.at(0);
+    std::array<driver::LineChange, 4> changes{};
+    hal().classify_change(channel(), after, changes);
+    ASSERT_EQ(changes.at(LAMP).kind, driver::LineChangeKind::REPLACE);
+    ASSERT_EQ(hal().reconfigure_channel(channel(), after, changes, *state()),
+              HalStatus::OK);
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_TRUE(levels[LAMP].level.has_value());  // placed, safe
+    EXPECT_EQ(levels[HORN].level, true);          // kept as it was
+    hal().close_channel(after, *state());
+}
 
 TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
     ASSERT_EQ(open(), HalStatus::OK);

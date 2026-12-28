@@ -858,6 +858,17 @@ public:
         const HalChannelState& state) const noexcept override {
         return inner_.placement(channel, state);
     }
+    void classify_change(const CompiledChannel& old,
+                         const CompiledChannel& next,
+                         std::span<LineChange> out) const noexcept override {
+        inner_.classify_change(old, next, out);
+    }
+    [[nodiscard]] HalStatus reconfigure_channel(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept override {
+        return inner_.reconfigure_channel(old, next, changes, state);
+    }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,
         SampleSink& out) const noexcept override {
