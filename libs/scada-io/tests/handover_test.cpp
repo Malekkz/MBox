@@ -288,6 +288,33 @@ TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
+// A kept `active_low` output keeps its level on the wire, and it is still
+// inverted after the hand-over: its next write of off drives the line high
+// (#664; `active_low` on both sides, or the line would be REPLACE).
+TEST(HandOverReconfigure, AKeptActiveLowOutputStaysInverted) {
+    HandedOver handed;
+    Keys keys;
+    keys.lamp = "line: 2, direction: output, active_low: true, at_start: hold";
+    Keys next = keys;
+    next.button = "line: 1, direction: input, debounce: 20ms";
+    open_and_write(handed, keys, next);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_NE(changes[2].kind, LineChangeKind::REPLACE);
+    ASSERT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), changes, *handed.state),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
+    const std::array<HalWrite, 1> writes{
+        HalWrite{.point = 2, .value = driver::raw_bool(false)}};
+    std::array<HalWriteResult, 1> results{};
+    ASSERT_EQ(handed.hal->write_outputs(handed.next->config.channels.at(0),
+                                        *handed.state, writes, results),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
+}
+
 // A REPLACE output is a new output, requested by its `at_start`: `safe`
 // places its safe state (on), `hold` the fresh line's 0. The REPLACE comes
 // from a change of `active_low`. The new line's level is on the wire, so
