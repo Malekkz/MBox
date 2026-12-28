@@ -3452,6 +3452,40 @@ TEST_F(IoOutputChange, AReplacedOutputEndsOnceUnderTheOldRecord) {
     EXPECT_TRUE(stops());
 }
 
+// p7b. The same with the new line's `at_start: safe`: the hand-over sets it
+// to its safe value (on), so it is journalled by one `replaced` record at
+// the take-over (DI 0.59; the SCADA review of PR 663), and its target shows
+// that value as an OK write.
+TEST_F(IoOutputChange, AReplacedOutputSetBySafeAtStartIsJournalled) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B,
+               output_address("line: 4, direction: output, at_start: safe, "
+                              "active_low: true"));
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    ASSERT_TRUE(logs(driver(), R"(EVENT="replaced")")) << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(err, R"(EVENT="replaced")"), 1U) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(EVENT="replaced")", R"(OUTPUT="other_cmd")"}))
+        << err;
+    EXPECT_EQ(records_with(err, R"(TO="applied")"), 1U) << err;  // the end
+    EXPECT_FALSE(has(err, R"(EVENT="reopen")")) << err;
+    close_observer();
+    observe();
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN && value.value == 1;
+    }));
+    EXPECT_TRUE(stops());
+}
+
 // p8. Hazard 2 of D-404, the framework's half: the kept output's point
 // moves from index 1 to 0 (the points swapped). It is the same line, so it
 // is handed over, not written, and its target and level last written follow

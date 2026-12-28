@@ -166,6 +166,10 @@ enum class FailSafeEvent : std::uint8_t {
     // (#640, D-399). PENDING went to APPLIED where that value is
     // the row's write (the committee on #525, D-351); else `from`
     // and `to` are the row's state, unchanged
+    // A hand-over requested the output's new line at its safe value: a
+    // REPLACE or a new line, by its `at_start` (D-404; the SCADA review of
+    // PR 663). `from` and `to` are the row's state, unchanged.
+    REPLACED,
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -298,6 +302,11 @@ public:
     // write still.
     SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
                            bool opened_at_safe) noexcept;
+    // Scan thread, at a HANDED take-over: the hand-over requested `row`'s
+    // output, a new line, at its safe value (D-404): one REPLACED record;
+    // the row's state does not change (a new generation's row claims
+    // nothing yet).
+    SCADA_RT void replaced(std::uint32_t row, std::int64_t now) noexcept;
 
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").

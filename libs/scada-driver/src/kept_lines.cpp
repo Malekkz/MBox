@@ -68,9 +68,16 @@ void KeptLines::plan(const CompiledConfig& config,
 }
 
 bool KeptLines::plans(std::size_t index) const noexcept {
-    return std::ranges::any_of(outputs_, [index](const Output& output) {
-        return output.place.channel == index;
-    });
+    // A channel the next configuration takes over is held whether or not an
+    // output of it stays (D-404): its inputs keep their debounce, and its
+    // new or REPLACE outputs are requested by the hand-over, journalled.
+    return std::ranges::any_of(outputs_,
+                               [index](const Output& output) {
+                                   return output.place.channel == index;
+                               }) ||
+           std::ranges::any_of(handovers_, [index](const LineHandOver& each) {
+               return each.old_channel == index;
+           });
 }
 
 void KeptLines::hold(std::size_t index,

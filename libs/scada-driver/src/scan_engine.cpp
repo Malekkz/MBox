@@ -508,12 +508,37 @@ SCADA_RT void ScanEngine::show_seeds(Channel& channel,
                                      ChannelSlot& slot) noexcept {
     // Handed over (D-404): each output kept shows its target as it was,
     // value and quality, and its line keeps the value written last; no
-    // record, nothing written. An output with no seed is new, requested by
-    // its `at_start` as at a START.
+    // record, nothing written. An output with no seed is new (REPLACE or a
+    // new line), requested by its `at_start` in `reconfigure_channel` as at
+    // a START: where that set its line to its safe value, one `replaced`
+    // record says so (the SCADA review of PR 663; 0.59), and the target
+    // shows it as an OK write; `hold` set nothing and records nothing.
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
     const std::span<std::optional<OutputSeed>> seeds = slot.seeds();
     const std::size_t points = std::min(seeds.size(), channel.states.size());
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const std::int64_t now = clock_->monotonic_ns();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;
+        }
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const CompiledOutput& out = each.outputs[output];
+            const std::size_t index = channel.first_point[device] + out.point;
+            if (index >= points || seeds[index].has_value() ||
+                !opens_at_safe(out, OpenKind::START)) {
+                continue;
+            }
+            if (const std::uint32_t row = row_of(channel, device, output);
+                row != NO_FAIL_SAFE_ROW) {
+                table_->replaced(row, now);
+            }
+            settle_point(channel, device, out.point, HalWriteResult::OK,
+                         out.fail_safe.safe_shown);
+        }
+    }
     for (std::uint32_t index = 0; index < points; ++index) {
         std::optional<OutputSeed>& seed = seeds[index];
         if (!seed.has_value()) {
@@ -550,6 +575,7 @@ SCADA_RT void ScanEngine::show_seeds(Channel& channel,
         write(channel, index);
     }
     tags.delivery_ends();
+    publish_fail_safe_states(channel);
 }
 
 SCADA_RT void ScanEngine::show_not_init(Channel& channel, std::uint32_t device,

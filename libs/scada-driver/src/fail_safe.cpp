@@ -393,6 +393,18 @@ void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
                            .control = row.control});
 }
 
+void FailSafeTable::replaced(std::uint32_t row_index,
+                             std::int64_t now) noexcept {
+    const Row& row = rows_[row_index];
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::REPLACED,
+                           .from = row.state,
+                           .to = row.state,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
 void FailSafeTable::limit_spent(std::uint32_t row_index,
                                 std::int64_t now) noexcept {
     Row& row = rows_[row_index];
