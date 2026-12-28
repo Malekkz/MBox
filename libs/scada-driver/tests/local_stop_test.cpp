@@ -23,6 +23,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/tag_value.h"
 #include "scada/tag/scada_tag.h"
