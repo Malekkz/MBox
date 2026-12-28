@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -272,6 +273,25 @@ protected:
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+    // The lamp's target after a HANDED take-over whose seed is `shown`
+    // (D-404); its line written nothing.
+    RecordingTags::Written handed_with(detail::OutputSeed::Shown shown) {
+        build();
+        std::unique_ptr<HalChannelState> state;
+        EXPECT_EQ(
+            hal_.open_channel(config_.channels[0], OpenKind::START, state),
+            HalStatus::OK);
+        detail::OutputSeed seed;
+        seed.state.value = bool_value(true);  // the value before the limit
+        seed.state.quality = tag::Quality::UNCERTAIN;
+        seed.shown = shown;
+        opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+        EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+        engine_->scan();
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+        return tags_.point(0, LAMP);
+    }
 };
 
 // --- The main thread's retries ---------------------------------------------
@@ -2419,35 +2439,23 @@ TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
     EXPECT_TRUE(journal(*engine_).empty());
 }
 
-// The C++ review of PR 663: a seed that G6 set to its safe value (M7) is
-// shown as an OK write of it, UNCERTAIN with LOCAL_TIME; one whose write's
-// result was not known (M9) BAD with NOT_INIT. `written` follows the seed.
-TEST_F(ScanOpenTest, AHandedOverTargetShowsWhatTheLimitLeft) {
-    for (const bool known : {true, false}) {
-        build();
-        std::unique_ptr<HalChannelState> state;
-        ASSERT_EQ(
-            hal_.open_channel(config_.channels[0], OpenKind::START, state),
-            HalStatus::OK);
-        detail::OutputSeed seed;
-        seed.state.value = bool_value(true);  // the value before the limit
-        seed.state.quality = tag::Quality::UNCERTAIN;
-        seed.shown = known ? detail::OutputSeed::Shown::SAFE
-                           : detail::OutputSeed::Shown::NOT_KNOWN;
-        opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
-        EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
-        engine_->scan();
-        const RecordingTags::Written lamp = tags_.point(0, LAMP);
-        if (known) {  // the lamp's safe value is off
-            EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
-            EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
-            EXPECT_EQ(lamp.value, 0);
-        } else {
-            EXPECT_EQ(lamp.quality, tag::Quality::BAD);
-            EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
-        }
-        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
-    }
+// The C++ review of PR 663 (M7): a seed G6 set to the safe value is shown
+// as an OK write of it, UNCERTAIN with LOCAL_TIME; the lamp's is off.
+TEST_F(ScanOpenTest, AHandedOverTargetShowsTheLimitsSafeValue) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::SAFE);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(lamp.value, 0);
+}
+
+// M9: a seed whose limit write's result was not known is shown BAD with
+// NOT_INIT, never the value before.
+TEST_F(ScanOpenTest, AHandedOverTargetOfAnUnknownLimitWriteIsNotInit) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::NOT_KNOWN);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
 }
 
 // The C++ review of PR 663 (nit): a state the opener cannot take is given

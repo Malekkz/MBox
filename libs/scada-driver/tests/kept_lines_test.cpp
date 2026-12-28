@@ -376,6 +376,16 @@ TEST_F(KeptLinesTest, AChannelNeverOpenIsNotHeld) {
 }
 
 }  // namespace
+// `seeded` is the safe value G6 wrote, as the line holds it.
+void expect_safe_seed(const KeptLines::SeedAt& seeded, const TestLines& lines) {
+    EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::SAFE);
+    EXPECT_TRUE(seeded.seed.written.has_value());
+    const std::uint32_t line =
+        seeded.place.output == LAMP.output ? LAMP_LINE : HORN_LINE;
+    EXPECT_EQ(seeded.seed.written.value_or(RawValue{}).pattern,
+              lines.lines.at(line).level ? 1U : 0U);
+}
+
 // The C++ review of PR 663 (M7): G6 wrote each output's safe value while
 // the lines were held; the hand-over seeds it as that safe value, shown as
 // an OK write, its level last written being that value.
@@ -389,12 +399,7 @@ TEST_F(KeptLinesTest, ALimitWriteIsSeededAsTheSafeValue) {
     const std::vector<KeptLines::SeedAt> seeds = kept_->take_seeds();
     ASSERT_EQ(seeds.size(), 2U);
     for (const KeptLines::SeedAt& seeded : seeds) {
-        EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::SAFE);
-        ASSERT_TRUE(seeded.seed.written.has_value());
-        const std::uint32_t line =
-            seeded.place.output == LAMP.output ? LAMP_LINE : HORN_LINE;
-        EXPECT_EQ(seeded.seed.written->pattern,
-                  lines_.lines[line].level ? 1U : 0U);
+        expect_safe_seed(seeded, lines_);
     }
     for (KeptLines::Handed& handed : kept_->take_handed()) {
         hal_.close_channel(next_.channels.at(handed.index), *handed.state);
