@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -2063,6 +2064,23 @@ TEST(SampleProcessing, AResetOrABadSampleSeedsTheFilterAgain) {
         failed.feed(RawSample{.outcome = Outcome::COMM_FAIL}, 2 * SECOND);
     EXPECT_EQ(bad.tag.quality, Quality::BAD);
     EXPECT_EQ(analog(failed, 100, 3 * SECOND).tag.value.f, 100.0);
+}
+
+// The filter's output is bounded again after the filter (D-412): with a
+// coefficient that rounds to exactly 1 (τ = 1 ns, dt = 2^54 ns), y' = -1
+// and the clamped x = 0.75 * 2^-52, x - y' rounds up to 1 + 2^-52, so the
+// output before the bound is 2^-52, one step above `max`. The tag is
+// `max`. The golden vectors cannot reach it: one second apart, dt / (τ +
+// dt) stays below 1 for every τ of at least 1 ns.
+TEST(SampleProcessing, TheFilterOutputIsBoundedAgainstRounding) {
+    const double max = 0.75 * std::ldexp(1.0, -52);
+    Point point(analog_rules(
+        AnalogRule{.filter_ns = 1, .clamp = true, .min = -1, .max = max}));
+    EXPECT_EQ(analog(point, -1, 0).tag.value.f, -1.0);
+    const ProcessedSample out =
+        analog(point, 1, std::int64_t{1} << 54);  // clamped to `max`
+    EXPECT_EQ(out.tag.value.f, max);
+    EXPECT_EQ(out.tag.quality, Quality::UNCERTAIN);
 }
 
 // A DEVICE_INVALID answer holds the last valid value (D-131): it neither
