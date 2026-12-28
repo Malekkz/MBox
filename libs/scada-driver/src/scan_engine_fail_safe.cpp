@@ -356,9 +356,8 @@ SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;
         // As for the orders: a GONE call keeps the results of the writes
-        // before its failing line request (D-351); a helper channel's GONE
-        // is still a failed call (107-f2).
-        if (status != HalStatus::GONE || channel.on_helper) {
+        // before its failing line request (D-351), a helper's too (D-406).
+        if (status != HalStatus::GONE) {
             std::fill(channel.safe_results.begin(), channel.safe_results.end(),
                       HalWriteResult::NOT_WRITTEN);
         }

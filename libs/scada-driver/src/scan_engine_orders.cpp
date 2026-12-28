@@ -455,14 +455,13 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
             // The channel was not usable. FAILED: nothing of the call was
             // written. GONE: the writes before the failing line request
             // keep their results, the rest are NOT_WRITTEN (the committee
-            // on #525; D-351). A helper channel's GONE is still a failed
-            // call (107-f2), and its results are taken as nothing written.
+            // on #525; D-351), on a helper channel too (D-406).
             if (called) {
                 channel.counters->write_failures.fetch_add(
                     1, std::memory_order_relaxed);
             }
             channel.hal_ok = false;
-            if (status != HalStatus::GONE || channel.on_helper) {
+            if (status != HalStatus::GONE) {
                 std::fill(channel.results.begin(), channel.results.end(),
                           HalWriteResult::NOT_WRITTEN);
             }

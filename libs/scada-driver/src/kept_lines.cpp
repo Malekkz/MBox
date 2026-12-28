@@ -80,9 +80,11 @@ bool KeptLines::plans(std::size_t index) const noexcept {
            });
 }
 
-void KeptLines::hold(std::size_t index,
-                     std::unique_ptr<HalChannelState> state) noexcept {
-    channels_.push_back(Held{.index = index, .state = std::move(state)});
+void KeptLines::hold(std::size_t index, std::unique_ptr<HalChannelState> state,
+                     bool gone) noexcept {
+    // Within the capacity `plan` took: one per channel planned.
+    channels_.push_back(
+        Held{.index = index, .state = std::move(state), .gone = gone});
 }
 
 void KeptLines::drop_not_held() noexcept {
@@ -419,6 +421,8 @@ void KeptLines::log_handover_failed(std::string_view channel,
 void KeptLines::release() noexcept {
     if (config_ != nullptr) {
         for (Held& held : channels_) {
+            // Null: given back (the opener's) or handed over (the next
+            // generation's).
             if (held.state != nullptr) {
                 hal_->close_channel(config_->channels[held.index], *held.state);
             }
