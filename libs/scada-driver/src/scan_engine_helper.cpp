@@ -88,19 +88,7 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
     }
     // The rows are evaluated every cycle, an exchange in flight or not:
     // their conditions are measured in time (8.13).
-    const bool usable = channel.state != nullptr && channel.hal_ok;
-    for (const std::uint32_t row : channel.rows) {
-        const FailSafePlace& place = places_[row];
-        FailSafeRead read{};
-        channel.served.host->fail_safe_read(place.device, place.output, now,
-                                            read);
-        table_->evaluate(
-            row, now,
-            FailSafeInput{.mode = read.mode,
-                          .control = read.control,
-                          .device_usable = usable,
-                          .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
-    }
+    evaluate_rows(channel, now);
     if (idle) {
         post_request(channel, now);
     }

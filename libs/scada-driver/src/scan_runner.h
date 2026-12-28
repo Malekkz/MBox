@@ -44,12 +44,14 @@
 
 #include <pthread.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -491,6 +493,20 @@ private:
     void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
                  std::int64_t start_ns) noexcept;
     void log_helper_started(std::size_t index) noexcept;
+    // `io.h` and at most ten digits.
+    static constexpr std::size_t HELPER_NAME_BYTES = 16;
+    // `io.h<index>`, the helper's thread name, in `name`'s storage.
+    [[nodiscard]] static std::string_view helper_name(
+        std::size_t index, std::array<char, HELPER_NAME_BYTES>& name) noexcept;
+    // 13.1's move (D-410), at each poll: every channel the scan set MOVING
+    // is given to its helper, the helper started if needed, and its slot set
+    // OPEN on the helper; or, if no helper could be had, OPEN on the scan
+    // thread again, never to move. Each move is logged and remembered.
+    void finish_moves() noexcept;
+    // Channel `index` moved (or, at a generation change, is to): its name
+    // kept for every later generation (D-410), and `io-channel-moved`
+    // logged with THREAD (`none` when it has no helper yet).
+    void note_moved(std::size_t index, std::string_view thread) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
     // Logs the outputs reopened at hold since the last look (the committee
@@ -534,6 +550,9 @@ private:
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
     bool stuck_ = false;  // a helper was given up on
+    // The names of the channels 13.1's rule moved, in any generation of the
+    // process (D-410): each later open places them on a helper.
+    std::vector<std::string> moved_;
 
     // Each output's key for `log_uncertain`: channel, then the output's
     // index within it; the reopens seen at the last look; the limit; one

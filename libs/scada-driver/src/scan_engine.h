@@ -201,8 +201,11 @@ struct ScanCounts {
     // `io-slow-calls`' CYCLES; D-410).
     std::uint64_t cycles = 0;
     // 13.1's slow-call rule held for this channel, armed (D-410): it is to
-    // move to a helper (107-f2b-2). Set once, never cleared.
+    // move to a helper. Set once, never cleared.
     bool move_wanted = false;
+    // The rule's window when it held (D-410): the cycles from the oldest of
+    // its slow calls to the newest; 0 before.
+    std::uint64_t move_window_cycles = 0;
     // The rule is armed for this channel: SCHED_FIFO (or the tests'
     // assumption of it), and a placement that is not an explicit
     // `every_cycle`. Unarmed, slow calls are counted and alarmed only.
@@ -450,6 +453,7 @@ private:
         std::atomic<bool> helper_stalled{false};
         std::atomic<bool> disagrees{false};
         std::atomic<bool> move_wanted{false};
+        std::atomic<std::uint64_t> move_window_cycles{0};
         std::atomic<bool> slow_rule_armed{false};
     };
 
@@ -511,6 +515,11 @@ private:
         // Its placement may move (not an explicit `every_cycle`), read from
         // the slot at the take-over (13.1; D-410).
         bool movable = false;
+        // 13.1's rule held (D-410): the channel moves at the end of this
+        // cycle. Then, MOVING: the main thread has the state, and the scan
+        // makes no HAL call on it until the slot is OPEN again.
+        bool move_due = false;
+        bool moving = false;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
@@ -579,6 +588,21 @@ private:
     // next request posted (the fail-safe writes due, the orders' writes and
     // the read); the staleness check. True when it posted an outcome.
     SCADA_RT bool helper_cycle(Channel& channel) noexcept;
+    // One channel's work in a cycle: its orders taken, then its moving,
+    // helper or scan-thread cycle. True when it posted an outcome.
+    SCADA_RT bool cycle_channel(Channel& channel) noexcept;
+    // A channel moving to a helper (13.1; D-410): no HAL call; the rows are
+    // evaluated, so that a write due goes at the helper's first exchange;
+    // the orders and READ_NOWs wait, each ended at its own expiry.
+    SCADA_RT bool moving_cycle(Channel& channel, std::int64_t now) noexcept;
+    // After a scan-thread channel's cycle: MOVING stored if the rule held.
+    SCADA_RT void start_move(Channel& channel) noexcept;
+    // While MOVING: the main thread's answer taken, once it stored OPEN.
+    SCADA_RT void finish_move(Channel& channel) noexcept;
+    // The READ_NOWs held past their expiry, ended EXPIRED (D-410).
+    SCADA_RT bool expire_reads(Channel& channel, std::int64_t now) noexcept;
+    // Every fail-safe row of the channel evaluated at `now` (8.13).
+    SCADA_RT void evaluate_rows(Channel& channel, std::int64_t now) noexcept;
     // A helper's result applied: the fail-safe writes, the orders' writes,
     // then the read, as if each call had just been made.
     SCADA_RT bool apply_result(Channel& channel, const HelperResult& result,

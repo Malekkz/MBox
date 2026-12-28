@@ -50,6 +50,11 @@ enum class OpenStatus : std::uint8_t {
     // The scan thread handed the state back: the device went away (13.5,
     // GONE). Its points read 5.2's ABSENT, as for an ABSENT open.
     GONE = 4,
+    // 13.1's slow-call rule moves the channel to a helper (D-410): the scan
+    // thread made its last call on the state and the main thread gives it
+    // to a helper at its next poll. The state stays in the slot, and the
+    // channel stays open: only who calls the HAL changes.
+    MOVING = 5,
 };
 
 // One channel's hand-over between the main thread and the scan thread.
@@ -127,6 +132,29 @@ public:
     SCADA_RT void give_back() noexcept {
         state_.store(nullptr, std::memory_order_release);
         status_.store(OpenStatus::GONE, std::memory_order_release);
+    }
+    // Scan thread, after its last HAL call on the state: 13.1's slow-call
+    // rule moves the channel to a helper (D-410). One release store; the
+    // scan thread makes no further call on the state, which is the main
+    // thread's once it reads MOVING with acquire.
+    SCADA_RT void moving() noexcept {
+        status_.store(OpenStatus::MOVING, std::memory_order_release);
+    }
+    // Main thread, after reading MOVING and giving the state to the
+    // channel's helper: its calls run there from the scan's next cycle, as
+    // for a channel placed there (D-410). The call bound stays the
+    // placement's. OPEN is stored last, with release.
+    void moved() noexcept {
+        movable_.store(false, std::memory_order_release);
+        helper_.store(true, std::memory_order_release);
+        status_.store(OpenStatus::OPEN, std::memory_order_release);
+    }
+    // Main thread, after reading MOVING when no helper could be had: the
+    // state goes back to the scan thread, which never moves the channel
+    // again (D-410).
+    void stays() noexcept {
+        movable_.store(false, std::memory_order_release);
+        status_.store(OpenStatus::OPEN, std::memory_order_release);
     }
     // Main thread: the helper holding the state was given up on at a stop or
     // a channel end (D-359): the state is never closed or freed, since that
@@ -239,6 +267,23 @@ public:
         return std::move(entries_[index].state);
     }
 
+    // Main thread: channel `index`'s open state, null when it is not open.
+    // The state of a channel the scan thread set MOVING, for its helper
+    // (D-410).
+    [[nodiscard]] HalChannelState* open_state(std::size_t index) noexcept {
+        return index < entries_.size() ? entries_[index].state.get()
+                                       : nullptr;
+    }
+    // Main thread, before poll(): channel `index` was moved to a helper by
+    // 13.1's slow-call rule, in this generation or an earlier one of the
+    // process (D-410). Each open places it on a helper, WHY `moved`,
+    // whatever `placement` answers; the call bound stays the placement's.
+    void mark_moved(std::size_t index) noexcept {
+        if (index < entries_.size()) {
+            entries_[index].moved = true;
+        }
+    }
+
     // Main thread, before channel `index` is opened: its opens are reopens
     // until one succeeds. For a channel whose device answered GONE while
     // its lines were held across a generation change (D-351, D-355).
@@ -263,6 +308,8 @@ private:
         // change, D-355) that failed, since the device may have gone away
         // and come back since; or as `reopen_next` asked.
         bool reopen_due = false;
+        // Moved by 13.1's slow-call rule (D-410): placed on a helper.
+        bool moved = false;
     };
     // The placement of a state just opened (13.1, 13.5; D-359): true if it
     // was handed over, to the scan thread or the channel's helper; false
@@ -272,6 +319,9 @@ private:
     // The record of a placement, or of an open failed by one.
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;
+    // `placed`'s WHY: `moved` for a moved channel (D-410), else its reason.
+    [[nodiscard]] std::string_view why(std::size_t index,
+                                       const HalPlacement& placed) const noexcept;
     // The kinds of the limited records (D-346).
     static constexpr std::size_t WENT = 0;
     static constexpr std::size_t RETURNED = 1;

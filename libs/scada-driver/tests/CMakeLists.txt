@@ -38,6 +38,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_fail_safe_test.cpp
     scan_open_test.cpp
     scan_slow_call_test.cpp
+    scan_move_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
     channel_end_test.cpp

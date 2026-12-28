@@ -54,7 +54,7 @@ constexpr std::string_view USAGE =
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--slow-read-after K]\n"
-    "           [--slow-read-ms N]\n"
+    "           [--slow-read-ms N] [--slow-read-count N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
@@ -73,7 +73,8 @@ constexpr std::string_view USAGE =
     "--hold-reads-after holds every read after the first K for up to 300 ms,\n"
     "or until a channel is closed, before it touches its channel.\n"
     "--slow-read-after holds the one read after the first K for 1.5 s, or\n"
-    "--slow-read-ms N ms (1 to 60000), or until a channel is closed.\n"
+    "--slow-read-ms N ms (1 to 60000), or until a channel is closed;\n"
+    "--slow-read-count holds N such reads (1 or more), one after another.\n"
     "--destroy-unjoined destroys the driver of a run whose threads are not\n"
     "joined, prints the counts below without destroying the HAL, and ends\n"
     "the process at once.\n"
@@ -221,6 +222,10 @@ private:
         if (arg == "--slow-read-ms") {
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
+        }
+        if (arg == "--slow-read-count") {
+            return count(options_.slow_read_count, MAX_COUNT) &&
+                   options_.slow_read_count > 0;
         }
         if (arg == "--wrong-kind-point") {
             return optional_count(options_.wrong_kind_point, MAX_COUNT);
@@ -375,6 +380,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       stall_after_reads_(options.stall_after_reads),
       hold_reads_after_(options.hold_reads_after),
       slow_read_after_(options.slow_read_after),
+      slow_read_count_(options.slow_read_count),
       slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens),
@@ -516,10 +522,13 @@ SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
         constexpr std::int64_t HOLD_NS = 300'000'000;
         hold_open_for(HOLD_NS);
     }
-    if (slow_read_after_ > 0 &&
-        slow_reads_.fetch_add(1, std::memory_order_relaxed) ==
-            slow_read_after_) {
-        hold_open_for(slow_read_ns_);
+    if (slow_read_after_ > 0) {
+        const std::uint64_t read =
+            slow_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (read >= slow_read_after_ &&
+            read - slow_read_after_ < slow_read_count_) {
+            hold_open_for(slow_read_ns_);
+        }
     }
     HalChannelState& inner = inner_of(state);
     if (stall_after_reads_ > 0 &&
@@ -590,9 +599,10 @@ int scan_test_run(int argc, char** argv) {
     lines.absent_reopens = options->absent_reopens;
     lines.wrong_kind_point = options->wrong_kind_point;
     lines.placement.helper = options->helper;
-    if (options->helper) {
-        lines.placement.reason = PlacementReason::HELPER_EXPLICIT;
-    }
+    // As `scan: auto` on the platform bus, a local channel's default: the
+    // slow-call rule may move it (13.1; D-410).
+    lines.placement.reason = options->helper ? PlacementReason::HELPER_EXPLICIT
+                                             : PlacementReason::AUTO_PLATFORM;
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;

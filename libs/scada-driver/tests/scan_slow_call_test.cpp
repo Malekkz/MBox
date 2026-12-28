@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -294,6 +295,15 @@ protected:
         lines_hal_.placement.reason = PlacementReason::AUTO_PLATFORM;
         // Set before the scan runs: only `slow_left_` changes from here on.
         lines_hal_.before_read = [this] { spin_if_slow(); };
+        launch(assumed);
+    }
+
+    // A generation on `runner_`: a new scan thread, assigned and begun.
+    void launch(bool assumed) {
+        // A queue has one producer: each generation's scan thread its own.
+        Result<std::shared_ptr<LogQueue>> scan_made = logger_->make_queue(16);
+        ASSERT_TRUE(scan_made.ok());
+        scan_queue_ = scan_made.value();
         runner_.assume_realtime_for_tests(assumed);
         thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
                                       &scada_tag_write);
@@ -312,12 +322,29 @@ protected:
             std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
         ASSERT_TRUE(logger.ok());
         logger_ = std::make_unique<Logger>(std::move(logger).value());
-        // One queue per producer: the main thread's and the scan's.
+        // One queue per producer: the main thread's here, the scan's at
+        // each launch.
         Result<std::shared_ptr<LogQueue>> main_made = logger_->make_queue(16);
-        Result<std::shared_ptr<LogQueue>> scan_made = logger_->make_queue(16);
-        ASSERT_TRUE(main_made.ok() && scan_made.ok());
+        ASSERT_TRUE(main_made.ok());
         main_queue_ = main_made.value();
-        scan_queue_ = scan_made.value();
+    }
+
+    // The generation ends as a change does: the scan thread joined, its
+    // channels closed, the opener freed; `runner_` stays, as the driver's.
+    void end_generation() {
+        thread_->request_stop();
+        ASSERT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+        (void)runner_.close_all();
+        runner_.release();
+        thread_.reset();
+    }
+    // Polled until `part` was logged `count` times.
+    [[nodiscard]] bool polled_until_logged(std::string_view part,
+                                           std::size_t count) {
+        return eventually([&] {
+            (void)runner_.poll(clock_.monotonic_ns());
+            return count_with(logged(), part) >= count;
+        });
     }
 
     void TearDown() override {
@@ -421,6 +448,100 @@ TEST_F(SlowCallRunnerTest, TheTestsAssumptionArmsTheRuleAndIsLogged) {
     bool applied = true;
     ASSERT_TRUE(detail::ScanThread::realtime_decided(&scan(), applied));
     EXPECT_FALSE(applied);  // the real policy, unchanged
+}
+
+// 13.1's move with the tests' assumption (D-410): the main thread's poll
+// gives the channel to its helper and logs `io-channel-moved` once, with
+// the window and the helper's thread; the reads go on, on the helper.
+TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"
+                                "SLOW_CALLS=3|CYCLES="),
+              1U);
+    const auto moved = std::ranges::find_if(lines, [](const std::string& line) {
+        return line.find("MESSAGE_ID=io-channel-moved") != std::string::npos;
+    });
+    ASSERT_NE(moved, lines.end());
+    EXPECT_NE(moved->find("|THREAD=io.h0"), std::string::npos) << *moved;
+    const std::uint64_t reads = scan().counts(0).reads;
+    EXPECT_TRUE(eventually([&] {
+        (void)runner_.poll(clock_.monotonic_ns());
+        return scan().counts(0).reads > reads + 3;
+    }));
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-channel-moved"), 1U);
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
+}
+
+// The move lasts until the process restarts (D-410, Q2's fourth
+// condition): the next generation on the same runner places the channel on
+// a helper, WHY `moved`, though its placement says the scan thread, and
+// does not log the move again.
+TEST_F(SlowCallRunnerTest, AMovedChannelStaysOnAHelperInTheNextGeneration) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
+    end_generation();
+    ASSERT_FALSE(HasFatalFailure());
+    launch(true);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                                "PLACEMENT=helper|WHY=moved|"),
+              1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-helper-started"), 2U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
+}
+
+// --- The opener's placement of a moved channel -------------------------------
+
+// A HelperHost that always has a helper.
+class Helpers final : public detail::HelperHost {
+public:
+    [[nodiscard]] bool give_to_helper(
+        std::size_t /*index*/, HalChannelState& /*state*/) noexcept override {
+        ++given;
+        return true;
+    }
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): read by the tests
+    std::size_t given = 0;
+};
+
+// A channel moved in an earlier generation is placed on a helper at every
+// open, WHY `moved`, whatever the placement answers (an explicit
+// `every_cycle` included), and is not movable again (D-410, Q2's fourth
+// condition).
+TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
+    TestLines lines;
+    const TestHal hal{lines};
+    HalCompiled compiled = compile_with(hal, tree());
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    StepClock clock;
+    Lines logged;
+    Result<Logger> logger = Logger::create(
+        std::make_unique<LinesSink>(logged), {.component = "unit-test"});
+    ASSERT_TRUE(logger.ok());
+    Result<std::shared_ptr<LogQueue>> queue = logger.value().make_queue(8);
+    ASSERT_TRUE(queue.ok());
+    Helpers helpers;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    opener.set_log(queue.value());
+    opener.set_helper_host(&helpers);
+    opener.mark_moved(0);
+    lines.placement.reason = PlacementReason::SCAN_EXPLICIT;
+    ASSERT_EQ(opener.poll(clock.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(helpers.given, 1U);
+    EXPECT_TRUE(opener.slot(0).on_helper());
+    EXPECT_FALSE(opener.slot(0).movable());
+    ASSERT_TRUE(logger.value().flush(WAIT).ok());
+    EXPECT_EQ(count_with(logged.snapshot(),
+                         "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                         "PLACEMENT=helper|WHY=moved|"),
+              1U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
