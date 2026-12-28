@@ -901,6 +901,13 @@ protected:
         start();
         ASSERT_FALSE(HasFatalFailure());
         kept_.plan(compiled_.config, detail::served_outputs(compiled_.config));
+        // The lines the next configuration takes over, as the driver gives
+        // them at the load (D-404): its channel takes c1's.
+        std::vector<detail::LineHandOver> handovers;
+        EXPECT_TRUE(gone_lines(compiled_.config, next_.config, hal_, handovers)
+                        .empty());
+        ASSERT_EQ(handovers.size(), 1U);
+        kept_.correspond(std::move(handovers));
     }
 
     // The scan thread, its channel on a helper, scanning.
@@ -1116,8 +1123,9 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
     // One `reopen` record, the lamp's, set to its safe value by the open
     // (#640, D-399): its row is new, so it moves from none to none.
     EXPECT_EQ(count_with(lines, "EVENT=reopen"), 1U);
-    EXPECT_EQ(count_with(lines, "OUTPUT=lamp_cmd|EVENT=reopen|"
-                                "CONDITION=none|FROM=none|TO=none|"),
+    EXPECT_EQ(count_with(lines,
+                         "OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=none|FROM=none|TO=none|"),
               1U);
 }
 
