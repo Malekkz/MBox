@@ -121,6 +121,22 @@ enum class OpenKind : std::uint8_t { START = 1, REOPEN };
            output.fail_safe.at_start == AtStart::SAFE;
 }
 
+// What a line of a channel's new configuration keeps of the old one, at a
+// hand-over (13.5; 0.55, D-404). SAME: the same physical line, every
+// setting the same. RECONFIGURE: the same physical line and electrical
+// meaning (chip or device, line, `active_low`, a feedback input's `bias`),
+// other settings. REPLACE: anything else; `old_point` then names the old
+// point on the same physical line, if there is one, whose output ends.
+enum class LineChangeKind : std::uint8_t { SAME = 1, RECONFIGURE, REPLACE };
+struct LineChange {
+    // `old_point` when no old point is on the same physical line.
+    static constexpr std::uint32_t NO_POINT = UINT32_MAX;
+    LineChangeKind kind = LineChangeKind::REPLACE;
+    // The index within the old channel of the point on the same physical
+    // line, as HalWrite's `point`; NO_POINT for a new line.
+    std::uint32_t old_point = NO_POINT;
+};
+
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
 // which destroys it after close_channel. The cycle calls no read_inputs,
@@ -195,6 +211,31 @@ public:
     [[nodiscard]] virtual HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
+
+    // Loader or main thread (13.5's hand-over; 0.55, D-404). What each line
+    // of `next` keeps of `old`, the same channel in two configurations:
+    // `out[i]` for the point `i` of `next`, by its index within the channel.
+    // The caller sizes `out` to `next`'s points. The backend compares its
+    // own bindings, so the framework needs no canonical form of a line's
+    // identity (F3). Makes no system call and allocates nothing.
+    virtual void classify_change(const CompiledChannel& old,
+                                 const CompiledChannel& next,
+                                 std::span<LineChange> out) const noexcept = 0;
+
+    // Main thread, outside the cycle, once the scan thread and the
+    // channel's helper are joined (0.55, D-404). Applies `changes`, as
+    // classify_change gave them for `old` and `next`, to `state`, opened
+    // for `old`: SAME lines untouched; RECONFIGURE lines reconfigured in
+    // their line request at the level they hold, never released; REPLACE
+    // lines released and requested again by `next`, an output by its
+    // `at_start` as a START open requests it. Validates and allocates
+    // before its first system call. OK: `state` serves `next` only, and
+    // `old` may be destroyed. FAILED: `state` is valid only for
+    // close_channel, and the levels of its output lines are not known.
+    [[nodiscard]] virtual HalStatus reconfigure_channel(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept = 0;
 
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
