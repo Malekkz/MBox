@@ -65,9 +65,11 @@ bool KeptLines::plans(std::size_t index) const noexcept {
     });
 }
 
-void KeptLines::hold(std::size_t index,
-                     std::unique_ptr<HalChannelState> state) noexcept {
-    channels_.push_back(Held{.index = index, .state = std::move(state)});
+void KeptLines::hold(std::size_t index, std::unique_ptr<HalChannelState> state,
+                     bool gone) noexcept {
+    // Within the capacity `plan` took: one per channel planned.
+    channels_.push_back(
+        Held{.index = index, .state = std::move(state), .gone = gone});
 }
 
 void KeptLines::drop_not_held() noexcept {
@@ -265,7 +267,10 @@ void KeptLines::end() noexcept {
 void KeptLines::release() noexcept {
     if (config_ != nullptr) {
         for (Held& held : channels_) {
-            hal_->close_channel(config_->channels[held.index], *held.state);
+            if (held.state != nullptr) {  // null: given back, the opener's
+                hal_->close_channel(config_->channels[held.index],
+                                    *held.state);
+            }
         }
     }
     channels_.clear();

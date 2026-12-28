@@ -676,6 +676,41 @@ TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
               1);
 }
 
+// A set_safe_state of the helper that answers GONE (13.5; D-406): the
+// helper makes no further call in that request, and the scan, taking the
+// answer, ends the channel: the slot GONE, the row PENDING as before (its
+// write was never applied), no late write.
+TEST_F(ScanHelperFailSafeTest, AGoneSafeWriteOfAHelperEndsTheChannel) {
+    lines_.lines[LAMP_LINE].level = true;
+    seen_up();
+    ASSERT_TRUE(serve());
+    host_.set(true, ControlRead::DOWN);
+    clock_.advance(1);
+    engine().scan();  // PENDING, the write posted
+    (void)journal();
+    lines_.gone_at_write = 0;
+    int reads = 0;
+    lines_.before_read = [&reads] { ++reads; };
+    ASSERT_TRUE(serve());
+    EXPECT_EQ(reads, 0);
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(engine().counts(0).gone, 1U);
+    EXPECT_EQ(slot_.status(), detail::OpenStatus::GONE);
+    EXPECT_EQ(slot_.state(), nullptr);
+    EXPECT_EQ(link_.device(0).state(), DeviceStatus::CONNECTING);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    const std::vector<detail::FailSafeEvent> events = journal();
+    EXPECT_EQ(std::count(events.begin(), events.end(),
+                         detail::FailSafeEvent::LATE_WRITE),
+              0);
+    // Nothing is posted while it is gone.
+    clock_.advance(SECOND_NS);
+    engine().scan();
+    EXPECT_FALSE(mailbox_.in_flight());
+}
+
 // 107-f1b (DI 13.1, 0.38; D-359): a safe write out when the exchange
 // stalls. The stall is a failed call: the row stays PENDING, no failed
 // set_safe_state is counted, nothing is sent again while the helper is out,

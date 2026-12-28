@@ -60,7 +60,8 @@ struct TestLines {
     // close of the channel clears it: the next state is a new open.
     std::atomic<bool> gone{false};
     // Sets `gone` once this many more reads have answered OK; 0: never.
-    // The scan thread's only (drv-scan-test's --gone-after-reads).
+    // One thread's, the one that reads: the scan thread, or the channel's
+    // helper (drv-scan-test's --gone-after-reads).
     std::uint32_t gone_after_reads = 0;
     // A close of a gone channel makes this many next opens answer ABSENT,
     // as the chip is still away (drv-scan-test's --absent-reopens).

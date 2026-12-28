@@ -597,6 +597,35 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
         << driver().err();
 }
 
+// b2h. The same on a helper thread (13.1, 13.5; D-406): the helper's read
+// answers GONE, the helper lets the state go before its answer, the scan
+// ends the channel and hands it back, and the reopened state is handed to
+// the same helper. Nothing is called on a state after its close.
+TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--gone-after-reads", "20",
+                              "--absent-reopens", "1", "--helper"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 1));  // CONNECTING
+    EXPECT_TRUE(reads("sys.drv.c1.state", 0));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, 2U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(counts.attempts, 3U);
+    // One helper, started once, served both opens.
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-helper-started")"),
+              1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {

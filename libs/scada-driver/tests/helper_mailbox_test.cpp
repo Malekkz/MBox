@@ -297,6 +297,84 @@ TEST(HelperMailbox, AnAbandonedHelperMakesNoFurtherCallAndNoAnswer) {
     EXPECT_EQ(mailbox.call_in_progress(), HelperCallKind::NONE);
 }
 
+// A request with a safe write, an order's write and a read.
+void post_all(HelperMailbox& mailbox) {
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.writes[0] =
+        HalWrite{.point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+    request.write_count = 1;
+    request.read = true;
+    mailbox.post(1);
+}
+
+// GONE (13.5; D-406): the call that answers it is the channel's last. The
+// helper makes no further call, the order's write reads as not written, it
+// lets the state go, then answers.
+TEST(HelperMailbox, AGoneCallIsTheLastAndTheHelperLetsTheStateGo) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    // An earlier answer's OK must not be read again.
+    mailbox.result().write_results[0] = HalWriteResult::OK;
+    post_all(mailbox);
+    lines.gone.store(true);
+    int reads = 0;
+    lines.before_read = [&reads] { ++reads; };
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, nullptr, &holder));
+    EXPECT_EQ(lines.write_calls, 0U);
+    EXPECT_EQ(reads, 0);
+    EXPECT_EQ(holder.load(), nullptr);
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->safe.made);
+    EXPECT_EQ(result->safe.status, HalStatus::GONE);
+    EXPECT_FALSE(result->write.made);
+    EXPECT_EQ(result->write_results[0], HalWriteResult::NOT_WRITTEN);
+    EXPECT_FALSE(result->read.made);
+}
+
+// The same for a read: the helper lets the state go before its answer.
+TEST(HelperMailbox, AGoneReadLetsTheStateGo) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.read = true;
+    mailbox.post(1);
+    lines.gone.store(true);
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, nullptr, &holder));
+    EXPECT_EQ(holder.load(), nullptr);
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->read.made);
+    EXPECT_EQ(result->read.status, HalStatus::GONE);
+}
+
+// Given up on in the call that answered GONE (D-406, the abandon checked
+// first): the helper neither lets the state go nor answers.
+TEST(HelperMailbox, AnAbandonedHelperNeitherLetsAGoneStateGoNorAnswers) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    post_all(mailbox);
+    lines.gone.store(true);
+    const std::atomic<bool> abandoned{true};
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, &abandoned, &holder));
+    EXPECT_EQ(holder.load(), &setup.state());
+    EXPECT_EQ(mailbox.take(), nullptr);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

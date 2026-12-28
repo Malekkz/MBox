@@ -945,9 +945,18 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
             if (!kept.plans(index)) {
                 continue;
             }
+            if (opener_->slot(index).status() == OpenStatus::GONE) {
+                // Given back and not taken back yet: the opener closes it,
+                // and the next configuration reopens it (D-351, D-406).
+                kept.hold(index, nullptr, true);
+                continue;
+            }
+            // A GONE answered after the scan's last cycle (D-406): before
+            // the state is held as live, its helper's result is taken.
+            const bool gone = untaken_gone(index);
             std::unique_ptr<HalChannelState> state = opener_->take_state(index);
             if (state != nullptr) {  // open: there is a line to hold
-                kept.hold(index, std::move(state));
+                kept.hold(index, std::move(state), gone);
             }
         }
         kept.written([engine](const OutputAt& place) {
@@ -991,6 +1000,22 @@ std::size_t ScanRunner::close_all() noexcept {
     // #528). It is best-effort and holds nothing back (8.13.5).
     drain_journal();
     return opener_->close_all();
+}
+
+bool ScanRunner::untaken_gone(std::size_t index) noexcept {
+    ChannelSlot& slot = opener_->slot(index);
+    if (slot.status() != OpenStatus::OPEN || !slot.on_helper()) {
+        return false;
+    }
+    // The scan and the helper are joined: the mailbox is this thread's.
+    const HelperResult* const result = opener_->mailbox(index).take();
+    if (result == nullptr) {
+        return false;
+    }
+    const auto gone = [](const HelperCall& call) {
+        return call.made && call.status == HalStatus::GONE;
+    };
+    return gone(result->safe) || gone(result->write) || gone(result->read);
 }
 
 bool ScanRunner::give_to_helper(std::size_t index,

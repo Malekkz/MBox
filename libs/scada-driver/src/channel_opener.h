@@ -110,9 +110,10 @@ public:
     [[nodiscard]] bool adopted() const noexcept {
         return adopted_.load(std::memory_order_acquire);
     }
-    // The thread that holds the state (the scan thread, or the channel's
-    // helper), after its last use of it: the device is gone (13.5). Only
-    // the holder writes these two stores. The state word is cleared first,
+    // The scan thread, after the last use of the state: the device is gone
+    // (13.5). On a helper channel the helper let the state go before the
+    // answer the scan took (D-406), so the scan is then its holder too.
+    // Only the holder writes these two stores. The state word is cleared first,
     // so that the holder's next look takes nothing over, then GONE is
     // stored with release: a main thread that reads GONE with acquire may
     // close the state, which the holder never touches again.

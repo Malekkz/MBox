@@ -345,8 +345,11 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
     row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
     row.next_send_ns = SEND_NOW_NS;
     row.first_written = false;
-    // One record, which says why, in place of set_state's STATE record.
+    // One record, which says why, in place of set_state's STATE record;
+    // the attempt moves as set_state's would, so that a helper's answer to a
+    // write sent before is late (D-359, D-406).
     row.state = FailSafeState::PENDING;
+    ++row.attempt;
     journal(FailSafeRecord{.mono_ns = now,
                            .row = row_index,
                            .event = FailSafeEvent::LEVEL_UNKNOWN,
@@ -382,6 +385,7 @@ void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
     // record, and nothing sent again at the device's return.
     row.first_written = true;
     row.state = FailSafeState::APPLIED;
+    ++row.attempt;  // as set_state's, without its STATE record (D-406)
     journal(FailSafeRecord{.mono_ns = now,
                            .row = row_index,
                            .event = FailSafeEvent::REOPEN,
