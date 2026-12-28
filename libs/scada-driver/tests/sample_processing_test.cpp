@@ -2066,6 +2066,29 @@ TEST(SampleProcessing, AResetOrABadSampleSeedsTheFilterAgain) {
     EXPECT_EQ(analog(failed, 100, 3 * SECOND).tag.value.f, 100.0);
 }
 
+// A held value that turns BAD past `max_age` (5 s) unseeds the filter
+// (D-412), whether by the next answer or by the boundary check: after an
+// outage that long, the next valid sample is the filter's value, not
+// 0 + 100 * 7 / 10.
+TEST(SampleProcessing, AHeldValueTurnedBadUnseedsTheFilter) {
+    const RawSample invalid{.outcome = Outcome::DEVICE_INVALID,
+                            .mark = {.quality = Quality::UNCERTAIN}};
+    Point answered(analog_rules());
+    (void)analog(answered, 0, SECOND);
+    EXPECT_EQ(answered.feed(invalid, 2 * SECOND).tag.quality,
+              Quality::UNCERTAIN);
+    EXPECT_EQ(answered.feed(invalid, 7 * SECOND).tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(answered, 100, 8 * SECOND).tag.value.f, 100.0);
+
+    Point checked(analog_rules());
+    (void)analog(checked, 0, SECOND);
+    (void)checked.feed(invalid, 2 * SECOND);
+    ProcessedSample out;
+    ASSERT_TRUE(checked.stale(7 * SECOND, out));
+    EXPECT_EQ(out.tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(checked, 100, 8 * SECOND).tag.value.f, 100.0);
+}
+
 // The filter's output is bounded again after the filter (D-412): with a
 // coefficient that rounds to exactly 1 (τ = 1 ns, dt = 2^54 ns), y' = -1
 // and the clamped x = 0.75 * 2^-52, x - y' rounds up to 1 + 2^-52, so the

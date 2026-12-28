@@ -1120,6 +1120,7 @@ void withhold_point(const PointRules& rules, PointState& state,
     state.has_value = false;
     state.has_valid = false;
     state.holding = false;
+    state.filter_seeded = false;  // BAD (D-412)
     fill_writes(rules, state, out);
 }
 
@@ -1131,10 +1132,12 @@ bool check_stale(const PointRules& rules, PointState& state,
     const std::uint16_t stale = flag(QualityFlag::STALE);
     if (state.holding && state.quality != Quality::BAD &&
         now_mono_ns - state.valid_mono_ns > rules.max_age_ns) {
-        // A held value past `max_age`: BAD with STALE (CS 4.7).
+        // A held value past `max_age`: BAD with STALE (CS 4.7). BAD, it
+        // unseeds an analog rule's filter, as a BAD sample does (D-412).
         state.holding = false;
         state.quality = Quality::BAD;
         state.flags |= stale;
+        state.filter_seeded = false;
     } else if ((state.flags & stale) == 0 &&
                now_mono_ns - state.confirmed_mono_ns > rules.max_age_ns) {
         state.flags |= stale;
