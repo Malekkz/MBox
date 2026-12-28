@@ -25,6 +25,13 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
     kernel's field cannot hold (D-387). The backend still refuses one at
     open, for a tree validated before this code (D-345).
+  - CF-670: an analog input's `filter` other than `0ms`, or its `clamp`,
+    which neither backend applies yet (D-405); lifted when the decode
+    applies them (#107, 107-h3).
+  - CF-671, in the check mode only: an output on a `gpio` or `iio`
+    channel, or on a simulator channel with `scan: helper`, which no build
+    serves yet (D-355); `scada-io`'s start runs such a channel as not run
+    (D-305).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own

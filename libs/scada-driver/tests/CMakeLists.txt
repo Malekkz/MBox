@@ -330,7 +330,7 @@ if(NOT SCADA_SANITIZER)
     SOURCES
       scan_alloc_test.cpp
       test_hal.cpp
-    DEPENDS scada::driver)
+    DEPENDS scada::driver scada::test-support)
   target_include_directories(scada-driver-scan-alloc-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   target_link_options(scada-driver-scan-alloc-test PRIVATE
