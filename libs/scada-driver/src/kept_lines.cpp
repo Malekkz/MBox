@@ -100,8 +100,9 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
     std::array<HalWriteResult, 1> results{HalWriteResult::NOT_WRITTEN};
     const HalStatus status =
         hal_->set_safe_state(channel, *held->state, writes, results);
+    // By the line's own result, of a FAILED call too (13.5; D-411).
     const bool applied =
-        status == HalStatus::OK && results.front() == HalWriteResult::OK;
+        status != HalStatus::GONE && results.front() == HalWriteResult::OK;
     if (status == HalStatus::GONE) {
         // Its device went away: no call follows but the close (13.5), and
         // no level of its lines is known any more (D-351).
@@ -113,8 +114,7 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
         }
     } else if (applied) {
         output.written = writes.front().value;
-    } else if (status == HalStatus::OK &&
-               results.front() == HalWriteResult::UNKNOWN) {
+    } else if (results.front() == HalWriteResult::UNKNOWN) {
         output.written.reset();
     }
     if (log_ == nullptr) {

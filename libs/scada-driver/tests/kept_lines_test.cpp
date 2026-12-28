@@ -306,6 +306,18 @@ TEST_F(KeptLinesTest, AWriteOfUnknownResultLeavesNoLevel) {
               1U);
 }
 
+// The same from a call that answers FAILED, as a `gpio` line's does (D-411):
+// the lamp's level is not the one written before it, the horn's is.
+TEST_F(KeptLinesTest, AFailedWriteOfUnknownResultLeavesNoLevel) {
+    hold();
+    lines_.failed_at_write = 0;
+    kept_->limit_passed();
+    kept_->hand_over(next_);
+    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
+    EXPECT_EQ(next_keys(HORN).at_start, AtStart::LEVEL);
+    EXPECT_EQ(next_keys(HORN).start_level.pattern, 0U);
+}
+
 // The device goes away while its lines are held (D-351): the first write
 // finds it, nothing more is sent to it but the close, and each line is
 // opened again as a reopen requests it: at its safe value (both have one,
