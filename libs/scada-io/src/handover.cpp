@@ -139,11 +139,15 @@ LineChange classify_point(const CompiledChannel& old,
             continue;
         }
         const auto old_point = static_cast<std::uint32_t>(each);
-        const bool feedback =
-            feedback_input(old, each) || feedback_input(next, index);
+        // The pull of an output line defines "off" where it is open-drain
+        // or keeps its bias in output mode; that of a feedback input, what
+        // the feedback reads (SCADA's review of PR 655): REPLACE.
+        const bool pull_counts = after->direction == Direction::OUTPUT ||
+                                 feedback_input(old, each) ||
+                                 feedback_input(next, index);
         if (before->direction != after->direction ||
             before->active_low != after->active_low ||
-            (feedback && before->bias != after->bias)) {
+            (pull_counts && before->bias != after->bias)) {
             return {.kind = LineChangeKind::REPLACE, .old_point = old_point};
         }
         return {.kind = same_settings(*before, *after)
