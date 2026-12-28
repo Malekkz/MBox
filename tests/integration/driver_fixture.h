@@ -1341,7 +1341,8 @@ private:
         }
         process = R"(, {"name": "cmd", "uid": )" + uid +
                   R"(, "heartbeat_timeout_ms": 600000})";
-        add_owner(owners, "cmd", false, LEAST_RING, "cmd");
+        add_owner(owners, "cmd", false, ring_for(requester_->tags.size()),
+                  "cmd");
         for (const auto& [name, type] : requester_->tags) {
             add_tag(tags, name, "cmd", type, false);
         }
@@ -1349,7 +1350,8 @@ private:
             process += R"(, {"name": "control", "uid": )" + uid +
                        R"(, "heartbeat_timeout_ms": )" +
                        std::to_string(requester_->control_timeout_ms) + "}";
-            add_owner(owners, "control", false, LEAST_RING, "control");
+            add_owner(owners, "control", false,
+                      ring_for(requester_->control_tags.size()), "control");
             for (const auto& [name, type] : requester_->control_tags) {
                 add_tag(tags, name, "control", type, false);
             }

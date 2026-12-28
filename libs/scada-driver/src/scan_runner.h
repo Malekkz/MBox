@@ -460,8 +460,9 @@ private:
     bool log_stall(const StallLog::Record& record) noexcept;
     // Makes `ending_` and gives it; null when there is nothing to end.
     LocalStop* make_ending() noexcept;
-    // The journal's records, if any output has a fail-safe action.
-    void drain_journal() noexcept;
+    // The journal's records, if any output has a fail-safe action: as many
+    // as the log queue has room for, or, with `last`, all of them.
+    void drain_journal(bool last = false) noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,

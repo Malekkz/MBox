@@ -969,6 +969,29 @@ std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
                       }));
 }
 
+// `records` has one REOPEN record of row `row`, `from` to `after`.
+::testing::AssertionResult one_reopen(
+    const std::vector<detail::FailSafeRecord>& records, std::uint32_t row,
+    FailSafeState from, FailSafeState after) {
+    if (const std::size_t found =
+            count_of(records, row, detail::FailSafeEvent::REOPEN);
+        found != 1) {
+        return ::testing::AssertionFailure() << found << " reopen records";
+    }
+    const auto record =
+        std::find_if(records.begin(), records.end(),
+                     [row](const detail::FailSafeRecord& each) {
+                         return each.row == row &&
+                                each.event == detail::FailSafeEvent::REOPEN;
+                     });
+    if (record->from != from || record->to != after) {
+        return ::testing::AssertionFailure()
+               << "from " << static_cast<int>(record->from) << " to "
+               << static_cast<int>(record->to);
+    }
+    return ::testing::AssertionSuccess();
+}
+
 // Forwards to the test's RecordingTags and, each time device 0 is written
 // RUNNING, calls `at_running`: a test sees what was settled when a
 // requester could first see the device RUNNING. Single-threaded.
@@ -1142,8 +1165,8 @@ protected:
     void the_take_over_is_the_rows_write() {
         engine_->scan();
         EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
-        const std::vector<detail::FailSafeRecord> records = journal(*engine_);
-        EXPECT_GE(count_of(records, detail::FailSafeEvent::REOPEN), 1U);
+        EXPECT_TRUE(one_reopen(journal(*engine_), LAMP_ROW,
+                               FailSafeState::PENDING, FailSafeState::APPLIED));
         EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
         EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
     }
@@ -1562,7 +1585,16 @@ TEST_F(ScanGoneOutputTest, TheFirstOpenHoldsAndTheReopenIsSafe) {
     EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
     EXPECT_EQ(lines_hal_.reopens, 1U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    (void)journal(*engine_);
     engine_->scan();
+    // In normal control, and each output's level set by the open: one
+    // record each says why it moved (#640, D-399).
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(records.size(), 2U);
+    EXPECT_TRUE(one_reopen(records, LAMP_ROW, FailSafeState::NONE,
+                           FailSafeState::NONE));
+    EXPECT_TRUE(one_reopen(records, HORN_ROW, FailSafeState::NONE,
+                           FailSafeState::NONE));
     const RecordingTags::Written& lamp = tags_.point(0, LAMP);
     EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
     EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
@@ -1637,7 +1669,89 @@ TEST_F(ScanGoneOutputTest, TheOutputsAreSettledBeforeTheDeviceIsRunning) {
     EXPECT_EQ(seen.row, FailSafeState::APPLIED);
 }
 
-// A row that never wrote is left alone: NONE claims nothing.
+// The channel's end is taken before the reopen handed over just before it
+// (ScanEngine::scan's order), so the rows end first: the open still set
+// their lines and has its records, and the end's one write still goes
+// (#640, D-399).
+TEST_F(ScanGoneOutputTest, AReopenTakenOverAfterTheEndHasItsRecords) {
+    open(tags_);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    (void)journal(*engine_);
+    reopen();
+    const detail::ChannelEnd every{.every = true, .gone = {}};
+    engine_->request_channel_end(every);
+    engine_->scan();
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    for (const std::uint32_t row : {LAMP_ROW, HORN_ROW}) {
+        EXPECT_TRUE(one_reopen(records, row, FailSafeState::PENDING,
+                               FailSafeState::PENDING));
+        EXPECT_EQ(engine_->fail_safe_state(row), FailSafeState::APPLIED);
+    }
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
+}
+
+// d1 with the button and OUTPUTS outputs, safe at a control loss.
+class ScanManyOutputsTest : public ScanGoneOutputTest {
+protected:
+    static constexpr std::uint32_t OUTPUTS = 50;
+    static constexpr std::uint32_t FIRST_LINE = 10;
+
+    [[nodiscard]] std::string source() const override {
+        std::string points =
+            "          - { name: button, address: { line: 3, direction: input "
+            "} }\n";
+        std::string outputs = "outputs:\n";
+        for (std::uint32_t index = 0; index < OUTPUTS; ++index) {
+            const std::string name = "o" + std::to_string(index);
+            points.append("          - { name: ")
+                .append(name)
+                .append(", access: rw, storage: volatile, address: { line: ")
+                .append(std::to_string(FIRST_LINE + index))
+                .append(", direction: output, at_start: hold } }\n");
+            outputs.append("  - { name: ")
+                .append(name)
+                .append("_cmd, area: a, safe_state: off, kind: single, ")
+                .append("target: d1.")
+                .append(name)
+                .append(", no_feedback: true, on_shutdown: safe, ")
+                .append("on_control_loss: { action: safe, after: 0s }, ")
+                .append("on_generation_change: hold }\n");
+        }
+        return test::one_device(points) + outputs;
+    }
+};
+
+// The most a cycle can journal: every output reopened, and its control lost
+// in the same cycle, which makes four records a row. None is lost, though
+// they pass the ring's least capacity (#640, D-399).
+TEST_F(ScanManyOutputsTest, AReopenOfManyOutputsLosesNoRecord) {
+    static_assert(OUTPUTS * detail::FAIL_SAFE_RECORDS_PER_ROW >
+                  detail::FAIL_SAFE_JOURNAL_CAPACITY);
+    open(tags_);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    (void)journal(*engine_);
+    reopen();
+    host_.set(true, ControlRead::DOWN);
+    engine_->scan();
+    EXPECT_EQ(engine_->safe_unjournalled(), 0U);
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(records.size(), OUTPUTS * detail::FAIL_SAFE_RECORDS_PER_ROW);
+    for (std::uint32_t row = 0; row < OUTPUTS; ++row) {
+        EXPECT_TRUE(
+            one_reopen(records, row, FailSafeState::NONE, FailSafeState::NONE))
+            << "row " << row;
+        EXPECT_EQ(engine_->fail_safe_state(row), FailSafeState::APPLIED);
+    }
+}
+
+// A row that never wrote is left alone at the end: NONE claims nothing.
 TEST_F(ScanGoneOutputTest, ARowWithNoConditionIsLeftAlone) {
     open(tags_);
     (void)journal(*engine_);
@@ -1821,6 +1935,8 @@ TEST_F(ScanReopenHoldTest, AChannelMarkedAReopenIsNotInitAndCounted) {
     engine_->scan();
     EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
     EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    // Its level was not set by the open: no `reopen` record (D-399).
+    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::REOPEN), 0U);
 }
 
 // A START of the same output is no reopen: nothing counted.

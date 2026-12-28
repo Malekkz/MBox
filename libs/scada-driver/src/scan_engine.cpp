@@ -270,7 +270,10 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
         engine->samples_.resize(largest);
         engine->budgets_ = fail_safe.budgets;
         engine->table_ = std::make_unique<FailSafeTable>(
-            row_outputs, fail_safe.grace_ns, now, fail_safe.journal_capacity);
+            row_outputs, fail_safe.grace_ns, now,
+            fail_safe.journal_capacity != 0
+                ? fail_safe.journal_capacity
+                : fail_safe_journal_capacity(row_outputs.size()));
         // 8 is no state: the first cycle writes every `<output>.failsafe`.
         engine->shown_.assign(row_outputs.size(), NOT_SHOWN);
         engine->published_ =

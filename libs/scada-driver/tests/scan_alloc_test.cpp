@@ -29,6 +29,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/test/compaction.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "system_tags.h"
@@ -36,6 +37,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 
 #include <array>
@@ -49,6 +51,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // The C library's allocator under the linker's --wrap: every call of this
 // program and of the static libraries linked into it reaches the
@@ -148,6 +151,8 @@ using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
 using detail::TakeOver;
+using scada::test::unevictable_compaction_note;
+using scada::test::unevictable_compaction_refusal;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
@@ -769,6 +774,86 @@ TEST_F(GoneOutputAllocation, AnOutputsEndAndItsReopenAllocateNothing) {
     // second set_safe_state.
     EXPECT_EQ(engine_->counts(0).safe_writes, 1U);
     EXPECT_EQ(engine_->fail_safe_state(0), detail::FailSafeState::APPLIED);
+}
+
+// The records waiting in the journal of `engine`, taken.
+std::vector<detail::FailSafeRecord> take_records(ScanEngine& engine) {
+    std::vector<detail::FailSafeRecord> records;
+    detail::FailSafeRecord record{};
+    while (engine.take_fail_safe_record(record)) {
+        records.push_back(record);
+    }
+    return records;
+}
+
+// The same with control up throughout: the reopen's record of a row in
+// normal control (#640, D-399), on the counted thread.
+class NormalReopenAllocation : public GoneOutputAllocation {
+protected:
+    [[nodiscard]] detail::ScanOrderHost& host() override {
+        return test::no_control();
+    }
+};
+
+TEST_F(NormalReopenAllocation, AReopenInNormalControlAllocatesNothing) {
+    EXPECT_EQ(counted(GoneCycles{.from = 0, .to = 5'000, .gone_at = 2'000}),
+              0U);
+    HalChannelState* const reopened = take_back_and_reopen();
+    ASSERT_NE(reopened, nullptr);
+    (void)take_records(*engine_);
+    EXPECT_EQ(counted(GoneCycles{.from = 5'000,
+                                 .to = CYCLES,
+                                 .hand_at = 7'000,
+                                 .reopened = reopened}),
+              0U);
+    const std::vector<detail::FailSafeRecord> records = take_records(*engine_);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, detail::FailSafeEvent::REOPEN);
+    EXPECT_EQ(records.front().to, detail::FailSafeState::NONE);
+}
+
+// The calling thread's minor faults so far, or -1.
+long minor_faults() noexcept {
+    rusage usage{};
+    if (::getrusage(RUSAGE_THREAD, &usage) != 0) {
+        return -1;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the C library declares these fields of rusage inside unions
+    return usage.ru_minflt;
+}
+
+// The journal of the largest simulator's outputs filled whole by a thread
+// that never touched it: no page of the ring is touched for the first time
+// there, since the constructor wrote every slot (#640, D-399). A page that
+// was not would fault, and under MCL_ONFAULT be locked, in the scan's cycle
+// (D-312, #557). Its pages are not locked here, so this holds without
+// privileges.
+TEST(FailSafeJournalFaults, FillingTheRingFaultsNothingIn) {
+    ASSERT_EQ(unevictable_compaction_refusal(), "");
+    constexpr std::size_t ROWS = 4096;
+    constexpr std::size_t CAPACITY = detail::fail_safe_journal_capacity(ROWS);
+    CompiledOutput output;
+    output.fail_safe.safe = OrderChoice{};
+    const std::vector<const CompiledOutput*> outputs(ROWS, &output);
+    detail::FailSafeTable table(outputs, 0, 0, CAPACITY);
+    long before = -1;
+    long after = -1;
+    std::thread producer([&] {
+        // The first call and the first reading touch what they need.
+        table.reopened(0, 1, true);
+        before = minor_faults();
+        before = minor_faults();
+        for (std::size_t made = 1; made < CAPACITY; ++made) {
+            table.reopened(static_cast<std::uint32_t>(made % ROWS), 1, true);
+        }
+        after = minor_faults();
+    });
+    producer.join();
+    ASSERT_GE(before, 0);
+    EXPECT_EQ(after - before, 0) << unevictable_compaction_note();
+    EXPECT_EQ(table.unjournalled(), 0U);
+    table.reopened(0, 2, true);  // the ring was full
+    EXPECT_EQ(table.unjournalled(), 1U);
 }
 
 // The command thread's part, inside the counted thread: before each read
