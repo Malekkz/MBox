@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -1395,10 +1396,9 @@ protected:
         EXPECT_EQ(value.value, 0U) << tag;
     }
 
-    // c1 with `channel` in its keys, beside c2, enabled.
+    // c1 with `channel` in its keys, beside c2, enabled, started.
     // `analog`: the points as IIO channels, for a channel of `iio`.
-    void expect_channel_left_alone(std::string_view channel,
-                                   bool analog = false) {
+    void start_c1_beside_c2(std::string_view channel, bool analog) {
         std::string yaml(SIM_INPUTS);
         constexpr std::string_view BACKEND = "backend: simulator";
         yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
@@ -1431,6 +1431,12 @@ protected:
                                          .tags = {"d2.sensor"},
                                          .owner = "io.scan"}},
                      yaml, "d2.sensor");
+    }
+
+    // c1 with `channel` in its keys is never opened, beside c2.
+    void expect_channel_left_alone(std::string_view channel,
+                                   bool analog = false) {
+        start_c1_beside_c2(channel, analog);
         ASSERT_FALSE(HasFatalFailure());
         expect_not_init("d1.button");
         expect_not_init("d1.other");
@@ -1451,12 +1457,23 @@ TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
     expect_channel_left_alone("backend: simulator, enabled: false");
 }
 
-// A channel whose backend this build does not have (11.3, "channel not
-// run") is compiled as a disabled one: `iio` until 107-h.
-TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
-    expect_channel_left_alone("backend: iio, device: adc0", true);
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
-        << driver().err();
+// An `iio` channel is run (107-h1, D-403; it was not run before): one whose
+// device is not on the unit opens ABSENT, with the backend's record, and the
+// channel beside it is scanned. No unit has an IIO device of this name. The
+// framework's "channel not run" (11.3), a disabled channel's path, is
+// driver_integration_test's; scada-io gives it only where its build lacks
+// the `gpio` backend.
+TEST_F(IoDisabledProcess, AnIioChannelWithoutItsDeviceIsAbsent) {
+    start_c1_beside_c2("backend: iio, device: scada-test-no-such-adc", true);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="io-iio-channel-not-opened")"));
+    EXPECT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-channel-not-run")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+        << err;
 }
 
 TEST_F(IoDisabledProcess, ADisabledDeviceOfAnOpenChannelIsNotRead) {
@@ -2821,6 +2838,10 @@ class IoOutputs : public WithCommands<IoStopStep> {
 protected:
     static constexpr std::int64_t MANUAL = 2;
     static constexpr std::uint32_t CONTROL_TIMEOUT_MS = 500;
+    // The outputs beside `other_cmd` whose `mode` and `req_auto` the tag set
+    // has too.
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's setting for the fixtures built on it
+    std::vector<std::string> more_names;
 
     static ChannelTags output_tags() {
         return ChannelTags{.name = "c1",
@@ -2836,11 +2857,18 @@ protected:
                          const std::vector<ChannelTags>& tags = {
                              output_tags()}) {
         sources = {"cmd"};
-        with_requester(
-            {.sources = {"cmd"},
-             .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}},
-             .control_tags = {{"other_cmd.req_auto", "bool"}},
-             .control_timeout_ms = CONTROL_TIMEOUT_MS});
+        std::vector<std::pair<std::string, std::string>> tags_of_cmd{
+            {"other_cmd.mode", "int64"}, {"area.panel", "bool"}};
+        std::vector<std::pair<std::string, std::string>> tags_of_control{
+            {"other_cmd.req_auto", "bool"}};
+        for (const std::string& name : more_names) {
+            tags_of_cmd.emplace_back(name + ".mode", "int64");
+            tags_of_control.emplace_back(name + ".req_auto", "bool");
+        }
+        with_requester({.sources = {"cmd"},
+                        .tags = std::move(tags_of_cmd),
+                        .control_tags = std::move(tags_of_control),
+                        .control_timeout_ms = CONTROL_TIMEOUT_MS});
         start_tagd(tags);
         add_active(1, ID_A, yaml);
         attach_again();
@@ -3527,20 +3555,27 @@ protected:
 
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
-    // BAD with NOT_INIT and logged uncertain once. No row is pending in a new
-    // generation, so no `reopen` record is written as D-351 stands: that
-    // needs a row PENDING at the safe value (FailSafeTable::reopened). #640
-    // gives every output a REOPEN sets to its safe value a `reopen` record,
-    // whatever its row's state; when it lands, these tests expect one record
-    // for the lamp and none for the horn: they are changed, not deleted.
+    // BAD with NOT_INIT and logged uncertain once. The rows of a new
+    // generation have no condition, and the lamp has its one `reopen` record
+    // all the same, since the open set its level (#640, D-399).
     void expect_taken_over_as_a_reopen() {
         ASSERT_TRUE(logs(driver(), UNCERTAIN)) << driver().err();
+        ASSERT_TRUE(logs(driver(), REOPEN)) << driver().err();
         const std::string& err = driver().err();
-        EXPECT_FALSE(has(err, REOPEN)) << err;
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
         EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
+        expect_one_reopen_record(err);
         expect_targets_after_a_reopen();
+    }
+
+    // One `reopen` record in `err`, the lamp's, from none to none.
+    static void expect_one_reopen_record(const std::string& err) {
+        EXPECT_EQ(records_with(err, REOPEN), 1U) << err;
+        EXPECT_TRUE(
+            has_record(err, {FAILSAFE, LAMP, REOPEN, R"(CONDITION="none")",
+                             R"(FROM="none")", R"(TO="none")"}))
+            << err;
     }
 
     // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
@@ -3558,9 +3593,8 @@ protected:
 // t1. A channel whose device answers GONE while its lines are held (the
 // lamp's write at the limit) is opened as a REOPEN after the change, never
 // at the level written last, and the scan takes it over as one: the
-// driver's marking through the runner and the opener (D-351). Until #640,
-// no `reopen` record (expect_taken_over_as_a_reopen); with it, one for the
-// lamp.
+// driver's marking through the runner and the opener (D-351), with
+// the lamp's `reopen` record (D-399).
 TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
     start_written({"--gone-at-held-write"});
     ASSERT_FALSE(HasFatalFailure());
@@ -4481,41 +4515,116 @@ protected:
                 << driver().err();
         }
     }
+
+    static constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
+    // Outputs beside `other`, on channels of their own: a channel has the
+    // lines 0 to 1,023, the simulator's state 4,096 in all.
+    static constexpr std::size_t MORE_CHANNELS = 4;
+    static constexpr std::size_t OUTPUTS_PER_CHANNEL = 1'000;
+    static constexpr std::size_t MORE_OUTPUTS =
+        MORE_CHANNELS * OUTPUTS_PER_CHANNEL;
+
+    // MORE_OUTPUTS outputs added to `yaml`, their tags to `tags`, and a
+    // simulator state with their lines.
+    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags) {
+        std::array<std::string, MORE_CHANNELS> lines;
+        std::string channels;
+        std::string outputs;
+        for (std::size_t index = 0; index < MORE_CHANNELS; ++index) {
+            const std::string name = "m" + std::to_string(index);
+            channels.append("  - protocol: io\n    file: drivers/io/")
+                .append(name)
+                .append(".yaml\n    channel: { name: ")
+                .append(name)
+                .append(", backend: simulator }\n    devices:\n      - name: ")
+                .append(name)
+                .append("d\n        points:\n");
+            tags.push_back(
+                ChannelTags{.name = name, .tags = {}, .owner = "io.scan"});
+            lines.at(index) = name + "=";
+            for (std::size_t line = 0; line < OUTPUTS_PER_CHANNEL; ++line) {
+                const std::string number = std::to_string(line);
+                lines.at(index).append(line == 0 ? "" : ",").append(number);
+                channels.append("          - { name: p")
+                    .append(number)
+                    .append(", access: rw, storage: volatile, address: { ")
+                    .append("line: ")
+                    .append(number)
+                    .append(", direction: output, at_start: hold } }\n");
+                std::string target = name;
+                target.append("d.p").append(number);
+                std::string output = name;
+                output.append("p").append(number).append("_cmd");
+                outputs.append("  - { name: ")
+                    .append(output)
+                    .append(", area: a, safe_state: on, kind: single, target: ")
+                    .append(target)
+                    .append(", no_feedback: true, on_shutdown: safe }\n");
+                tags.back().bool_tags.push_back(target);
+                more_names.push_back(output);
+                tags.back().typed_tags.emplace_back(output + ".failsafe",
+                                                    "int64");
+            }
+        }
+        yaml.insert(yaml.find("outputs:\n"), channels);
+        yaml.append(outputs);
+        fs::remove(sim_state());
+        ASSERT_TRUE(sim({"create", "c1=3,4", "c2=7", lines[0], lines[1],
+                         lines[2], lines[3]}));
+    }
+
+    // scada-io on `yaml` and `tags`, and its memory across a generation
+    // change with an output's line held.
+    void measure_a_change(const std::string& yaml,
+                          std::vector<ChannelTags> tags) {
+        start_outputs(yaml, tags);
+        ASSERT_FALSE(HasFatalFailure());
+        write_low();
+        ASSERT_FALSE(HasFatalFailure());
+        print_memory("at the size limit, started:");
+        tags.front().tags.emplace_back("d1.extra");
+        prepare_tag_set(tags);
+        add_active(2, ID_B, yaml);
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        // The most locked at once: the kernel keeps no peak of VmLck.
+        std::uint64_t locked = 0;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), CHANGED) &&
+               std::chrono::steady_clock::now() < end) {
+            locked = std::max(locked, memory_kib("VmLck:"));
+        }
+        ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
+        print_memory("after the change:");
+        print_locked(locked);
+        // At the limit the file may not be read within the 500 ms, and then no
+        // line is held and the old configuration is freed first: the figure of
+        // both at once is the one of a run that held it.
+        std::cout << "scada-io held both configurations: "
+                  << (has(driver().err(),
+                          R"(MESSAGE_ID="io-generation-unread")")
+                          ? "no"
+                          : "yes")
+                  << "\n";
+        EXPECT_TRUE(stops());
+    }
 };
 
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
-    constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
-    start_outputs(yaml, tags);
+    measure_a_change(yaml, tags);
+}
+
+// The same with 4,001 outputs, near the most the simulator's state has lines
+// for: the fail-safe journal holds four records for each (#640, D-399), and
+// each output has its row, its tags and its record.
+TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - MORE_OUTPUTS, tags);
+    more_outputs(yaml, tags);
     ASSERT_FALSE(HasFatalFailure());
-    write_low();
-    ASSERT_FALSE(HasFatalFailure());
-    print_memory("at the size limit, started:");
-    tags.front().tags.emplace_back("d1.extra");
-    prepare_tag_set(tags);
-    add_active(2, ID_B, yaml);
-    ASSERT_FALSE(HasFatalFailure());
-    restart_tagd();
-    // The most locked at once: the kernel keeps no peak of VmLck.
-    std::uint64_t locked = 0;
-    const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
-    while (!has(driver().err(), CHANGED) &&
-           std::chrono::steady_clock::now() < end) {
-        locked = std::max(locked, memory_kib("VmLck:"));
-    }
-    ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
-    print_memory("after the change:");
-    print_locked(locked);
-    // At the limit the file may not be read within the 500 ms, and then no
-    // line is held and the old configuration is freed first: the figure of
-    // both at once is the one of a run that held it.
-    std::cout << "scada-io held both configurations: "
-              << (has(driver().err(), R"(MESSAGE_ID="io-generation-unread")")
-                      ? "no"
-                      : "yes")
-              << "\n";
-    EXPECT_TRUE(stops());
+    measure_a_change(yaml, tags);
 }
 
 #ifdef SCADA_IO_COUNTED

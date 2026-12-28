@@ -12,10 +12,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace scada::io {
 namespace {
@@ -297,6 +300,80 @@ TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
         << compiled.errors;
 }
 
+// The channels of CF-670's tests: both kinds that take `channel`.
+constexpr std::array<const char*, 2> ANALOG_CHANNELS = {
+    SIM, "backend: iio, device: adc0"};
+
+// Analog point `v` on `channel`, with `keys` added to its address.
+IoCompiled compile_analog(const char* channel, const std::string& keys) {
+    return compile_io(io_tree(
+        channel, "          - { name: v, address: { channel: in_voltage0" +
+                     keys + " } }\n"));
+}
+
+// Refused with `code` and `text` in its errors, and without `absent`.
+::testing::AssertionResult refused_with(const IoCompiled& compiled,
+                                        std::string_view code,
+                                        std::string_view text,
+                                        std::string_view absent = "CF-000") {
+    if (compiled.status.ok()) {
+        return ::testing::AssertionFailure() << "accepted";
+    }
+    const bool has = compiled.errors.find(code) != std::string::npos &&
+                     compiled.errors.find(text) != std::string::npos;
+    if (!has || compiled.errors.find(absent) != std::string::npos) {
+        return ::testing::AssertionFailure() << compiled.errors;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// CF-670 (B.2, D-405): `filter` and `clamp` of an analog input are applied
+// by neither backend yet, so a tree that sets one is refused rather than run
+// without it, on both channel kinds that take `channel`.
+TEST(IoDescribe, AFilterOrClampIsNotAppliedAndGivesCf670) {
+    constexpr std::string_view FILTER =
+        "v: filter is not applied in this version";
+    constexpr std::string_view CLAMP =
+        "v: clamp is not applied in this version";
+    // Each address's keys, and a text its errors hold.
+    const std::array<std::pair<const char*, std::string_view>, 6> cases = {{
+        {", filter: 1ms", FILTER},
+        {", filter: 60s", FILTER},
+        {", clamp: [0, 5]", CLAMP},
+        {", clamp: [-1, -1]", CLAMP},
+        {", filter: 1s, clamp: [0, 5]", FILTER},
+        {", filter: 1s, clamp: [0, 5]", CLAMP},
+    }};
+    for (const char* channel : ANALOG_CHANNELS) {
+        for (const auto& [keys, text] : cases) {
+            EXPECT_TRUE(
+                refused_with(compile_analog(channel, keys), "CF-670", text))
+                << channel << keys;
+        }
+    }
+}
+
+// `filter: 0ms`, the default, changes nothing and is accepted (D-405).
+TEST(IoDescribe, AFilterOfZeroIsAccepted) {
+    for (const char* channel : ANALOG_CHANNELS) {
+        SCOPED_TRACE(channel);
+        EXPECT_TRUE(compile_analog(channel, "").status.ok());
+        EXPECT_TRUE(compile_analog(channel, ", filter: 0ms").status.ok());
+    }
+}
+
+// A bad `filter` or `clamp` is CF-641 alone, without CF-670 (D-405).
+TEST(IoDescribe, ABadFilterOrClampIsCf641Alone) {
+    for (const char* channel : ANALOG_CHANNELS) {
+        for (const char* bad : {", filter: 61s", ", clamp: [5, 0]",
+                                ", clamp: [0]", ", clamp: x"}) {
+            EXPECT_TRUE(refused_with(compile_analog(channel, bad), "CF-641", "",
+                                     "CF-670"))
+                << channel << bad;
+        }
+    }
+}
+
 // CF-662 (B.2): two points on one line of a channel.
 TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
     const IoCompiled compiled = compile_io(io_tree(
@@ -357,8 +434,6 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
     EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
-// A gpio or iio channel is compiled and not run until its backend is
-// built (DI 11.3).
 // An output on a `gpio` channel (D-305, amended): the run-time compile
 // accepts it and marks the channel not run, so a tree active before an
 // upgrade still starts; the check mode's compile refuses it, once, at its
@@ -407,7 +482,10 @@ TEST(IoDescribe, AHelperChannelOutputIsCf671InTheCheckAndNotRunAtRunTime) {
                     .status.ok());
 }
 
-TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
+// A gpio channel with an output is compiled and not run until the gpio
+// outputs come (DI 11.3); an iio channel is compiled and run (107-h1,
+// D-403).
+TEST(IoDescribe, GpioAndIioChannelsAreCompiled) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
     ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
@@ -419,6 +497,7 @@ TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
         "backend: iio, device: adc0",
         "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(iio.status.ok()) << iio.errors;
+    EXPECT_TRUE(iio.config.channels.at(0).not_run.empty());
     const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
     ASSERT_NE(voltage, nullptr);
     EXPECT_FALSE(voltage->digital);

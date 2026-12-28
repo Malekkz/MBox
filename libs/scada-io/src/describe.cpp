@@ -66,8 +66,6 @@ constexpr std::string_view GPIO_NOT_RUN =
 constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
     "outputs on a helper thread (scan: helper) are not served in this build "
     "yet (#107)";
-constexpr std::string_view IIO_NOT_RUN =
-    "the iio backend is not in this build yet (#107)";
 
 // The keys each profile type takes besides `type` (B.3), and which of them
 // it requires.
@@ -512,9 +510,6 @@ void describe_channel(Describer& describer, NodeId item,
                        "channel " + channel.name +
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
-    } else if (*backend == Backend::IIO && channel.enabled &&
-               channel.not_run.empty()) {
-        channel.not_run = std::string(IIO_NOT_RUN);
     }
 #if !SCADA_IO_GPIO_V2
     if (*backend == Backend::GPIO && channel.enabled &&
@@ -660,6 +655,30 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
+// `filter` and `clamp` of an analog input: compiled, and applied by neither
+// backend's decode yet, so a tree that sets one would run without it.
+// Refused (CF-670, D-405) rather than accepted and ignored; `filter: 0ms`,
+// the default, changes nothing and stays accepted. A bad value is CF-641
+// alone (`read_analog`), so it gets no second code here.
+void refuse_not_applied(Describer& describer, NodeId address,
+                        const PointBinding& point, std::string_view name) {
+    if (point.digital) {
+        return;
+    }
+    if (const std::optional<NodeId> filter = describer.child(address, "filter");
+        filter && point.filter_ns != 0) {
+        describer.refuse(CF_NOT_APPLIED, *filter,
+                         "point " + std::string(name) +
+                             ": filter is not applied in this version");
+    }
+    if (const std::optional<NodeId> clamp = describer.child(address, "clamp");
+        clamp && point.clamp_min.has_value()) {
+        describer.refuse(CF_NOT_APPLIED, *clamp,
+                         "point " + std::string(name) +
+                             ": clamp is not applied in this version");
+    }
+}
+
 // One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
                     std::string_view channel_name, CompiledPoint& out) {
@@ -672,6 +691,7 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     if (!read_place(describer, *address, backend, *binding)) {
         return;
     }
+    refuse_not_applied(describer, *address, *binding, out.name);
     if (backend == Backend::GPIO && too_long_for_gpio(binding->line_name)) {
         describer.refuse(CF_NAME_TOO_LONG,
                          describer.child(*address, "line").value_or(*address),

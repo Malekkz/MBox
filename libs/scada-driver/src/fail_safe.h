@@ -161,10 +161,11 @@ enum class FailSafeEvent : std::uint8_t {
     LEVEL_UNKNOWN,  // the row's channel went away (GONE, 13.5): the level
                     // its write set is no longer known, so APPLIED went back
                     // to PENDING (the committee's rule 1 on #525; D-351)
-    REOPEN,  // the fail-safe action taken by the channel's reopen: the open
-             // requested the output at its safe value, which is the row's
-             // write, so PENDING went to APPLIED (the committee on #525,
-             // D-351)
+    REOPEN,         // the output's level was set by its channel's reopen, which
+                    // requested it at its safe value, whatever the row's state
+    // (#640, D-399). PENDING went to APPLIED where that value is
+    // the row's write (the committee on #525, D-351); else `from`
+    // and `to` are the row's state, unchanged
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -288,10 +289,13 @@ public:
     // that succeeded, 13.5; the committee on #525, D-351). A FAILED row
     // starts again as PENDING, its refusals reset and journalled, since the
     // device may be a new one. Then, when `opened_at_safe` (the open
-    // requested the output at its safe value, opens_at_safe) and the row's
-    // action is that safe value, the open was the row's write: PENDING goes
-    // to APPLIED with one REOPEN record, and nothing is sent again. A row
-    // that ends is left as it is.
+    // requested the output at its safe value, opens_at_safe), one REOPEN
+    // record says that the open set the level, whatever the row's state
+    // (#640, D-399). If the row is PENDING and its action is that safe
+    // value, the open was its write: it goes to APPLIED, and nothing is
+    // sent again. Every other row keeps its state: NONE claims nothing, a
+    // `release` is sent at the return, and a row that ends has its one
+    // write still.
     SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
                            bool opened_at_safe) noexcept;
 

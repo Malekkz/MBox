@@ -2,11 +2,11 @@
 
 The I/O HAL of `scada-io` (driver interface contract 13 and 14,
 configuration schemas contract annex B; #107, D-305, D-307, D-308,
-D-345, D-350). It is the
+D-345, D-350, D-403). It is the
 one place of the code that knows a backend; `libscada-driver` sees only
 `driver::Hal`.
 
-What it does (slices 107-b1, 107-b2 and 107-g):
+What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
 
 - `IoHal::describe_channels` compiles the `io` keys of every backend into
   `ChannelBinding` and `PointBinding` (`scada/io/binding.h`): `backend`,
@@ -25,6 +25,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
     kernel's field cannot hold (D-387). The backend still refuses one at
     open, for a tree validated before this code (D-345).
+  - CF-670: an analog input's `filter` other than `0ms`, or its `clamp`,
+    which neither backend applies yet (D-405); lifted when the decode
+    applies them (#107, 107-h3).
   - CF-671, in the check mode only: an output on a `gpio` or `iio`
     channel, or on a simulator channel with `scan: helper`, which no build
     serves yet (D-355); `scada-io`'s start runs such a channel as not run
@@ -129,8 +132,39 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     test checks it on the pipeline's kernels; an older kernel may not
     notice the removal, and the read then fails otherwise (FAILED) or
     keeps answering, so the chip is not found again without a restart.
-- An `iio` channel is compiled and checked, and marked as not run until its
-  backend is built (slice 107-h). Opening one is FAILED.
+- The `iio` backend, analog inputs only (slice 107-h1, D-403;
+  `src/iio_backend.cpp` over `scada/io/iio_sysfs.h`), through the system
+  file system's IIO bus (`/sys/bus/iio/devices`), one single value per read.
+  No kernel header is needed, so it is in every build.
+  - The device is found by its `name` attribute, never by its number
+    (`iio:deviceN`), so a device plugged back in under another number is
+    found again. Each point's `<channel>_raw` attribute is opened at the
+    open and held until the close, one descriptor per point; the points of
+    a disabled device are not opened (3.5).
+  - The open is ABSENT when the kernel has no IIO bus, no device has the
+    name, a point's channel is not on it, or the device goes away while
+    opening (ENOENT, ENODEV); FAILED when two devices have the name, a
+    device's name cannot be read and none matched, a channel has only
+    `_input` ("channel {c} has no `_raw` (only `_input`); not supported":
+    a processed value would be scaled twice), a channel name is not an
+    attribute name (only letters, digits, `_` and `-`, so no configuration text
+    reaches another file), and for EACCES or any other error. One WARNING
+    record, "iio channel not opened" (MESSAGE_ID
+    `io-iio-channel-not-opened`), with CHANNEL, REASON and, when it
+    concerns one, POINTS; once per change of the reason, not at every
+    retry.
+  - Every `iio` channel is read on a helper thread (DI 13.1), with a call
+    bound of 1 s (`IIO_CALL_BOUND_NS`), fixed: a site whose converter is
+    slower needs a per-channel key, ruled when one appears.
+  - The read of the cycle is one `pread` at offset 0 per point, which makes
+    the driver take a new value, and allocates nothing. The sample is the
+    converter's integer as a binary64; `scale` (CS 4.7) does the rest. A
+    text that is not an integer of at most 2^53 in magnitude is that
+    point's DEVICE_INVALID (`iio::parse_raw`, fuzzed by `io_iio_raw_fuzz`).
+    A read interrupted by a signal is made once more. ENODEV is GONE (the
+    device went away), any other error FAILED, both with no sample. On a
+    helper, GONE is a failed call until 107-f2 (DI 13.5).
+  - `filter` and `clamp` are compiled and not applied yet (107-h3).
 
 Not in this library: the `scada-io` and `scada-io-safe` programs
 (`services/`), which are thin mains over it, and their unit. Neither is installed before slice 107-e2 (D-305, the install gate);
@@ -161,7 +195,16 @@ against the contract and the sources (#107).
   reset, durations below, equal to and above the scan period, a re-time
   while a change is pending.
 - `hal_test.cpp`: the simulator's open, reads, debounced inputs and
-  writes; FAILED for a backend not built.
+  writes; FAILED for a backend not built (`gpio` without version 2).
+- `iio_backend_test.cpp`: the `iio` backend on a directory laid out as the
+  IIO bus's (`iio::SysfsTree`), with errors a real bus gives added by a
+  wrapper: the device found by its name, each refused open with its
+  outcome and one record, no descriptor left open, the reads, a value that
+  is not one, GONE, FAILED and EINTR, the placement; `parse_raw`'s
+  accepted and refused texts.
+- `iio_alloc_test.cpp` (`scada-io-iio-alloc-test`, not in the sanitizer
+  builds): 10,000 reads of an `iio` channel allocate nothing, with failed,
+  interrupted and invalid reads among them.
 - `gpio_backend_test.cpp`: the `gpio` backend on a made-up kernel
   (`gpio_fake_kernel.h`; no test machine has a GPIO chip): the chip found by
   its label, each line's settings in its request, the split into requests,
@@ -194,5 +237,6 @@ against the contract and the sources (#107).
 The fuzz targets (`fuzz/`): `io_describe_fuzz` runs the compile over
 expanded files, with the corpus's `io.json` files as seeds;
 `io_sim_command_fuzz` runs the tool's command parser; `io_sim_header_fuzz`
-runs the state header's check. Build it with the `fuzz`
+runs the state header's check; `io_iio_raw_fuzz` runs the parse of an IIO
+`_raw` value. Build it with the `fuzz`
 preset (see the top-level `README.md`, "Testing").
