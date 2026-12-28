@@ -8,9 +8,9 @@
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
-// CF-670, CF-671 (in the check mode only), and the framework's CF-641 and
-// CF-642 for a key's value and a missing key (DI 17.1). The calls of the cycle
-// serve `backend: simulator` channels: from the shared state that
+// CF-670, CF-671 (in the check mode only), CF-672, and the framework's CF-641
+// and CF-642 for a key's value and a missing key (DI 17.1). The calls of the
+// cycle serve `backend: simulator` channels: from the shared state that
 // `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
 // without the variable, from the lines' private memory. A `gpio` channel's
 // inputs are read through the GPIO character device (107-g), an `iio`
@@ -70,6 +70,11 @@ inline constexpr std::uint16_t CF_NOT_APPLIED = 670;
 // that such a tree is not committed; a run-time compile marks the channel not
 // run (D-305).
 inline constexpr std::uint16_t CF_OUTPUT_NOT_SERVED = 671;
+// `invert: true` on a point of a scada-io channel, input or output: a
+// line's inversion is `active_low`, which the kernel applies to reads,
+// writes, `at_start` and the stop step alike; two inversions on one line
+// could cancel each other unseen (#664, D-363 amended).
+inline constexpr std::uint16_t CF_INVERT_ON_IO_LINE = 672;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
 // included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the

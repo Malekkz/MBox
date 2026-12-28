@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.58 |
+| Contract version | 0.59 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -787,7 +787,7 @@ The keys of the common part. Keys that apply only to some kinds are marked.
 | `storage` | `volatile`, `nvm` | required for `rw` and `wo` (CF-619) | `nvm`: a write goes to the device's non-volatile memory, whose write count is limited. There is no default, because devices rarely say which of their registers go to flash, and a wrong `volatile` lets a program wear it out |
 | `write_limits` | `{ min_interval, max_per_day }` | none; for `nvm`, `{ min_interval: 1h, max_per_day: 10 }` | Writes beyond them are refused by the driver framework, whatever their source; a write counts when its first byte is sent. `max_per_day` is 0 to 100,000; a larger value is CF-204 (0.30) |
 | `dangerous` | bool | `false` | Writing it has effects beyond the point (a reset that acts for every master, a factory reset, a test function). Section 7.2 |
-| `invert` | bool | `false` | For a BOOL point: the device's 1 is `false`. Applied on read and on write. Not with an explicit write encoding (A.5): an output whose target has both is CF-646 at stage 7 (0.31) |
+| `invert` | bool | `false` | For a BOOL point: the device's 1 is `false`. Applied on read and on write. Not with an explicit write encoding (A.5): an output whose target has both is CF-646 at stage 7 (0.31). Not on a point of a scada-io channel (annex B): `invert: true` there is CF-672, and the line's inversion is `active_low` (B.2; 0.59) |
 | `poll_group` | poll group reference | `normal` | |
 | `max_age` | duration, `10ms` to `1d` | 3 times the poll group period | Beyond it the tag gets STALE (reference 6.2). For reported points the meaning is that of the driver interface contract. A point is COMM_FAIL only once its unit has been asked and has not answered; on a line or connection shared by many units that can take a long time after a common failure (driver interface 6.2 and 7.3: about `E` x `timeout` for `E` units, 102 s for 100 units with the defaults), so set it on every point that matters, with a `timeout` near the line's real latency and fewer units per line or connection (D-138, D-290) |
 | `update_period` | duration | none | How often the device itself refreshes the value; for validation only (CF-611) |
@@ -3940,7 +3940,9 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     mode, and the same tree at `scada-io`'s start
     runs that channel as not run beside a simulator channel that runs
     (0.57); an analog input's `filter` other than `0ms`, or its
-    `clamp`, gives CF-670, and `filter: 0ms` none (0.58); a line, chip or
+    `clamp`, gives CF-670, and `filter: 0ms` none (0.58); `invert: true` on
+    an input or an output line gives CF-672, `active_low` and `invert:
+    false` none (0.59); a line, chip or
     IIO channel that is not present gives no
     validation code (the check mode opens nothing, test 22); the stop step's set (outputs with `on_shutdown` `safe` or
     `release`) read from an expanded file. The behaviour (control loss,
@@ -4254,6 +4256,7 @@ the reference finds it.
 | 0.56 | 2026-12-27 | Ruled by the committee under the product owner's delegation (#136 batch 2, c28.12 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365), with the SCADA reviewer's ruling on the range, the keys and whole cycles (#591, D-397). 5.6 and 10.5 CF-524: the window of `moving_avg`, `rate` and `totalise` in an alarm's `expr` and `suppress_when` is 1 s to 1 d inclusive, `{function}: the window of an alarm must be 1s to 1d`; interlocks and virtual tags keep the task-cycle rule. An alarm type's `per` (`rate_of_change`) is the unit of the rate, not a window, and is not covered; nor are `on_delay` and `off_delay`. 5.6 adds a requirement: a window that is not a whole number of cycles is applied as the next whole multiple of the evaluator's period, never shorter than written. **Migration:** an alarm expression with a window below 1 s or above 1 d, accepted before, is refused; write a window from 1 s to 1 d. |
 | 0.57 | 2026-12-28 | Ruled by the committee on 107-e2's Q5 (SCADA; #107, D-305 amended). B.5 gains **CF-671**, an output whose target is a line of a `gpio` or `iio` channel or of a simulator channel with `scan: helper` (D-355), `channel {name}: output {output}: {reason}`, the reason naming which. It is given by the `io` `configure` in the check mode only (stage 7), at the output's target line, so that such a tree is not committed; test 20 names it. `scada-io`'s own compile does not refuse it: a tree that was active before runs that channel as not run (driver interface contract 11.3), with `driver-channel-not-run` and `io-outputs-not-served` at ERROR, and every other channel runs, where until now `scada-io` refused to start. **Migration:** a stored tree with such an output passes the check after an upgrade (stages 1 to 6) and is refused by the next commit (CF-671); `scada-io` started on it runs every other channel and leaves that channel's lines undriven, at the hardware's level, as before. No released build has run `scada-io` with such an output. **Action:** remove each output on a `gpio` or `iio` channel or on a channel with `scan: helper`, or move it to a simulator channel on the scan thread, and commit the tree. No other key, default or `config_hash` changes. |
 | 0.58 | 2026-12-28 | A defect fix (#107, D-405, the SCADA reviewer's ruling of 2026-12-27): B.2 `filter` and `clamp` of an analog input were accepted and compiled, but neither backend applies them, so a point ran unfiltered and unclamped with no sign of it. B.5 gains **CF-670**, `point {name}: {filter\|clamp} is not applied in this version`, given by the `io` `configure` at stage 7 as CF-662 to CF-669 are (D-123), for a `filter` other than `0ms` (the default, which changes nothing) and for any `clamp`; test 20 names it. A bad value of either stays CF-641 alone. The code is lifted when the decode applies both keys (#107, 107-h3). **Migration:** a tree that sets either key goes from accepted to refused: a stored one is accepted by the check after an upgrade (stages 1 to 6, D-271), and is refused by `scada-io`'s load, by the stop step's compile and by the next commit. Nothing changes at run time for a tree that ran before, since the keys were never applied. **Action:** remove `filter` (or write `0ms`) and `clamp` from each such point and commit the tree. No other key, default or `config_hash` changes. |
+| 0.59 | 2026-12-28 | Ruled by the committee (SCADA) on #664. **Review by a person: fail-safe output behaviour.** 4.7 said `invert` is applied on read and on write; on a point of an `io` channel it was accepted, and the output's write ignored it (DI 13.5 compiles high for `on` and low for `off`, and the safe level by the same rule), so an output with `invert: true` would be driven at the opposite of the level its safe state means. B.2 and B.5 gain **CF-672**, `{point}: invert is not used on scada-io lines; use active_low`, given by the `io` `configure` at stage 7 as CF-662 to CF-671 are (D-123), for `invert: true` on any point of an `io` channel, input or output, or on one of its `bits` (5.4); `invert: false`, the default, is accepted. A line's inversion is `active_low`, which the kernel applies to reads, writes, `at_start` and the stop step alike. A frame protocol's `invert` is unchanged (4.7, CF-646). B.3: the simulator applies `active_low` on reads and writes, `at_start` and the stop step included, as on gpio. Test 20 names it. D-363 is amended. **Migration:** a tree with `invert: true` on an `io` point goes from accepted to refused: a stored one is accepted by the check after an upgrade (stages 1 to 6, D-271), and refused by `scada-io`'s load, by the stop step's compile and by the next commit. Only the simulator served outputs before this version, so no hardware line was driven inverted. **Action:** replace `invert: true` with `active_low: true` in the point's `address`, and commit the tree. This keeps what an input reads: the framework applied `invert` on read (4.7), and `active_low` now inverts on every backend. On the simulator, `active_low` now inverts as on gpio (B.3); a simulator tree that set it before, where it had no effect, now reads and drives the opposite level. No other key, default or `config_hash` changes. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4493,6 +4496,16 @@ interface contract 11.3).
 | `filter` | duration, `0ms` to `60s` | `0ms` | First-order filter time constant of an analog input (reference 6.5). Not applied in this version: any value but `0ms` is refused (CF-670, 0.58) |
 | `clamp` | `[min, max]` | none | Clamping of an analog value after scaling (reference 6.5). Not applied in this version: refused (CF-670, 0.58) |
 
+**No `invert` on a line** (0.59, #664). A point of an `io` channel does
+not take `invert: true` (4.7), input or output, nor does one of its `bits`
+(5.4): CF-672, at the key. A line's inversion
+is `active_low`, which the kernel applies to reads, to writes, to the level
+an output is requested at (`at_start`) and to the stop step's writes (B.4),
+so that the stored safe state is the level on the wire. `invert` beside
+`active_low` would be a second inversion, and the two would cancel each
+other unseen. `invert: false`, the default, changes nothing and is
+accepted.
+
 **One line, one point.** No two points use one line (CF-662), so an input
 cannot read back an output's own line. An output whose state must be
 read back (`feedback`, 7.2) names a separate feedback line, wired on the
@@ -4525,7 +4538,12 @@ contracts.
 (`constant`, `ramp`, `sine`, `square`, `random`, with their parameters), so
 that every other component can be tested without hardware (reference 6.5).
 A simulator point with `line` is a digital line, `direction` required as
-for `gpio`; one with `channel` is an analog input, as for `iio`.
+for `gpio`; one with `channel` is an analog input, as for `iio`. A digital
+line's `active_low` inverts its level as the kernel does on a `gpio` line
+(0.59, #664): an input reads the inverse of its profile's or the tool's
+level; an output's writes, its `at_start` level and the stop step's writes
+put the inverse of the ordered level on the line, and that is the level
+the shared state reports.
 
 A `profile` gives an input's raw value as a function of the time `t`
 since its channel's latest open (CLOCK_MONOTONIC; `t` starts again at 0
@@ -4629,9 +4647,10 @@ keys, besides `type`, which is required (0.26, #107):
 | CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes (0.45) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
 | CF-670 | An analog input's `filter` other than `0ms`, or its `clamp` (B.2): neither backend applies them yet, so the point would run unfiltered and unclamped. A bad value of either is CF-641 alone (0.58, D-405) | `point {name}: {filter\|clamp} is not applied in this version` |
 | CF-671 | An output (section 7) whose target is a line of a `gpio` channel, of an `iio` one, or of a simulator channel with `scan: helper` (driver interface contract 13.1; D-355): no build serves those outputs yet, so the line would have no writer and no stop step. Given by the check mode (stage 7) only, at the output's target line; `scada-io`'s own compile runs such a channel of a tree that was active before as not run (driver interface contract 11.3; D-305) (0.57) | `channel {name}: output {output}: {reason}`, the reason `a gpio channel serves no outputs yet`, `an iio channel serves no outputs yet` or `outputs on a helper channel are not served by this build (D-355)` |
+| CF-672 | `invert: true` on a point of an `io` channel, input or output, or on one of its `bits` (4.7, 5.4, B.2): a line's inversion is `active_low` (0.59, #664) | `{point}: invert is not used on scada-io lines; use active_low` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
-again. 663 to 671 are new numbers. Every code of this table is given by the `io` `configure` at
+again. 663 to 672 are new numbers. Every code of this table is given by the `io` `configure` at
 stage 7, through the check mode (13.1), as CF-662 and CW-660 are
 (D-123).
 

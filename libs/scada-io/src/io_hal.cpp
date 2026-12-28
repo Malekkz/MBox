@@ -143,6 +143,15 @@ SCADA_RT HalStatus before_call(const SimulatorChannel& lines, sim::Call call,
     return HalStatus::OK;
 }
 
+// The level on the wire of a digital line for the point's `level`: its
+// inverse where the line is `active_low`, as the kernel inverts a gpio
+// line on reads and writes alike (#664). An analog point is not inverted.
+SCADA_RT bool on_wire(const PointBinding* binding, bool level) noexcept {
+    return binding != nullptr && binding->digital && binding->active_low
+               ? !level
+               : level;
+}
+
 // The level an output's `safe_state` writes on a line: ON is high, OFF
 // low, a VALUE its low bit.
 bool safe_level(const driver::OrderChoice& choice) noexcept {
@@ -215,7 +224,8 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
         }
         // The pattern: a list's fixed value and every fail-safe value carry
         // nothing else (8.4, `fail_safe_raw`).
-        const bool level = (write.value.pattern & 1U) != 0;
+        // The level on the wire: an `active_low` line inverted (#664).
+        const bool level = on_wire(line, (write.value.pattern & 1U) != 0);
         if (lines->shared != nullptr) {
             bool refused = false;
             const std::uint32_t shared = shared_line(*lines, write.point);
@@ -234,12 +244,14 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's level for an open of `kind` (D-355, D-351): its safe
+// The output's level on the wire for an open of `kind` (D-355, D-351): its
+// safe
 // level where driver::opens_at_safe says so (START: `at_start: safe`;
 // REOPEN: any safe value), the level given for LEVEL at START only (a
 // reopen after a GONE replays nothing), or empty for hold, an output that
 // is not one line of the channel, or one of a disabled device, to which
-// nothing is sent (3.5); `index` is set to its point.
+// nothing is sent (3.5); `index` is set to its point. An `active_low`
+// line's level is inverted, its safe state's meaning kept (#664).
 std::optional<bool> level_at_start(const CompiledDevice& device,
                                    const CompiledOutput& output,
                                    driver::OpenKind kind, std::size_t first,
@@ -250,13 +262,14 @@ std::optional<bool> level_at_start(const CompiledDevice& device,
         index >= points || !output.held.empty()) {
         return std::nullopt;
     }
+    const PointBinding* line = point_binding(device.points[output.point]);
     const std::optional<driver::OrderChoice>& safe = output.fail_safe.safe;
     if (safe.has_value() && driver::opens_at_safe(output, kind)) {
-        return safe_level(*safe);
+        return on_wire(line, safe_level(*safe));
     }
     if (kind == driver::OpenKind::START &&
         output.fail_safe.at_start == driver::AtStart::LEVEL) {
-        return (output.fail_safe.start_level.pattern & 1U) != 0;
+        return on_wire(line, (output.fail_safe.start_level.pattern & 1U) != 0);
     }
     return std::nullopt;
 }
@@ -845,7 +858,9 @@ SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
                     : std::nullopt;
             const double value =
                 set.value_or(profile_value(binding->profile, elapsed));
-            bool level = value != 0;
+            // The line's level as read, inverted where it is `active_low`,
+            // as the kernel does for a gpio line (#664).
+            bool level = on_wire(binding, value != 0);
             if (binding->digital && this_point < lines->debounce.size()) {
                 level = lines->debounce[this_point].apply(level, now_ns);
             }
