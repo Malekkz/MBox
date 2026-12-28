@@ -595,7 +595,8 @@ if(NOT SCADA_SANITIZER)
 endif()
 # The tests' assumption of realtime (D-410) is scada-drv-scan-test's alone:
 # no production program carries the option's name.
-foreach(program IN ITEMS scada-io scada-drv-modbus scada-drv-scan-test)
+foreach(program IN ITEMS scada-io scada-io-safe scada-drv-modbus
+    scada-drv-scan-test)
   set(present OFF)
   if(program STREQUAL "scada-drv-scan-test")
     set(present ON)

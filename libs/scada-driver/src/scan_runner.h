@@ -454,11 +454,10 @@ private:
     void log_demotions(std::int64_t now) noexcept;
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
-    // Logs `io-slow-calls` (DI 11.3, 13.1; D-410) for the slow calls of each
-    // channel whose slow-call rule is not armed (the normal scheduler, or an
-    // explicit `every_cycle`), limited as `io-helper-stalled` is: counted
-    // and alarmed, never moved. An armed channel's slow calls are 13.1's
-    // window's, and no record.
+    // Logs `io-slow-calls` (DI 11.3, 13.1; D-410) for each channel's slow
+    // calls on the scan thread, its rule armed or not, limited as
+    // `io-helper-stalled` is, with the slowest of them (MAX_US). A helper's
+    // calls are not the scan thread's, and have no such record.
     void log_slow_calls(std::int64_t now) noexcept;
     bool log_slow_call(const StallLog::Record& record) noexcept;
     // Logs `io-sample-kind` once for each device whose scan has seen a
@@ -523,12 +522,9 @@ private:
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // `io-slow-calls`' limit, the same as the stalls' (D-410); per channel,
-    // the slow calls last seen, those of them not armed, and the scan's
-    // cycles at the channel's last record (its CYCLES).
+    // the scan's cycles at the channel's last record (its CYCLES).
     std::optional<StallLog> slow_;
     std::vector<StallLog::Record> slow_records_;
-    std::vector<std::uint64_t> slow_seen_;
-    std::vector<std::uint64_t> slow_unarmed_;
     std::vector<std::uint64_t> slow_logged_cycles_;
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
