@@ -3346,7 +3346,9 @@ std::string output_address(std::string_view address) {
     return yaml;
 }
 
-// p6. A setting of the kept output's own line (D-404's RECONFIGURE): it is
+// p6. A setting of the kept output's own line that does not change what its
+// level means (D-404's RECONFIGURE; an output's `bias` is REPLACE since the
+// review of PR 655, so its `debounce`, which a digital line takes): it is
 // changed in place at its level, never released or written, and logged.
 TEST_F(IoOutputChange, AReconfiguredOutputIsNotMovedAndIsLogged) {
     start_outputs();
@@ -3356,7 +3358,7 @@ TEST_F(IoOutputChange, AReconfiguredOutputIsNotMovedAndIsLogged) {
     prepare_tag_set({more_tags()});
     add_active(2, ID_B,
                output_address("line: 4, direction: output, at_start: hold, "
-                              "bias: pull_up"));
+                              "debounce: 20ms"));
     ASSERT_FALSE(HasFatalFailure());
     restart_tagd();
     ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();

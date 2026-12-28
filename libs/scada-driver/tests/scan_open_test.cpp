@@ -2272,4 +2272,35 @@ TEST(ScanAtStart, AHeldOutputIsGivenNoLevel) {
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
+// A state handed over from the previous generation (D-404): no open, and
+// the HANDED take-over writes nothing and journals nothing. The lamp's
+// target keeps its value, quality and flags exactly (SCADA's ruling on
+// 107-d2c): BAD with COMM_FAIL, as after a write of unknown result, is not
+// made better (nor UNCERTAIN) by the hand-over.
+TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    const std::uint32_t opens = lines_hal_.opens;
+    detail::OutputSeed seed;
+    seed.state.value = bool_value(true);
+    seed.state.quality = tag::Quality::BAD;
+    seed.state.flags = SCADA_FLAG_COMM_FAIL;
+    constexpr std::int64_t SOURCE_TIME_NS = 1'234;
+    seed.state.source_time_ns = SOURCE_TIME_NS;
+    opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+    opener_->adopt_handed(0, std::move(state));
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::HANDED);
+    EXPECT_EQ(lines_hal_.opens, opens);  // no open_channel for HANDED
+    engine_->scan();
+    const RecordingTags::Written lamp = tags_.point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::COMM_FAIL));
+    EXPECT_FALSE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
 }  // namespace scada::driver

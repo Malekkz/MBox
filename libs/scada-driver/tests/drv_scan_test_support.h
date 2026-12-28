@@ -91,9 +91,6 @@ struct ScanTestOptions {
     // takes it, so the device goes away while its lines are held, whatever
     // the timing (#636).
     bool gone_at_held_write = false;
-    // `--fail-level-opens K`: the next K opens of a channel with an output
-    // at `AtStart::LEVEL` answer FAILED, at START, where LEVEL is used (#636).
-    std::uint32_t fail_level_opens = 0;
     // `--helper`: the test HAL places its channel on a helper thread
     // (13.1, 13.5 `placement`; D-359).
     bool helper = false;
@@ -213,7 +210,6 @@ private:
     mutable std::atomic<std::uint64_t> reopen_attempts_{0};
     mutable std::atomic<std::uint64_t> level_attempts_{0};
     mutable std::atomic<std::uint64_t> reconfigures_{0};
-    mutable std::atomic<std::uint32_t> fail_level_left_;
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;
     // The thread that made the HAL, `main`'s: the one that holds the lines
