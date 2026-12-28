@@ -44,7 +44,6 @@ namespace scada::io {
 
 namespace {
 
-using detail::level_at_start;
 using driver::CompiledChannel;
 using driver::CompiledDevice;
 using driver::CompiledOutput;
@@ -234,6 +233,23 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
+// The output's level on the wire for an open of `kind`: the rule every
+// backend shares (`detail::level_at_start`), inverted where the line is
+// `active_low`, its safe state's meaning kept (#664). The kernel does that for
+// a `gpio` line, so its backend takes the rule's level as it is.
+std::optional<bool> wire_at_start(const CompiledDevice& device,
+                                  const CompiledOutput& output,
+                                  driver::OpenKind kind, std::size_t first,
+                                  std::size_t points,
+                                  std::size_t& index) noexcept {
+    const std::optional<bool> level =
+        detail::level_at_start(device, output, kind, first, points, index);
+    return level.has_value()
+               ? std::optional(on_wire(
+                     point_binding(device.points[output.point]), *level))
+               : std::nullopt;
+}
+
 // In the shared state, each `safe` output whose line the tool set to
 // refuse: the attempt is reported, refused, and nothing is stored. True if
 // there was one: the open then fails (DI 13.5: the safe level is part of
@@ -246,7 +262,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
@@ -280,7 +296,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             if (!level) {
                 continue;
@@ -341,8 +357,8 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
             const std::optional<bool> level =
-                level_at_start(device, output, driver::OpenKind::START, first,
-                               lines.levels.size(), index);
+                wire_at_start(device, output, driver::OpenKind::START, first,
+                              lines.levels.size(), index);
             if (!level || index >= changes.size() ||
                 changes[index].kind != driver::LineChangeKind::REPLACE) {
                 continue;

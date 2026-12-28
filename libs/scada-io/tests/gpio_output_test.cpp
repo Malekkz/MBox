@@ -13,6 +13,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "simulator.h"
 
 #include <gtest/gtest.h>
 #include <linux/gpio.h>
@@ -144,6 +145,49 @@ TEST(GpioOutputOpen, ActiveLowTurnsTheLevel) {
     EXPECT_TRUE(board.line(1).driven);
     EXPECT_EQ(board.write({{1, true}}).status, HalStatus::OK);
     EXPECT_FALSE(board.line(1).driven);
+}
+
+// The same `active_low` output, `safe_state: off`, on both backends: each
+// drives the line to the level that is off, high, at the open and by a
+// fail-safe write. The rule of the level is shared (`level_at_start`); the
+// simulator inverts it itself and the kernel does for `gpio`, so that an
+// inversion in the shared rule would switch one of them on (#664, D-411).
+class ActiveLowOnBoth : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_TRUE(board_.compiled.status.ok()) << board_.compiled.errors;
+        ASSERT_TRUE(simulated_.compiled.status.ok())
+            << simulated_.compiled.errors;
+        ASSERT_EQ(board_.open(), HalStatus::OK);
+        ASSERT_EQ(simulated_.open(), HalStatus::OK);
+    }
+    void write_safe(bool high) {
+        const std::array<HalWrite, 1> writes{
+            HalWrite{.point = 1, .value = driver::raw_bool(high)}};
+        std::array<HalWriteResult, 1> results{};
+        ASSERT_EQ(simulated_.hal->set_safe_state(
+                      simulated_.channel(), *simulated_.state, writes, results),
+                  HalStatus::OK);
+        ASSERT_EQ(board_.write({{1, high}}, true).status, HalStatus::OK);
+    }
+    void expect_wire(bool high) const {
+        EXPECT_EQ(board_.line(1).driven, high);
+        EXPECT_EQ(detail::simulator_level(*simulated_.state, 1), high);
+    }
+
+private:
+    std::string lamp_ = output("lamp", "1", "safe", ", active_low: true");
+    std::string off_ = drives("lamp", "off");
+    Board board_{lamp_, off_};
+    Fixture simulated_{input("button", "0") + lamp_, "backend: simulator",
+                       off_};
+};
+TEST_F(ActiveLowOnBoth, OffIsTheSameLevelOnTheWire) {
+    expect_wire(true);
+    write_safe(true);
+    expect_wire(false);
+    write_safe(false);
+    expect_wire(true);
 }
 
 // `hold`: the line as it is found, then an output at that same level, never
