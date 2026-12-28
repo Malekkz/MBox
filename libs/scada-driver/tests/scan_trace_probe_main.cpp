@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -93,6 +94,7 @@ public:
 // systems review of PR 332). With `read_wake` false it never reads the
 // eventfd, so a counter filled before the run stays full and every wake
 // of the scan thread meets EAGAIN. Returns how many outcomes it read.
+std::map<std::pair<int, int>, std::uint64_t> breakdown;  // DIAG #669
 std::uint64_t command(OrderLink& link, int wake, bool read_wake,
                       std::uint32_t point, const SystemClock& clock,
                       const std::atomic<bool>& done) {
@@ -107,6 +109,7 @@ std::uint64_t command(OrderLink& link, int wake, bool read_wake,
         }
         while (link.take_outcome(outcome)) {
             ++answered;
+            ++breakdown[{outcome.status, outcome.reason}];
         }
         while (link.in_flight() < link.capacity()) {
             Order order{};
@@ -129,6 +132,7 @@ std::uint64_t command(OrderLink& link, int wake, bool read_wake,
     // The scan thread has stopped: what its last cycle posted is all there.
     while (link.take_outcome(outcome)) {
         ++answered;
+        ++breakdown[{outcome.status, outcome.reason}];
     }
     return answered;
 }
@@ -228,7 +232,13 @@ int main(int argc, char** argv) {
         " answered=" + std::to_string(answered) +
         " written=" + std::to_string(counts.orders_written) +
         " order_fd=" + std::to_string(link.order_wake()) +
-        " command_fd=" + std::to_string(link.command_wake()) + "\n";
-    (void)std::fputs(line.c_str(), stdout);
+        " command_fd=" + std::to_string(link.command_wake());
+    std::string diag = " diag=";
+    for (const auto& [key, n] : breakdown) {
+        diag += std::to_string(key.first) + ":" + std::to_string(key.second) +
+                "=" + std::to_string(n) + ",";
+    }
+    const std::string full_line = line + diag + "\n";
+    (void)std::fputs(full_line.c_str(), stdout);
     return worker.progress() == CYCLES ? 0 : 1;
 }
