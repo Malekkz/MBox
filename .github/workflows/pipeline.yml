@@ -210,7 +210,8 @@ jobs:
         run: bash scripts/probe-gpio-sim.sh
       # Whether the runner's kernel has the IIO dummy driver, for the iio
       # backend's process test (#107, box 2): read only, loads nothing and
-      # never fails the job. Loading it is the owner's decision.
+      # never fails the job. The step `Load iio_dummy` below loads it, on the
+      # owner's approval (D-403).
       - name: Probe for the IIO dummy driver (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-iio-dummy.sh
@@ -358,7 +359,8 @@ jobs:
         run: bash scripts/probe-gpio-sim.sh
       # Whether the runner's kernel has the IIO dummy driver, for the iio
       # backend's process test (#107, box 2): read only, loads nothing and
-      # never fails the job. Loading it is the owner's decision.
+      # never fails the job. The step `Load iio_dummy` below loads it, on the
+      # owner's approval (D-403).
       - name: Probe for the IIO dummy driver (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-iio-dummy.sh
