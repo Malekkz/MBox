@@ -87,17 +87,23 @@ protected:
         return std::move(made.config);
     }
 
+    // Who ends the outputs that `next` does not serve: the driver's scan,
+    // before the lines are held (D-404's step 1), or nobody yet.
+    enum class Ended : std::uint8_t { BY_THE_SCAN, NOT_YET };
+
     // The channels of `old` open, every line high, and held as the driver
-    // holds them for `next`: the outputs that end have ended, by `gone`.
-    void hold(const Unit& old, const Unit& next) {
+    // holds them for `next`: without the outputs that `ended` says ended.
+    void hold(const Unit& old, const Unit& next,
+              Ended ended = Ended::BY_THE_SCAN) {
         auto left = std::make_unique<CompiledConfig>(compiled(old));
         next_ = compiled(next);
         std::vector<LineHandOver> handovers;
         const std::vector<OutputAt> gone =
             detail::gone_lines(*left, next_, hal_, handovers);
         std::vector<OutputAt> staying = detail::served_outputs(*left);
-        std::erase_if(staying, [&gone](const OutputAt& place) {
-            return std::ranges::find(gone, place) != gone.end();
+        std::erase_if(staying, [&gone, ended](const OutputAt& place) {
+            return ended == Ended::BY_THE_SCAN &&
+                   std::ranges::find(gone, place) != gone.end();
         });
         kept_ = std::make_unique<KeptLines>(hal_, clock_, nullptr);
         kept_->plan(*left, staying);
@@ -284,6 +290,53 @@ TEST_F(HandOverOrderTest, AFailedRequestIsClosedWithEveryLineItHolds) {
     EXPECT_EQ(line(6).releases, 2U);  // by c1, then by the close
     EXPECT_EQ(line(8).releases, 0U);  // never requested
     expect_held({5}, 0);
+}
+
+// One end write for each output removed, never two (SCADA's review of PR
+// 671). Those the scan ended already are written no more here: line 6, which
+// c1 gives to c2, and line 8, of a channel that is gone. `last_safe_call`
+// is the number of the last `set_safe_state` made, 0 for none.
+TEST_F(HandOverOrderTest, AnOutputTheScanEndedIsNotWrittenAgain) {
+    hold({{"c1", {5, 6}}, {"c2", {7}}, {"c3", {8}}},
+         {{"c1", {5}}, {"c2", {7, 6}}});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(hand_over(), 0U);
+    EXPECT_EQ(handed(), (std::vector<std::string>{"c1", "c2"}));
+    EXPECT_EQ(lines_.last_safe_call, 0U);
+}
+
+// One not ended yet is written here, once, before its channel is closed,
+// and no more by the close and the end of the hand-over that follow.
+TEST_F(HandOverOrderTest, AnOutputNotEndedYetIsWrittenOnce) {
+    hold({{"c1", {5}}, {"c2", {7, 8}}}, {{"c1", {5}}}, Ended::NOT_YET);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(hand_over(), 0U);
+    EXPECT_EQ(lines_.handover_calls,
+              (Calls{"release c1", "close c2", "request c1"}));
+    EXPECT_EQ(line(7).safe_writes, 1U);
+    EXPECT_EQ(line(8).safe_writes, 1U);
+    EXPECT_FALSE(line(7).level || line(8).level);  // their `on_shutdown`
+    EXPECT_EQ(line(5).safe_writes, 0U);
+    EXPECT_LT(lines_.last_safe_call, lines_.last_close_call);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+}
+
+// The line of a channel that is gone, taken by one that stays (the C++
+// review of PR 671): its `on_shutdown`, then the close that frees it, then
+// the request.
+TEST_F(HandOverOrderTest, ALineOfARemovedChannelEndsBeforeItIsTaken) {
+    hold({{"c1", {5}}, {"c2", {7}}}, {{"c1", {5, 7}}}, Ended::NOT_YET);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(hand_over(), 0U);
+    EXPECT_EQ(handed(), std::vector<std::string>{"c1"});
+    EXPECT_EQ(line(7).safe_writes, 1U);
+    EXPECT_LT(lines_.last_safe_call, lines_.last_close_call);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.handover_calls,
+              (Calls{"release c1", "close c2", "request c1"}));
+    EXPECT_FALSE(line(7).level);
+    expect_held({5}, 0);
+    expect_held({7}, 1);
 }
 
 // A hand-over that ends between its halves leaves nothing held: one close
