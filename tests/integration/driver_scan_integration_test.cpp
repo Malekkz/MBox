@@ -2355,10 +2355,18 @@ protected:
     // A READ_NOW of `tag` is answered OK once its channel is open: until
     // then the driver, which takes requests before the first open ends,
     // answers REJECTED COMM_FAIL (DI 8.2 check 11, D-335), and nothing else.
-    ::testing::AssertionResult reads_now_once_open(const std::string& tag) {
+    // `sent`, if given, is set to how many READ_NOWs were answered, the OK
+    // one included: a rejection of a device still CONNECTING is answered by
+    // the worker at check 11, the scan thread for `io`, so each is a cycle
+    // that answered (#658).
+    ::testing::AssertionResult reads_now_once_open(
+        const std::string& tag, std::size_t* sent = nullptr) {
         const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (std::chrono::steady_clock::now() < end) {
             const ::testing::AssertionResult read = reads_now(tag);
+            if (sent != nullptr) {
+                ++*sent;
+            }
             if (read || last_code_ != COMM_FAIL ||
                 last_status_ != SCADA_RESULT_REJECTED) {
                 return read;
@@ -2872,8 +2880,14 @@ protected:
         ASSERT_TRUE(launch());
         observe();
         ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
-        ASSERT_TRUE(reads_now_once_open("d1.button"));
+        read_nows_to_open = 0;
+        ASSERT_TRUE(reads_now_once_open("d1.button", &read_nows_to_open));
     }
+
+    // How many READ_NOWs the last launch_serving sent until one was answered
+    // OK, each answered by the scan thread (#658).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): read by a test
+    std::size_t read_nows_to_open = 0;
 
     // A DIRECT of `value` to the output's target is answered OK.
     ::testing::AssertionResult writes_line(std::uint64_t value) {
@@ -4948,9 +4962,12 @@ CycleCalls cycle_calls(std::span<const long> calls) {
 // the calls of 13.3, with a futex wake between any two sleeps; and, where
 // `answered` requests were answered one after the other, one `write` for
 // each, its cycle's one wake of the command thread: no more, so a cycle
-// without an outcome made none (13.3).
+// without an outcome made none (13.3). With `answered_up_to` above
+// `answered`, from `answered` to that many: answers the thread may have
+// given before its first sleep, outside the cycles counted (#658).
 void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
-                                   std::size_t answered = 0) {
+                                   std::size_t answered = 0,
+                                   std::size_t answered_up_to = 0) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
@@ -4964,7 +4981,12 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
     EXPECT_EQ(counted.sleeps_unwoken, 0U)
         << "sleeps with no wake before them, of " << sleeps;
     EXPECT_GE(counted.wakes + 1, sleeps);
-    EXPECT_EQ(counted.writes, answered);
+    if (answered_up_to > answered) {
+        EXPECT_GE(counted.writes, answered);
+        EXPECT_LE(counted.writes, answered_up_to);
+    } else {
+        EXPECT_EQ(counted.writes, answered);
+    }
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
@@ -5131,8 +5153,16 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
         traced_threads(driver().out());
     ASSERT_EQ(threads.size(), 1U) << driver().err();
     std::cout << "io.scan: outputs written while traced: " << WRITES << "\n";
-    // One more: the READ_NOW that showed the channel open.
-    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1);
+    // And the READ_NOWs that waited for the channel to open, the last of them
+    // the one that showed it open: each was answered by the scan thread, a
+    // rejection of a device still CONNECTING too (check 11; #658). The OK
+    // one comes after the open, so within the cycles counted; a rejection
+    // may come in the thread's first cycle, before its first sleep, which is
+    // not counted.
+    ASSERT_GE(read_nows_to_open, 1U);
+    std::cout << "io.scan: READ_NOWs until open: " << read_nows_to_open << "\n";
+    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1,
+                                  WRITES + read_nows_to_open);
 }
 #endif
 
