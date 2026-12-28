@@ -5800,7 +5800,9 @@ TEST_F(IoIioDummy, TheInputsOfADummyDeviceReachTheirTags) {
 TEST_F(IoIioDummy, ADeviceThatAppearsLaterIsFoundWithoutARestart) {
     ASSERT_TRUE(dummy().unplug());
     ASSERT_TRUE(start_io({"single"}, iio_input("single", "in_voltage0")));
-    ASSERT_TRUE(not_opened("no IIO device named \"" + dummy().name() + "\""));
+    // The record's REASON escapes the quotes around the name (11.3).
+    ASSERT_TRUE(
+        not_opened(R"(no IIO device named \")" + dummy().name() + R"(\")"));
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
     ASSERT_TRUE(dummy().plug());
     EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open")"));
