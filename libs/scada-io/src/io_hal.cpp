@@ -705,6 +705,10 @@ void IoHal::classify_change(const CompiledChannel& old,
     detail::classify_lines(old, next, out);
 }
 
+bool IoHal::reconfigures(const CompiledChannel& channel) const noexcept {
+    return simulated(channel);
+}
+
 HalStatus IoHal::reconfigure_channel(
     const CompiledChannel& old, const CompiledChannel& next,
     std::span<const driver::LineChange> changes,

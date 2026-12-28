@@ -469,6 +469,23 @@ TEST(HandOverReconfigure, ANewDebounceDurationKeepsAChangePending) {
     handed.hal->close_channel(channel, *handed.state);
 }
 
+// The C++ review of PR 663: the simulator reconfigures; `gpio` does not yet
+// (107-g3), so a hand-over reopens it quietly instead of calling
+// `reconfigure_channel`, which would answer FAILED.
+TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
+    const IoCompiled simulator = compiled({});
+    Keys gpio_keys;
+    gpio_keys.channel = "backend: gpio, chip: board";
+    gpio_keys.level = "line: 7, direction: input";
+    const IoCompiled gpio = compiled(gpio_keys);
+    ASSERT_FALSE(simulator.config.channels.empty());
+    ASSERT_FALSE(gpio.config.channels.empty());
+    const TestClock clock;
+    const IoHal hal(clock);
+    EXPECT_TRUE(hal.reconfigures(simulator.config.channels.at(0)));
+    EXPECT_FALSE(hal.reconfigures(gpio.config.channels.at(0)));
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
