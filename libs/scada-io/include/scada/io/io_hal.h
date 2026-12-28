@@ -12,10 +12,12 @@
 // CF-642 for a key's value and a missing key (DI 17.1). The calls of the cycle
 // serve `backend: simulator` channels: from the shared state that
 // `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
-// without the variable, from the lines' private memory. A `gpio` or `iio`
-// channel is compiled and checked, and marked as not run
-// (`CompiledChannel::not_run`, DI 11.3) until its backend is built (107-g,
-// 107-h).
+// without the variable, from the lines' private memory. A `gpio` channel's
+// inputs are read through the GPIO character device (107-g), an `iio`
+// channel's analog inputs through the system file system's IIO bus
+// (107-h1, D-403); a channel whose backend is not in the build, or whose
+// outputs no build serves yet, is compiled, checked and marked as not run
+// (`CompiledChannel::not_run`, DI 11.3).
 
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -39,6 +41,9 @@ namespace scada::io {
 namespace gpio {
 class Kernel;
 }  // namespace gpio
+namespace iio {
+class Sysfs;
+}  // namespace iio
 namespace detail {
 struct GpioOpened;
 }  // namespace detail
@@ -91,6 +96,15 @@ inline constexpr std::int64_t SIM_CALL_BOUND_NS =
     GPIO_PLATFORM_CALL_BOUND_NS;
 static_assert(SIM_CALL_BOUND_NS <= driver::MAX_CALL_BOUND_NS);
 
+// The call bound of an `iio` channel (DI 13.5; D-403, the SCADA reviewer's
+// ruling on Q1 of the 107-h1 plan): one read of a `_raw` attribute waits for
+// the converter's conversion, which a slow converter on I2C or SPI can take
+// tens of milliseconds for. Fixed, with no key: a site whose converter is
+// slower needs a per-channel key, which the configuration schemas contract
+// will rule when one appears. Every `iio` channel is read on a helper.
+inline constexpr std::int64_t IIO_CALL_BOUND_NS = 1'000'000'000;
+static_assert(IIO_CALL_BOUND_NS <= driver::MAX_CALL_BOUND_NS);
+
 class IoHal final : public driver::Hal {
 public:
     // The environment variable that names the simulator's shared state.
@@ -102,10 +116,13 @@ public:
     // simulator's report names for each write attempt: `scada-io`, or its
     // stop step `scada-io-safe` (DI 13.4, 14). `gpio`, if not null, is the
     // kernel the `gpio` backend uses, borrowed (a test's); null is the
-    // kernel itself. Ignored in a build without the backend.
+    // kernel itself. Ignored in a build without the backend. `iio`, if not
+    // null, is the IIO bus the `iio` backend reads, borrowed (a test's);
+    // null is the system file system's.
     explicit IoHal(const driver::Clock& clock, Logger* logger = nullptr,
                    sim::SimWriter writer = sim::SimWriter::IO,
-                   const gpio::Kernel* gpio = nullptr) noexcept;
+                   const gpio::Kernel* gpio = nullptr,
+                   const iio::Sysfs* iio = nullptr) noexcept;
 
     // The tag of the check mode's HAL.
     struct CheckMode {};
@@ -156,6 +173,13 @@ public:
     // (3.5). FAILED or ABSENT as `gpio_backend.h` says, with one WARNING
     // record of the reason ("gpio channel not opened", CHANNEL and REASON)
     // each time the reason changes, not at every retry.
+    //
+    // An `iio` channel (analog inputs, D-403): the device found by its name
+    // and each point's `<channel>_raw` attribute opened, those of disabled
+    // devices left out (3.5). FAILED or ABSENT as `iio_backend.h` says, with
+    // one WARNING record of the reason ("iio channel not opened", CHANNEL,
+    // REASON and, when it concerns one, POINTS) each time the reason
+    // changes, not at every retry.
     [[nodiscard]] driver::HalStatus open_channel(
         const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state)
@@ -170,7 +194,8 @@ public:
     // channel: on the scan thread, as only a chip on the platform bus opens
     // in this build, bounded by GPIO_PLATFORM_CALL_BOUND_NS. A simulator
     // channel: on a helper for `scan: helper`, else on the scan thread,
-    // bounded by SIM_CALL_BOUND_NS. No system call, no allocation.
+    // bounded by SIM_CALL_BOUND_NS. An `iio` channel: on a helper, reason
+    // IIO, bounded by IIO_CALL_BOUND_NS. No system call, no allocation.
     [[nodiscard]] driver::HalPlacement placement(
         const driver::CompiledChannel& channel,
         const driver::HalChannelState& state) const noexcept override;
@@ -201,6 +226,10 @@ public:
     // refused debounced in the decode (D-350); FAILED, with no sample, if a
     // call fails.
     //
+    // An `iio` channel: one read per point, as `iio_backend.h` says: GONE on
+    // ENODEV, FAILED on another error, both with no sample; DEVICE_INVALID
+    // for a value that is not one.
+    //
     // A simulator channel: one sample per input: the value the tool set,
     // else its profile at the time since the channel's open; a digital
     // input with `debounce` gives its level debounced in the decode, as a
@@ -211,7 +240,7 @@ public:
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         driver::SampleSink& out) const noexcept override;
 
-    // Scan thread. A `gpio` channel has no output: FAILED.
+    // Scan thread. A `gpio` or `iio` channel has no output: FAILED.
     //
     // A simulator channel: stores each write's level and, with the shared
     // state, reports it; REFUSED for a write that does not name an output line
@@ -241,6 +270,15 @@ private:
     [[nodiscard]] driver::HalStatus open_gpio(
         const driver::CompiledChannel& channel,
         std::unique_ptr<driver::HalChannelState>& state) const noexcept;
+    [[nodiscard]] driver::HalStatus open_iio(
+        const driver::CompiledChannel& channel,
+        std::unique_ptr<driver::HalChannelState>& state) const noexcept;
+    // The WARNING of a failed open of a `gpio` or `iio` channel, once per
+    // change of its reason and points; forgets the channel's last reason on
+    // OK. May throw std::bad_alloc.
+    void note_open(const driver::CompiledChannel& channel,
+                   driver::HalStatus status, std::string_view backend,
+                   const std::string& reason, const std::string& points) const;
     // After a `gpio` open that succeeded: the NOTICE of its lines debounced
     // in the decode, once per change (D-350). May throw std::bad_alloc.
     void note_decode(const driver::CompiledChannel& channel,
@@ -251,11 +289,13 @@ private:
     sim::SimWriter writer_;
     mutable std::shared_ptr<sim::SimState> shared_;
     const gpio::Kernel* gpio_;
+    const iio::Sysfs* iio_;
     // The check mode's: the compile is stage 7's (CF-671).
     bool checking_ = false;
-    // The reason of each `gpio` channel's last failed open, by channel:
-    // its record is written once per change. Main thread only.
-    mutable std::map<std::string, std::string> gpio_reasons_;
+    // The reason of each `gpio` or `iio` channel's last failed open, by
+    // channel (names are unique): its record is written once per change.
+    // Main thread only.
+    mutable std::map<std::string, std::string> open_reasons_;
     // The reason and points of each `gpio` channel's debounce in the decode
     // at its last open, by channel: its NOTICE is written once per change,
     // not at every reopen (D-350). Main thread only.

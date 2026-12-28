@@ -288,11 +288,13 @@ TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
     opened.hal->close_channel(channel, *opened.state);
 }
 
-// `iio` (107-h); the `gpio` backend's own refusals are gpio_backend_test's.
+#if !SCADA_IO_GPIO_V2
+// `gpio` where <linux/gpio.h> has no version 2 (D-345); the backend's own
+// refusals are gpio_backend_test's, the `iio` backend's iio_backend_test's.
 TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
     const IoCompiled compiled = compile_io(test::io_tree(
-        "backend: iio, device: adc0",
-        "          - { name: v, address: { channel: in_voltage0 } }\n"));
+        "backend: gpio, chip: board",
+        "          - { name: b, address: { line: 1, direction: input } }\n"));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const TestClock clock;
     const IoHal hal(clock);
@@ -302,6 +304,7 @@ TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
               HalStatus::FAILED);
     EXPECT_EQ(state, nullptr);
 }
+#endif
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 

@@ -1324,6 +1324,14 @@ protected:
     // scada-io-sim on the state with `words`, exit 0.
     ::testing::AssertionResult sim(
         std::initializer_list<std::string_view> words) {
+        return sim(
+            std::span<const std::string_view>(words.begin(), words.size()));
+    }
+    ::testing::AssertionResult sim(const std::vector<std::string>& words) {
+        const std::vector<std::string_view> views(words.begin(), words.end());
+        return sim(std::span<const std::string_view>(views));
+    }
+    ::testing::AssertionResult sim(std::span<const std::string_view> words) {
         std::vector<std::string> command =
             command_words("SCADA_IO_SIM_COMMAND", {"--state", state_});
         command.insert(command.end(), words.begin(), words.end());
@@ -1404,10 +1412,9 @@ protected:
         EXPECT_EQ(value.value, 0U) << tag;
     }
 
-    // c1 with `channel` in its keys, beside c2, enabled.
+    // c1 with `channel` in its keys, beside c2, enabled, started.
     // `analog`: the points as IIO channels, for a channel of `iio`.
-    void expect_channel_left_alone(std::string_view channel,
-                                   bool analog = false) {
+    void start_c1_beside_c2(std::string_view channel, bool analog) {
         std::string yaml(SIM_INPUTS);
         constexpr std::string_view BACKEND = "backend: simulator";
         yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
@@ -1440,6 +1447,12 @@ protected:
                                          .tags = {"d2.sensor"},
                                          .owner = "io.scan"}},
                      yaml, "d2.sensor");
+    }
+
+    // c1 with `channel` in its keys is never opened, beside c2.
+    void expect_channel_left_alone(std::string_view channel,
+                                   bool analog = false) {
+        start_c1_beside_c2(channel, analog);
         ASSERT_FALSE(HasFatalFailure());
         expect_not_init("d1.button");
         expect_not_init("d1.other");
@@ -1460,12 +1473,23 @@ TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
     expect_channel_left_alone("backend: simulator, enabled: false");
 }
 
-// A channel whose backend this build does not have (11.3, "channel not
-// run") is compiled as a disabled one: `iio` until 107-h.
-TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
-    expect_channel_left_alone("backend: iio, device: adc0", true);
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
-        << driver().err();
+// An `iio` channel is run (107-h1, D-403; it was not run before): one whose
+// device is not on the unit opens ABSENT, with the backend's record, and the
+// channel beside it is scanned. No unit has an IIO device of this name. The
+// framework's "channel not run" (11.3), a disabled channel's path, is
+// driver_integration_test's; scada-io gives it only where its build lacks
+// the `gpio` backend.
+TEST_F(IoDisabledProcess, AnIioChannelWithoutItsDeviceIsAbsent) {
+    start_c1_beside_c2("backend: iio, device: scada-test-no-such-adc", true);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="io-iio-channel-not-opened")"));
+    EXPECT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-channel-not-run")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+        << err;
 }
 
 TEST_F(IoDisabledProcess, ADisabledDeviceOfAnOpenChannelIsNotRead) {
@@ -2363,10 +2387,18 @@ protected:
     // A READ_NOW of `tag` is answered OK once its channel is open: until
     // then the driver, which takes requests before the first open ends,
     // answers REJECTED COMM_FAIL (DI 8.2 check 11, D-335), and nothing else.
-    ::testing::AssertionResult reads_now_once_open(const std::string& tag) {
+    // `sent`, if given, is set to how many READ_NOWs were answered, the OK
+    // one included: a rejection of a device still CONNECTING is answered by
+    // the worker at check 11, the scan thread for `io`, so each is a cycle
+    // that answered (#658).
+    ::testing::AssertionResult reads_now_once_open(
+        const std::string& tag, std::size_t* sent = nullptr) {
         const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (std::chrono::steady_clock::now() < end) {
             const ::testing::AssertionResult read = reads_now(tag);
+            if (sent != nullptr) {
+                ++*sent;
+            }
             if (read || last_code_ != COMM_FAIL ||
                 last_status_ != SCADA_RESULT_REJECTED) {
                 return read;
@@ -2880,8 +2912,14 @@ protected:
         ASSERT_TRUE(launch());
         observe();
         ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
-        ASSERT_TRUE(reads_now_once_open("d1.button"));
+        read_nows_to_open = 0;
+        ASSERT_TRUE(reads_now_once_open("d1.button", &read_nows_to_open));
     }
+
+    // How many READ_NOWs the last launch_serving sent until one was answered
+    // OK, each answered by the scan thread (#658).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): read by a test
+    std::size_t read_nows_to_open = 0;
 
     // A DIRECT of `value` to the output's target is answered OK.
     ::testing::AssertionResult writes_line(std::uint64_t value) {
@@ -4700,6 +4738,53 @@ protected:
     }
 
     static constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
+    static constexpr std::size_t MAPPINGS_SHOWN = 6;
+
+    // The MAPPINGS_SHOWN mappings of the driver with the most locked KiB,
+    // one line each: KiB locked, KiB in all, and the mapping's name (empty
+    // for an anonymous one, such as a block malloc mapped on its own).
+    [[nodiscard]] std::string largest_locked_mappings() {
+        std::ifstream smaps("/proc/" + std::to_string(driver().pid()) +
+                            "/smaps");
+        struct Mapping {
+            std::uint64_t locked = 0;
+            std::uint64_t size = 0;
+            std::string name;
+        };
+        std::vector<Mapping> all;
+        for (std::string line; std::getline(smaps, line);) {
+            std::istringstream words(line);
+            std::string first;
+            words >> first;
+            if (!first.empty() && first.find('-') != std::string::npos &&
+                first.find(':') == std::string::npos) {
+                // A mapping's header: range, perms, offset, dev, inode, path.
+                std::string skip;
+                for (int field = 0; field < 4; ++field) {
+                    words >> skip;
+                }
+                std::string name;
+                std::getline(words >> std::ws, name);
+                all.push_back(Mapping{.name = name});
+            } else if (!all.empty() && first == "Size:") {
+                words >> all.back().size;
+            } else if (!all.empty() && first == "Locked:") {
+                words >> all.back().locked;
+            }
+        }
+        std::ranges::sort(all, [](const Mapping& one, const Mapping& other) {
+            return one.locked > other.locked;
+        });
+        std::ostringstream out;
+        for (std::size_t index = 0;
+             index < std::min(all.size(), MAPPINGS_SHOWN); ++index) {
+            out << "  " << all[index].locked << " KiB locked of "
+                << all[index].size << " KiB "
+                << (all[index].name.empty() ? "[anonymous]" : all[index].name)
+                << "\n";
+        }
+        return out.str();
+    }
     // Outputs beside `other`, on channels of their own: a channel has the
     // lines 0 to 1,023, the simulator's state 4,096 in all.
     static constexpr std::size_t MORE_CHANNELS = 4;
@@ -4707,13 +4792,16 @@ protected:
     static constexpr std::size_t MORE_OUTPUTS =
         MORE_CHANNELS * OUTPUTS_PER_CHANNEL;
 
-    // MORE_OUTPUTS outputs added to `yaml`, their tags to `tags`, and a
-    // simulator state with their lines.
-    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags) {
-        std::array<std::string, MORE_CHANNELS> lines;
+    // OUTPUTS_PER_CHANNEL outputs on each of `count` channels (at most
+    // MORE_CHANNELS) added to `yaml`, their tags to `tags`, and a simulator
+    // state with their lines.
+    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags,
+                      std::size_t count = MORE_CHANNELS) {
+        ASSERT_LE(count, MORE_CHANNELS);
+        std::vector<std::string> lines(count);
         std::string channels;
         std::string outputs;
-        for (std::size_t index = 0; index < MORE_CHANNELS; ++index) {
+        for (std::size_t index = 0; index < count; ++index) {
             const std::string name = "m" + std::to_string(index);
             channels.append("  - protocol: io\n    file: drivers/io/")
                 .append(name)
@@ -4752,8 +4840,9 @@ protected:
         yaml.insert(yaml.find("outputs:\n"), channels);
         yaml.append(outputs);
         fs::remove(sim_state());
-        ASSERT_TRUE(sim({"create", "c1=3,4", "c2=7", lines[0], lines[1],
-                         lines[2], lines[3]}));
+        std::vector<std::string> create{"create", "c1=3,4", "c2=7"};
+        create.insert(create.end(), lines.begin(), lines.end());
+        ASSERT_TRUE(sim(create));
     }
 
     // scada-io on `yaml` and `tags`, and its memory across a generation
@@ -4770,16 +4859,25 @@ protected:
         add_active(2, ID_B, yaml);
         ASSERT_FALSE(HasFatalFailure());
         restart_tagd();
-        // The most locked at once: the kernel keeps no peak of VmLck.
+        // The most locked at once: the kernel keeps no peak of VmLck. The
+        // largest locked mappings are read at that peak, to show what
+        // holds it (the systems review's question of 2026-12-27).
         std::uint64_t locked = 0;
+        std::string mappings_at_peak;
         const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (!has(driver().err(), CHANGED) &&
                std::chrono::steady_clock::now() < end) {
-            locked = std::max(locked, memory_kib("VmLck:"));
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
         }
         ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
         print_memory("after the change:");
         print_locked(locked);
+        std::cout << "scada-io largest locked mappings at the peak:\n"
+                  << mappings_at_peak;
         // At the limit the file may not be read within the 500 ms, and then no
         // line is held and the old configuration is freed first: the figure of
         // both at once is the one of a run that held it.
@@ -4796,6 +4894,26 @@ protected:
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
+    measure_a_change(yaml, tags);
+}
+
+// The slope of the most locked in the number of outputs (the systems review
+// of 2026-12-27, for 107-e2's LimitMEMLOCK; D-312): the same 18,000 points
+// with 1,001 and 2,001 outputs, between the 1 and the 4,001 of the tests
+// around these.
+TEST_F(IoMemoryPerf, AGenerationChangeWith1001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 1);
+    ASSERT_FALSE(HasFatalFailure());
+    measure_a_change(yaml, tags);
+}
+
+TEST_F(IoMemoryPerf, AGenerationChangeWith2001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - 2 * OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 2);
+    ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
 }
 
@@ -5143,13 +5261,27 @@ CycleCalls cycle_calls(std::span<const long> calls) {
     return counted;
 }
 
+// `writes` from `low` to `high`, both included.
+::testing::AssertionResult writes_within(std::size_t writes, std::size_t low,
+                                         std::size_t high) {
+    if (writes >= low && writes <= high) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << writes << " writes, not " << low
+           << (high > low ? " to " + std::to_string(high) : std::string());
+}
+
 // One generation's scan thread: between its first and its last sleep only
 // the calls of 13.3, with a futex wake between any two sleeps; and, where
 // `answered` requests were answered one after the other, one `write` for
 // each, its cycle's one wake of the command thread: no more, so a cycle
-// without an outcome made none (13.3).
+// without an outcome made none (13.3). With `answered_up_to` above
+// `answered`, from `answered` to that many: answers the thread may have
+// given before its first sleep, outside the cycles counted (#658).
 void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
-                                   std::size_t answered = 0) {
+                                   std::size_t answered = 0,
+                                   std::size_t answered_up_to = 0) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
@@ -5163,7 +5295,8 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
     EXPECT_EQ(counted.sleeps_unwoken, 0U)
         << "sleeps with no wake before them, of " << sleeps;
     EXPECT_GE(counted.wakes + 1, sleeps);
-    EXPECT_EQ(counted.writes, answered);
+    EXPECT_TRUE(writes_within(counted.writes, answered,
+                              std::max(answered, answered_up_to)));
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
@@ -5330,8 +5463,15 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
         traced_threads(driver().out());
     ASSERT_EQ(threads.size(), 1U) << driver().err();
     std::cout << "io.scan: outputs written while traced: " << WRITES << "\n";
-    // One more: the READ_NOW that showed the channel open.
-    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1);
+    // And the READ_NOWs that waited for the channel to open, the last of them
+    // the one that showed it open: each was answered by the scan thread, a
+    // rejection of a device still CONNECTING too (check 11; #658). The OK
+    // one comes after the open, so within the cycles counted; a rejection
+    // may come in the thread's first cycle, before its first sleep, which is
+    // not counted.
+    std::cout << "io.scan: READ_NOWs until open: " << read_nows_to_open << "\n";
+    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1,
+                                  WRITES + read_nows_to_open);
 }
 #endif
 
