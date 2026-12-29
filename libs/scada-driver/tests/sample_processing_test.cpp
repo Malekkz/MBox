@@ -2089,6 +2089,17 @@ TEST(SampleProcessing, AHeldValueTurnedBadUnseedsTheFilter) {
     EXPECT_EQ(analog(checked, 100, 8 * SECOND).tag.value.f, 100.0);
 }
 
+// A point withheld (`withhold_point`) is BAD and unseeds the filter
+// (D-412): the next valid sample is its own value, not 0 + 100 / 4.
+TEST(SampleProcessing, AWithheldPointUnseedsTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    EXPECT_EQ(
+        point.withhold(flags({QualityFlag::COMM_FAIL}), SECOND).tag.quality,
+        Quality::BAD);
+    EXPECT_EQ(analog(point, 100, 2 * SECOND).tag.value.f, 100.0);
+}
+
 // The filter's output is bounded again after the filter (D-412): with a
 // coefficient that rounds to exactly 1 (τ = 1 ns, dt = 2^54 ns), y' = -1
 // and the clamped x = 0.75 * 2^-52, x - y' rounds up to 1 + 2^-52, so the
