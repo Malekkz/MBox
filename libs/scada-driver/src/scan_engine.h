@@ -213,6 +213,12 @@ struct ScanCounts {
     // assumption of it), and a placement that is not an explicit
     // `every_cycle`. Unarmed, slow calls are counted and alarmed only.
     bool slow_rule_armed = false;
+    // The rule may move this channel: its placement is not an explicit
+    // `every_cycle` and it serves no output (D-410, D-411).
+    bool movable = false;
+    // The rule held for a channel it may not move because it serves an
+    // output, armed (D-411): the move is refused. Set once, never cleared.
+    bool move_refused = false;
 };
 
 // One device's demotions (D-344), for the main thread's records: DEMOTED
@@ -468,6 +474,8 @@ private:
         std::atomic<bool> move_wanted{false};
         std::atomic<std::uint64_t> move_window_cycles{0};
         std::atomic<bool> slow_rule_armed{false};
+        std::atomic<bool> movable{false};
+        std::atomic<bool> move_refused{false};
         std::atomic<std::uint64_t> scan_slow_calls{0};
         // The slowest of the scan thread's slow calls since the main thread
         // last took it (`io-slow-calls`' MAX_US; D-410).
@@ -532,6 +540,10 @@ private:
         // Its placement may move (not an explicit `every_cycle`), read from
         // the slot at the take-over (13.1; D-410).
         bool movable = false;
+        // The rule would move it but for its outputs, read from the slot at
+        // the take-over (D-411): its window runs, and a held rule is a
+        // refusal, never a move.
+        bool kept = false;
         // 13.1's rule held (D-410): the channel moves at the end of this
         // cycle. Then, MOVING: the main thread has the state, and the scan
         // makes no HAL call on it until the slot is OPEN again.

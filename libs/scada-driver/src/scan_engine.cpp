@@ -382,6 +382,7 @@ SCADA_RT void ScanEngine::finish_move(Channel& channel) noexcept {
     if (!slot.on_helper()) {
         // No helper could be had: on the scan thread again, never moved.
         channel.movable = false;
+        channel.counters->movable.store(false, std::memory_order_relaxed);
         return;
     }
     // Not a take-over: the devices, their epochs and the points' states
@@ -418,8 +419,8 @@ SCADA_RT bool ScanEngine::expire_reads(Channel& channel,
         }
         const Answer expired =
             judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
-        posted |= channel.served.link->refuse(order, expired.status,
-                                              expired.reason);
+        posted |=
+            channel.served.link->refuse(order, expired.status, expired.reason);
         // Within the capacity: no allocation.
         channel.reads.erase(channel.reads.begin() +
                             static_cast<std::ptrdiff_t>(index));
@@ -473,7 +474,9 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .move_window_cycles =
             counters.move_window_cycles.load(std::memory_order_relaxed),
         .slow_rule_armed =
-            counters.slow_rule_armed.load(std::memory_order_relaxed)};
+            counters.slow_rule_armed.load(std::memory_order_relaxed),
+        .movable = counters.movable.load(std::memory_order_relaxed),
+        .move_refused = counters.move_refused.load(std::memory_order_relaxed)};
 }
 
 SCADA_RT void ScanEngine::note_call(Channel& channel,
@@ -489,7 +492,7 @@ SCADA_RT void ScanEngine::note_call(Channel& channel,
     }
     channel.counters->scan_slow_calls.fetch_add(1, std::memory_order_relaxed);
     keep_max(channel.counters->slow_max_ns, duration_ns);
-    if (!slow_rule_armed_ || !channel.movable) {
+    if (!slow_rule_armed_ || !(channel.movable || channel.kept)) {
         return;
     }
     // The window holds the last SLOW_CALLS_TO_MOVE slow calls, oldest
@@ -499,8 +502,17 @@ SCADA_RT void ScanEngine::note_call(Channel& channel,
     std::shift_left(window.begin(), window.end(), 1);
     window.back() = cycle;
     channel.slow_seen = std::min(channel.slow_seen + 1, window.size());
-    if (channel.slow_seen == window.size() &&
-        cycle - window.front() < SLOW_WINDOW_CYCLES && !channel.move_due) {
+    if (channel.slow_seen < window.size() ||
+        cycle - window.front() >= SLOW_WINDOW_CYCLES) {
+        return;
+    }
+    if (!channel.movable) {
+        // It serves an output: never moved (D-411). The main thread notes
+        // the refusal once.
+        channel.counters->move_refused.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (!channel.move_due) {
         // Stored before MOVING's release: the main thread's record reads it.
         channel.counters->move_window_cycles.store(cycle - window.front(),
                                                    std::memory_order_relaxed);
@@ -620,6 +632,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // 13.1's slow-call rule (D-410): for a scan-thread channel not placed
     // there explicitly, while the scan's rule is armed.
     channel.movable = slot->movable();
+    channel.kept = slot->kept();
+    channel.counters->movable.store(channel.movable, std::memory_order_relaxed);
     channel.counters->slow_rule_armed.store(
         slow_rule_armed_ && channel.movable && !channel.on_helper,
         std::memory_order_relaxed);

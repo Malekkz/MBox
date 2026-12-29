@@ -48,6 +48,7 @@ using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
+using detail::TakeOver;
 using test::compile_with;
 using test::ControlHost;
 using test::HalCompiled;
@@ -98,8 +99,8 @@ protected:
             HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get()).ok());
-        slot_.hand_over(state_.get(), false, test::TEST_CALL_BOUND_NS, false,
-                        true);
+        slot_.hand_over(state_.get(), false, test::TEST_CALL_BOUND_NS,
+                        TakeOver::START, true);
         const std::array<ScanChannel, 1> channels{
             ScanChannel{.compiled = &config_.channels.at(0),
                         .slot = &slot_,

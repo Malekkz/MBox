@@ -481,6 +481,10 @@ private:
     // window's: neither has such a record.
     void log_slow_calls(std::int64_t now) noexcept;
     bool log_slow_call(const StallLog::Record& record) noexcept;
+    // Logs `io-slow-call-move-refused` (NOTICE; DI 11.3, 13.1; D-411) once
+    // per channel and generation: the rule held for a channel that serves
+    // an output, which is never moved. Its slow calls stay `io-slow-calls`'.
+    void log_move_refused(std::size_t index) noexcept;
     // Logs `io-sample-kind` once for each device whose scan has seen a
     // sample of another kind than its point's raw type (DI 5.1, 11.3;
     // D-376); one the queue refuses goes at a later poll.
@@ -569,6 +573,8 @@ private:
     std::vector<std::uint64_t> slow_seen_;
     std::vector<std::uint64_t> slow_unarmed_;
     std::vector<std::uint64_t> slow_logged_cycles_;
+    // Per channel: its `io-slow-call-move-refused` was logged (D-411).
+    std::vector<bool> refusal_logged_;
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;

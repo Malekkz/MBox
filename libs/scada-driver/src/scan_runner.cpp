@@ -562,6 +562,7 @@ Status ScanRunner::assign(ChannelThread& thread,
         slow_seen_.assign(channels.size(), 0);
         slow_unarmed_.assign(channels.size(), 0);
         slow_logged_cycles_.assign(channels.size(), 0);
+        refusal_logged_.assign(channels.size(), false);
         helpers_.clear();
         helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
@@ -861,6 +862,24 @@ void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
             slow_->give_back(record);
         }
     }
+    for (std::size_t index = 0; index < refusal_logged_.size(); ++index) {
+        if (!refusal_logged_[index] && scan_->counts(index).move_refused) {
+            refusal_logged_[index] = true;
+            log_move_refused(index);
+        }
+    }
+}
+
+void ScanRunner::log_move_refused(std::size_t index) noexcept {
+    if (log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                     "local channel not moved to a helper: its HAL calls were "
+                     "slow, but it serves an output",
+                     {{"MESSAGE_ID", "io-slow-call-move-refused"},
+                      {"CHANNEL", scan_->channel_name(index)},
+                      {"REASON", "outputs"}});
 }
 
 bool ScanRunner::log_slow_call(const StallLog::Record& record) noexcept {
@@ -1242,8 +1261,8 @@ void ScanRunner::give_up(std::size_t index,
     }
 }
 
-std::string_view ScanRunner::helper_name(std::size_t index,
-                                         std::array<char, HELPER_NAME_BYTES>& name) noexcept {
+std::string_view ScanRunner::helper_name(
+    std::size_t index, std::array<char, HELPER_NAME_BYTES>& name) noexcept {
     // `io.h` and at most ten digits.
     std::copy(HELPER_NAME_PREFIX.begin(), HELPER_NAME_PREFIX.end(),
               name.begin());

@@ -672,10 +672,9 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
                               "--slow-read-count", "3"}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-moved")"))
         << driver().err();
-    EXPECT_TRUE(has_record(driver().err(),
-                           {R"(MESSAGE_ID="io-channel-moved")",
-                            R"(CHANNEL="c1")", R"(SLOW_CALLS="3")",
-                            R"(THREAD="io.h0")"}))
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-channel-moved")", R"(CHANNEL="c1")",
+                         R"(SLOW_CALLS="3")", R"(THREAD="io.h0")"}))
         << driver().err();
     EXPECT_TRUE(reads("d1.button", 1));
     constexpr std::string_view MOVED = R"(PLACEMENT="helper" WHY="moved")";
@@ -702,8 +701,7 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
     EXPECT_EQ(counts.opens, 3U);
     EXPECT_EQ(counts.closes, counts.opens);
     EXPECT_EQ(counts.calls_after_close, 0U);
-    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"),
-              1U)
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 1U)
         << driver().err();
 }
 
@@ -3907,6 +3905,33 @@ TEST_F(ScanOutputChange, AFailedHandOverOpensAsAReopen) {
     EXPECT_EQ(counts.reopen, 1U);
     EXPECT_EQ(counts.level, 0U);
     EXPECT_EQ(counts.reconfigures, 1U);
+}
+
+// t3. 13.1's rule with the tests' assumption on a channel that serves
+// outputs (D-411; the committee's ruling on g3d's Q2): three slow reads hold
+// the rule, and the channel stays on the scan thread. The refusal is logged
+// once, the slow calls are `io-slow-calls`', and nothing is moved.
+TEST_F(ScanOutputChange, AChannelWithOutputsIsNeverMovedToAHelper) {
+    start_written({"--assume-realtime", "--slow-read-after", "2",
+                   "--slow-read-ms", "5", "--slow-read-count", "3"});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-slow-call-move-refused")"))
+        << driver().err();
+    EXPECT_TRUE(
+        has_record(driver().err(), {R"(MESSAGE_ID="io-slow-call-move-refused")",
+                                    R"(CHANNEL="c1")", R"(REASON="outputs")"}))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-slow-calls")"))
+        << driver().err();
+    EXPECT_TRUE(writes("d1.lamp", 1));
+    const std::string& err = driver().err();
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-slow-call-move-refused")"), 1U)
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-channel-moved")"), 0U) << err;
+    EXPECT_EQ(count_of(err, R"(PLACEMENT="helper")"), 0U) << err;
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
 // SIM_OUTPUT with `key` replaced by `with`.

@@ -69,8 +69,14 @@ constexpr std::size_t CAPACITY = 8;
 constexpr std::int64_t SLOW_NS = 2 * detail::SLOW_HAL_CALL_NS;
 constexpr std::chrono::seconds WAIT{30};
 
-// d1 with an input and an output, as the other scan tests have it.
-std::string tree() {
+// d1 with an input, and with `outputs` an output too, as the other scan
+// tests have it. A channel that serves an output is never moved (D-411).
+std::string tree(bool outputs = true) {
+    if (!outputs) {
+        return test::one_device(
+            "          - { name: button, address: { line: 3, direction: "
+            "input } }\n");
+    }
     return test::one_device(
                "          - { name: button, address: { line: 3, direction: "
                "input } }\n"
@@ -91,13 +97,8 @@ std::string tree() {
 class SlowCallWindowTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, tree());
-        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-        config_ = std::move(compiled.config);
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get()).ok());
-        opener_ =
-            std::make_unique<ChannelOpener>(hal_, config_.channels, clock_);
         lines_.before_read = [this] {
             if (slow_) {
                 clock_.advance(SLOW_NS);
@@ -113,12 +114,17 @@ protected:
                 clock_.advance(SLOW_NS);
             }
         };
-        opener_->set_helper_host(&helpers_);
     }
 
-    // Opened with `reason`, the engine built with its rule `armed`, and the
-    // state taken over with a fast read.
-    void open(bool armed, PlacementReason reason) {
+    // tree(`outputs`) opened with `reason`, the engine built with its rule
+    // `armed`, and the state taken over with a fast read.
+    void open(bool armed, PlacementReason reason, bool outputs = false) {
+        HalCompiled compiled = compile_with(hal_, tree(outputs));
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        opener_ =
+            std::make_unique<ChannelOpener>(hal_, config_.channels, clock_);
+        opener_->set_helper_host(&helpers_);
         lines_.placement.reason = reason;
         lines_.placement.helper = reason == PlacementReason::AUTO_OFF_PLATFORM;
         ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
@@ -232,6 +238,7 @@ private:
 TEST_F(SlowCallWindowTest, ThreeSlowCallsInTheWindowWantAMove) {
     open(true, PlacementReason::AUTO_PLATFORM);
     EXPECT_TRUE(counts().slow_rule_armed);
+    EXPECT_TRUE(counts().movable);
     slow_after(0);
     slow_after(10);
     EXPECT_FALSE(counts().move_wanted);
@@ -265,37 +272,41 @@ TEST_F(SlowCallWindowTest, TheThirdCall1000CyclesAfterTheFirstIsNot) {
 // Each call counts (D-410): a slow write_outputs call is in the window as
 // a slow read is.
 TEST_F(SlowCallWindowTest, ASlowWriteOutputsCallIsInTheWindow) {
-    open(true, PlacementReason::AUTO_PLATFORM);
+    open(true, PlacementReason::AUTO_PLATFORM, true);
     slow_write(false);
     ASSERT_FALSE(HasFatalFailure());
     slow_after(0);
-    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_FALSE(counts().move_refused);
     slow_after(0);
-    EXPECT_TRUE(counts().move_wanted);
+    // The channel serves an output: the rule held, and the move is refused
+    // (D-411).
+    EXPECT_TRUE(counts().move_refused);
+    EXPECT_FALSE(counts().move_wanted);
     EXPECT_EQ(counts().scan_slow_calls, 3U);
 }
 
 // So is a slow set_safe_state call.
 TEST_F(SlowCallWindowTest, ASlowSetSafeStateCallIsInTheWindow) {
-    open(true, PlacementReason::AUTO_PLATFORM);
+    open(true, PlacementReason::AUTO_PLATFORM, true);
     slow_safe();
     ASSERT_FALSE(HasFatalFailure());
     slow_after(0);
-    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_FALSE(counts().move_refused);
     slow_after(0);
-    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_TRUE(counts().move_refused);
+    EXPECT_FALSE(counts().move_wanted);
     EXPECT_EQ(counts().scan_slow_calls, 3U);
 }
 
 // Two slow calls in one cycle count as two (13.1: "calls"; D-410).
 TEST_F(SlowCallWindowTest, TwoSlowCallsInOneCycleCountAsTwo) {
-    open(true, PlacementReason::AUTO_PLATFORM);
+    open(true, PlacementReason::AUTO_PLATFORM, true);
     slow_write(true);  // a slow write and a slow read
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_EQ(counts().scan_slow_calls, 2U);
-    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_FALSE(counts().move_refused);
     slow_after(0);
-    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_TRUE(counts().move_refused);
 }
 
 // A helper's calls may sleep on a bus: they are counted as slow calls, but
@@ -334,6 +345,45 @@ TEST_F(SlowCallWindowTest, AnExplicitEveryCycleIsNeverWanted) {
     }
     EXPECT_FALSE(counts().move_wanted);
     EXPECT_EQ(counts().slow_calls, 5U);
+}
+
+// A channel that serves an output is never moved (D-411; the committee's
+// ruling on g3d's Q2): the opener does not make it movable, its slow calls
+// are counted and stay `io-slow-calls`' (the rule is not armed for it), and
+// a held rule is a refusal, never a wanted move. counts() shows it so.
+TEST_F(SlowCallWindowTest, AChannelThatServesAnOutputIsNeverWanted) {
+    open(true, PlacementReason::AUTO_PLATFORM, true);
+    EXPECT_FALSE(counts().movable);
+    EXPECT_FALSE(counts().slow_rule_armed);
+    for (int each = 0; each < 5; ++each) {
+        slow_after(0);
+    }
+    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_TRUE(counts().move_refused);
+    EXPECT_EQ(counts().scan_slow_calls, 5U);
+}
+
+// The same channel without its output is movable, and wanted: the guard is
+// the output, not the placement (D-411).
+TEST_F(SlowCallWindowTest, TheSameChannelWithoutAnOutputIsWanted) {
+    open(true, PlacementReason::AUTO_PLATFORM, false);
+    EXPECT_TRUE(counts().movable);
+    for (int each = 0; each < 3; ++each) {
+        slow_after(0);
+    }
+    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_FALSE(counts().move_refused);
+}
+
+// Unarmed, a channel with an output is neither refused nor wanted: the
+// rule never held.
+TEST_F(SlowCallWindowTest, AnUnarmedChannelWithAnOutputIsNotRefused) {
+    open(false, PlacementReason::AUTO_PLATFORM, true);
+    for (int each = 0; each < 5; ++each) {
+        slow_after(0);
+    }
+    EXPECT_FALSE(counts().move_refused);
+    EXPECT_FALSE(counts().move_wanted);
 }
 
 // --- The runner: the records
@@ -416,9 +466,9 @@ template <typename Done>
 
 // What the scan thread is given for tree()'s one channel, without a tag
 // file: its context of none refuses every handle.
-std::vector<detail::ScanBegin> one_channel_begin() {
-    constexpr std::size_t POINTS = 2;
-    constexpr std::size_t OUTPUTS = 1;
+std::vector<detail::ScanBegin> one_channel_begin(bool outputs = true) {
+    const std::size_t POINTS = outputs ? 2 : 1;
+    const std::size_t OUTPUTS = outputs ? 1 : 0;
     std::vector<detail::ScanBegin> begins(1);
     detail::PointHandles& points = begins.front().points;
     points.first = {0};
@@ -441,7 +491,7 @@ protected:
     void start(bool assumed) {
         make_logger();
         ASSERT_FALSE(HasFatalFailure());
-        compiled_ = compile_with(hal_, tree());
+        compiled_ = compile_with(hal_, tree(outputs_));
         ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
         lines_hal_.placement.reason = helper_
                                           ? PlacementReason::AUTO_OFF_PLATFORM
@@ -466,7 +516,7 @@ protected:
                         .assign(*thread_, compiled_.config.channels, clock_, 0,
                                 main_queue_, scan_queue_)
                         .ok());
-        scan().begin(one_channel_begin());
+        scan().begin(one_channel_begin(outputs_));
         ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
         ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
     }
@@ -561,6 +611,10 @@ protected:
     // Set before start(): the channel placed on a helper by `auto`.
     // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): set by the tests
     bool helper_ = false;
+    // Set before start(): tree()'s output with its input; without it, a
+    // channel that may move (D-411).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): set by the tests
+    bool outputs_ = false;
 };
 
 // Under the normal scheduler the rule is not armed: the slow calls are
@@ -656,6 +710,36 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
 }
 
+// A channel that serves an output, its rule armed, stays on the scan thread
+// (D-411): its slow calls are `io-slow-calls`', as an unarmed channel's,
+// and the refusal is logged once, `io-slow-call-move-refused` with
+// REASON=outputs, however often the rule holds again. Nothing moves.
+TEST_F(SlowCallRunnerTest,
+       AChannelWithAnOutputIsNotMovedAndTheRefusalIsLoggedOnce) {
+    outputs_ = true;
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-slow-call-move-refused", 1));
+    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-slow-calls", 1));
+    ASSERT_TRUE(slow_reads(3));
+    const std::uint64_t reads = scan().counts(0).reads;
+    EXPECT_TRUE(eventually([&] {
+        (void)runner_.poll(clock_.monotonic_ns());
+        return scan().counts(0).reads > reads + 3;
+    }));
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines,
+                         "MESSAGE_ID=io-slow-call-move-refused|"
+                         "CHANNEL=c1|REASON=outputs"),
+              1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-call-move-refused"), 1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 0U);
+    EXPECT_EQ(count_with(lines, "PLACEMENT=helper"), 0U);
+    EXPECT_FALSE(scan().counts(0).move_wanted);
+    EXPECT_FALSE(scan().counts(0).movable);
+}
+
 // A poll that opens nothing, as the stop's and a channel end's, still
 // takes the move (D-410): the bound holds through them.
 TEST_F(SlowCallRunnerTest, APollThatOpensNothingStillTakesTheMove) {
@@ -728,10 +812,30 @@ public:
 // open, WHY `moved`, whatever the placement answers (an explicit
 // `every_cycle` included), and is not movable again (D-410, Q2's fourth
 // condition).
+// The opener's guard (D-411): a channel placed by `auto` on the scan thread
+// is movable only if it serves no output; one that serves an output is
+// kept, so that its held rule is a refusal.
+TEST(ScanMoveOpenerTest, AChannelThatServesAnOutputIsKeptNotMovable) {
+    for (const bool outputs : {true, false}) {
+        TestLines lines;
+        const TestHal hal{lines};
+        HalCompiled compiled = compile_with(hal, tree(outputs));
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        EXPECT_EQ(serves_outputs(compiled.config.channels.at(0)), outputs);
+        StepClock clock;
+        ChannelOpener opener(hal, compiled.config.channels, clock);
+        lines.placement.reason = PlacementReason::AUTO_PLATFORM;
+        ASSERT_EQ(opener.poll(clock.monotonic_ns()), NEVER_NS);
+        EXPECT_FALSE(opener.slot(0).on_helper());
+        EXPECT_EQ(opener.slot(0).movable(), !outputs) << outputs;
+        EXPECT_EQ(opener.slot(0).kept(), outputs) << outputs;
+    }
+}
+
 TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
     TestLines lines;
     const TestHal hal{lines};
-    HalCompiled compiled = compile_with(hal, tree());
+    HalCompiled compiled = compile_with(hal, tree(false));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     StepClock clock;
     Lines logged;

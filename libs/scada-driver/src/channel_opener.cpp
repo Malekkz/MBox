@@ -376,10 +376,14 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
             return false;
         }
     }
-    slots_[index]->hand_over(
-        &state, placed.helper, placed.call_bound_ns, take_over,
-        !entries_[index].moved &&
-            placed.reason != PlacementReason::SCAN_EXPLICIT);
+    // 13.1's rule may move a channel not placed on the scan thread
+    // explicitly; never one that serves an output (D-410, D-411).
+    const bool may_move = !entries_[index].moved &&
+                          placed.reason != PlacementReason::SCAN_EXPLICIT;
+    const bool outputs = serves_outputs(channels_[index]);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
+                             take_over, may_move && !outputs,
+                             may_move && outputs);
     log_placement(index, placed, {});
     return true;
 }

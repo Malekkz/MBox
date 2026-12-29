@@ -102,15 +102,18 @@ public:
     // `take_over`: how the state came, which the scan's take-over follows
     // (13.5; D-351, D-404). `movable`: 13.1's slow-call rule may move the
     // channel to a helper, its placement not being an explicit `every_cycle`
-    // (D-410). Once, or again after `reclaim`.
+    // and the channel serving no output (D-410, D-411). `kept`: the rule
+    // would move it but for its outputs; its slow calls are still counted
+    // and the refusal is noted once (D-411). Once, or again after `reclaim`.
     void hand_over(HalChannelState* state, bool helper = false,
                    std::int64_t call_bound_ns = MAX_CALL_BOUND_NS,
-                   TakeOver take_over = TakeOver::START,
-                   bool movable = false) noexcept {
+                   TakeOver take_over = TakeOver::START, bool movable = false,
+                   bool kept = false) noexcept {
         call_bound_ns_.store(call_bound_ns, std::memory_order_release);
         helper_.store(helper, std::memory_order_release);
         take_over_.store(take_over, std::memory_order_release);
         movable_.store(movable, std::memory_order_release);
+        kept_.store(kept, std::memory_order_release);
         state_.store(state, std::memory_order_release);
         status_.store(OpenStatus::OPEN, std::memory_order_release);
     }
@@ -127,6 +130,11 @@ public:
     // channel (its placement is not an explicit `every_cycle`; D-410).
     SCADA_RT [[nodiscard]] bool movable() const noexcept {
         return movable_.load(std::memory_order_acquire);
+    }
+    // Scan thread, after reading OPEN: the rule would move the channel but
+    // for its outputs (D-411).
+    SCADA_RT [[nodiscard]] bool kept() const noexcept {
+        return kept_.load(std::memory_order_acquire);
     }
     // Scan thread, after reading OPEN: the call bound of the placement.
     SCADA_RT [[nodiscard]] std::int64_t call_bound_ns() const noexcept {
@@ -207,6 +215,7 @@ private:
     std::atomic<bool> helper_{false};
     std::atomic<TakeOver> take_over_{TakeOver::START};
     std::atomic<bool> movable_{false};
+    std::atomic<bool> kept_{false};
     std::vector<std::optional<OutputSeed>> seeds_;
     std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
@@ -311,8 +320,7 @@ public:
     // The state of a channel the scan thread set MOVING, for its helper
     // (D-410).
     [[nodiscard]] HalChannelState* open_state(std::size_t index) noexcept {
-        return index < entries_.size() ? entries_[index].state.get()
-                                       : nullptr;
+        return index < entries_.size() ? entries_[index].state.get() : nullptr;
     }
     // Main thread, before poll(): channel `index` was moved to a helper by
     // 13.1's slow-call rule, in this generation or an earlier one of the
@@ -361,8 +369,8 @@ private:
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;
     // `placed`'s WHY: `moved` for a moved channel (D-410), else its reason.
-    [[nodiscard]] std::string_view why(std::size_t index,
-                                       const HalPlacement& placed) const noexcept;
+    [[nodiscard]] std::string_view why(
+        std::size_t index, const HalPlacement& placed) const noexcept;
     // The kinds of the limited records (D-346).
     static constexpr std::size_t WENT = 0;
     static constexpr std::size_t RETURNED = 1;
