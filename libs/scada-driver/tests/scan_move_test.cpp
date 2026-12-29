@@ -66,12 +66,17 @@ constexpr std::uint32_t BUTTON = 0;  // d1's points
 constexpr std::uint32_t LAMP = 1;
 constexpr std::uint32_t LAMP_LINE = 5;
 
-// d1 with an input and an output whose control loss writes it safe at once,
-// as the fail-safe tests have it.
-std::string tree() {
+// d1 with an input; with `outputs`, also an output whose control loss
+// writes it safe at once, as the fail-safe tests have it.
+std::string tree(bool outputs) {
+    const std::string button =
+        "          - { name: button, address: { line: 3, direction: "
+        "input } }\n";
+    if (!outputs) {
+        return test::one_device(button);
+    }
     return test::one_device(
-               "          - { name: button, address: { line: 3, direction: "
-               "input } }\n"
+               button +
                "          - { name: lamp, access: rw, storage: volatile, "
                "address: { line: 5, direction: output, at_start: hold } }\n") +
            "outputs:\n"
@@ -82,15 +87,18 @@ std::string tree() {
 }
 
 // The channel handed over on the scan thread with its rule armed, as the
-// opener hands an `auto` channel over (D-410), and taken over by a fast
-// read. Each slow read takes SLOW_NS on the test's clock.
+// opener hands an `auto` channel that serves no output over (D-410, D-411),
+// and taken over by a fast read. Each slow read takes SLOW_NS on the test's
+// clock.
 class ScanMoveTest : public ::testing::Test {
 protected:
     // The channel has the mailbox the opener gives every channel.
     [[nodiscard]] virtual bool mailboxed() const { return true; }
+    // The channel serves an output: only the engine-level tests below.
+    [[nodiscard]] virtual bool outputs() const { return false; }
 
     void SetUp() override {
-        HalCompiled compiled = compile_with(hal_, tree());
+        HalCompiled compiled = compile_with(hal_, tree(outputs()));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
         ASSERT_EQ(
@@ -292,9 +300,20 @@ TEST_F(ScanMoveTest, WhileMovingTheScanMakesNoCallAndKeepsTheDevice) {
     EXPECT_FALSE(counts().slow_rule_armed);
 }
 
+// Engine-level tests of a state the opener forbids: a channel that serves
+// an output is never handed over movable, so it never moves (D-411). The
+// test hands it over movable itself, to check that the engine still keeps
+// orders, READ_NOWs, fail-safe writes and the stop right while MOVING, if
+// that rule is ever changed.
+class ScanMoveOutputEngineTest : public ScanMoveTest {
+protected:
+    [[nodiscard]] bool outputs() const override { return true; }
+};
+
 // An order taken while MOVING waits in `pending`, is written by the
 // helper's first exchange, and is answered once.
-TEST_F(ScanMoveTest, AnOrderTakenWhileMovingIsWrittenByTheHelperOnce) {
+TEST_F(ScanMoveOutputEngineTest,
+       AnOrderTakenWhileMovingIsWrittenByTheHelperOnce) {
     moving();
     Order order = lamp_on(10'000'000'000);
     ASSERT_TRUE(link_.admit(order));
@@ -314,7 +333,8 @@ TEST_F(ScanMoveTest, AnOrderTakenWhileMovingIsWrittenByTheHelperOnce) {
 // An order and a READ_NOW taken while MOVING end at their own expiry, not
 // at the helper's first exchange: nothing of either is sent (D-410, Q2's
 // third condition).
-TEST_F(ScanMoveTest, OrdersAndReadNowsKeepTheirOwnExpiryWhileMoving) {
+TEST_F(ScanMoveOutputEngineTest,
+       OrdersAndReadNowsKeepTheirOwnExpiryWhileMoving) {
     moving();
     Order order = lamp_on(15'000'000);
     Order read = read_now(15'000'000);
@@ -337,7 +357,8 @@ TEST_F(ScanMoveTest, OrdersAndReadNowsKeepTheirOwnExpiryWhileMoving) {
 // A fail-safe write that falls due while MOVING: its row goes PENDING at
 // once, its write goes at the helper's first exchange, and the journal has
 // one first write and one APPLIED (D-410, Q2's second condition).
-TEST_F(ScanMoveTest, AFailSafeWriteDueWhileMovingGoesAtTheFirstExchangeOnce) {
+TEST_F(ScanMoveOutputEngineTest,
+       AFailSafeWriteDueWhileMovingGoesAtTheFirstExchangeOnce) {
     lines_.lines[LAMP_LINE].level = true;
     moving();
     (void)journal();
@@ -363,7 +384,7 @@ TEST_F(ScanMoveTest, AFailSafeWriteDueWhileMovingGoesAtTheFirstExchangeOnce) {
 
 // The stop asked while MOVING: the scan writes nothing itself, and the
 // output's `on_shutdown` goes at the helper's first exchange.
-TEST_F(ScanMoveTest, TheStopWhileMovingIsWrittenThroughTheHelper) {
+TEST_F(ScanMoveOutputEngineTest, TheStopWhileMovingIsWrittenThroughTheHelper) {
     lines_.lines[LAMP_LINE].level = true;
     moving();
     engine_->request_fail_safe_shutdown();
