@@ -93,10 +93,16 @@ struct TestLines {
     // before it are written and OK, it and the rest NOT_WRITTEN, the call
     // answers GONE and `gone` is set (a chip unplugged mid-call, #525).
     std::optional<std::uint32_t> gone_at_write;
+    // The next write call fails at its write of this index: that one is
+    // UNKNOWN, the others are written and OK, and the call answers FAILED, as
+    // a backend with a request for each line does (D-411).
+    std::optional<std::uint32_t> failed_at_write;
     std::uint32_t failing_writes = 0;   // the next N write_outputs fail
     std::uint32_t failing_safe = 0;     // the next N set_safe_state fail
     std::uint32_t refusing_writes = 0;  // the next N writes are REFUSED
     std::uint32_t unknown_writes = 0;   // the next N writes are UNKNOWN
+    // A call with an UNKNOWN of `unknown_writes` is FAILED, as gpio's (D-411).
+    bool unknown_fails = false;
     bool unusable = false;  // every write is NOT_WRITTEN until cleared
     // describe_channels compiles no output's at_start and refuses nothing,
     // as a backend that forgot it would.

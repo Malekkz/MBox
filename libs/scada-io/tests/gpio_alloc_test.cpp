@@ -1,4 +1,4 @@
-// The `gpio` backend's read of the cycle makes no allocation (driver
+// The `gpio` backend's reads and writes of the cycle make no allocation (driver
 // interface contract 2.5, 13.5 and conformance test 3, for a `gpio`
 // channel; #107 slice 107-g, D-345): 10,000 reads of a channel of 70 input
 // lines in two line requests, with changing levels and failed reads,
@@ -13,6 +13,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/sim_state.h"
 
@@ -289,6 +290,99 @@ TEST(GpioAllocation, TenThousandReadsWithTheDecodeDebounceAllocateNothing) {
     // and some were taken (the C++ review of PR 551).
     EXPECT_TRUE(counts.pending > 0 && counts.taken > 0)
         << counts.pending << " pending, " << counts.taken << " taken";
+    hal.close_channel(channel, *state);
+}
+
+constexpr std::size_t OUTPUTS = 8;
+
+// OUTPUTS outputs `p<n>` on lines 0 to OUTPUTS - 1, then as many inputs,
+// and the outputs that drive them.
+test::IoCompiled outputs_and_inputs() {
+    std::string points;
+    std::string outputs;
+    for (std::uint32_t each = 0; each < 2 * OUTPUTS; ++each) {
+        const std::string number = std::to_string(each);
+        points.append("          - { name: p").append(number);
+        if (each >= OUTPUTS) {
+            points.append(", address: { line: ")
+                .append(number)
+                .append(", direction: input } }\n");
+            continue;
+        }
+        points.append(", access: rw, storage: volatile, address: { line: ")
+            .append(number)
+            .append(", direction: output, at_start: safe } }\n");
+        outputs.append("  - { name: o")
+            .append(number)
+            .append(", area: a, safe_state: off, kind: single, target: d1.p")
+            .append(number)
+            .append(", no_feedback: true }\n");
+    }
+    return test::compile_io(
+        test::io_tree("backend: gpio, chip: board", points, outputs));
+}
+
+// What READS cycles gave: a `set_safe_state`, a `write_outputs` and a read
+// each, one cycle in 97 with the chip gone at the last output.
+struct WriteCounts {
+    std::uint64_t good = 0;  // writes answered OK
+    std::uint64_t gone = 0;  // calls answered GONE
+    std::uint64_t reads = 0;
+};
+WriteCounts write_many(const IoHal& hal, const driver::CompiledChannel& channel,
+                       driver::HalChannelState& state,
+                       test::FakeKernel& kernel) {
+    std::array<driver::HalWrite, OUTPUTS> writes{};
+    std::array<driver::HalWriteResult, OUTPUTS> results{};
+    std::array<driver::DeliveredSample, 2 * OUTPUTS> storage{};
+    WriteCounts counts;
+    for (std::uint32_t cycle = 0; cycle < READS; ++cycle) {
+        for (std::uint32_t each = 0; each < OUTPUTS; ++each) {
+            writes.at(each) = driver::HalWrite{
+                .point = each, .value = driver::raw_bool((cycle & 1U) != 0)};
+        }
+        kernel.chip_model[0].lines[OUTPUTS - 1].set_error =
+            cycle % 97 == 0 ? ENODEV : 0;
+        for (const bool safe : {true, false}) {
+            const driver::HalStatus status =
+                safe ? hal.set_safe_state(channel, state, writes, results)
+                     : hal.write_outputs(channel, state, writes, results);
+            counts.gone += status == driver::HalStatus::GONE ? 1U : 0U;
+            for (const driver::HalWriteResult result : results) {
+                counts.good += result == driver::HalWriteResult::OK ? 1U : 0U;
+            }
+        }
+        driver::SampleSink sink(storage);
+        counts.reads +=
+            hal.read_inputs(channel, state, sink) == driver::HalStatus::OK ? 1U
+                                                                           : 0U;
+    }
+    return counts;
+}
+
+// The writes of the cycle allocate nothing either, a chip that goes among
+// them (D-411).
+TEST(GpioAllocation, TenThousandCyclesOfWritesAllocateNothing) {
+    const test::IoCompiled compiled = outputs_and_inputs();
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const driver::CompiledChannel& channel = compiled.config.channels.at(0);
+    test::FakeKernel kernel;
+    kernel.add_chip("gpiochip0", "board", 80);
+    kernel.record_events = false;
+    const test::TestClock clock;
+    const IoHal hal(clock, nullptr, sim::SimWriter::IO, &kernel);
+    std::unique_ptr<driver::HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(channel, driver::OpenKind::START, state),
+              driver::HalStatus::OK);
+
+    WriteCounts counts;
+    const std::uint64_t counted = allocations_on_a_thread(
+        [&] { counts = write_many(hal, channel, *state, kernel); });
+    EXPECT_EQ(counted, 0U);
+    constexpr std::uint64_t GONE = std::uint64_t{2} * (READS / 97 + 1);
+    EXPECT_EQ(counts.gone, GONE);
+    EXPECT_EQ(counts.good, std::uint64_t{2} * READS * OUTPUTS - GONE);
+    EXPECT_EQ(counts.reads, READS);
     hal.close_channel(channel, *state);
 }
 

@@ -4,6 +4,7 @@
 #include "gpio_backend.h"
 #include "handover.h"
 #include "iio_backend.h"
+#include "open_level.h"
 #include "scada/common/cpu_relax.h"
 #include "scada/common/log.h"
 #include "scada/common/mapped_region.h"
@@ -152,18 +153,6 @@ SCADA_RT bool on_wire(const PointBinding* binding, bool level) noexcept {
                : level;
 }
 
-// The level an output's `safe_state` writes on a line: ON is high, OFF
-// low, a VALUE its low bit.
-bool safe_level(const driver::OrderChoice& choice) noexcept {
-    if (choice.list == driver::OrderList::ON) {
-        return true;
-    }
-    if (choice.list == driver::OrderList::OFF) {
-        return false;
-    }
-    return (choice.pattern & 1U) != 0;
-}
-
 // The point at `index` within `channel` (13.5: the channel's devices in
 // order, then each device's points); null past the last, and for a point of
 // a disabled device, whose lines are not requested (3.5).
@@ -244,34 +233,21 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's level on the wire for an open of `kind` (D-355, D-351): its
-// safe
-// level where driver::opens_at_safe says so (START: `at_start: safe`;
-// REOPEN: any safe value), the level given for LEVEL at START only (a
-// reopen after a GONE replays nothing), or empty for hold, an output that
-// is not one line of the channel, or one of a disabled device, to which
-// nothing is sent (3.5); `index` is set to its point. An `active_low`
-// line's level is inverted, its safe state's meaning kept (#664).
-std::optional<bool> level_at_start(const CompiledDevice& device,
-                                   const CompiledOutput& output,
-                                   driver::OpenKind kind, std::size_t first,
-                                   std::size_t points,
-                                   std::size_t& index) noexcept {
-    index = first + output.point;
-    if (!device.enabled || output.point >= device.points.size() ||
-        index >= points || !output.held.empty()) {
-        return std::nullopt;
-    }
-    const PointBinding* line = point_binding(device.points[output.point]);
-    const std::optional<driver::OrderChoice>& safe = output.fail_safe.safe;
-    if (safe.has_value() && driver::opens_at_safe(output, kind)) {
-        return on_wire(line, safe_level(*safe));
-    }
-    if (kind == driver::OpenKind::START &&
-        output.fail_safe.at_start == driver::AtStart::LEVEL) {
-        return on_wire(line, (output.fail_safe.start_level.pattern & 1U) != 0);
-    }
-    return std::nullopt;
+// The output's level on the wire for an open of `kind`: the rule every
+// backend shares (`detail::level_at_start`), inverted where the line is
+// `active_low`, its safe state's meaning kept (#664). The kernel does that for
+// a `gpio` line, so its backend takes the rule's level as it is.
+std::optional<bool> wire_at_start(const CompiledDevice& device,
+                                  const CompiledOutput& output,
+                                  driver::OpenKind kind, std::size_t first,
+                                  std::size_t points,
+                                  std::size_t& index) noexcept {
+    const std::optional<bool> level =
+        detail::level_at_start(device, output, kind, first, points, index);
+    return level.has_value()
+               ? std::optional(on_wire(
+                     point_binding(device.points[output.point]), *level))
+               : std::nullopt;
 }
 
 // In the shared state, each `safe` output whose line the tool set to
@@ -286,7 +262,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
@@ -320,7 +296,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             if (!level) {
                 continue;
@@ -381,8 +357,8 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
             const std::optional<bool> level =
-                level_at_start(device, output, driver::OpenKind::START, first,
-                               lines.levels.size(), index);
+                wire_at_start(device, output, driver::OpenKind::START, first,
+                              lines.levels.size(), index);
             if (!level || index >= changes.size() ||
                 changes[index].kind != driver::LineChangeKind::REPLACE) {
                 continue;
@@ -580,10 +556,11 @@ void IoHal::note_decode(const CompiledChannel& channel,
 #endif
 
 HalStatus IoHal::open_gpio(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
 #if SCADA_IO_GPIO_V2
-    const detail::GpioOpened opened = detail::gpio_open(*gpio_, channel, state);
+    const detail::GpioOpened opened =
+        detail::gpio_open(*gpio_, channel, kind, state);
     try {
         note_open(channel, opened.status, "gpio", opened.reason, opened.points);
         if (opened.status == HalStatus::OK) {
@@ -596,6 +573,7 @@ HalStatus IoHal::open_gpio(
     return opened.status;
 #else
     (void)channel;
+    (void)kind;
     (void)state;
     return HalStatus::FAILED;  // the backend is not in this build
 #endif
@@ -652,11 +630,7 @@ HalStatus IoHal::open_channel(
     const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     if (on_gpio(channel)) {
-        // The gpio backend runs no channel with an output until its write
-        // path lands, a pull request of its own (describe.cpp), so the kind
-        // changes nothing of its open yet: its REOPEN line request comes
-        // with its outputs (D-351).
-        return open_gpio(channel, state);
+        return open_gpio(channel, kind, state);
     }
     if (on_iio(channel)) {
         return open_iio(channel,
@@ -879,6 +853,11 @@ SCADA_RT HalStatus
 IoHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                      std::span<const HalWrite> writes,
                      std::span<HalWriteResult> results) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        return detail::gpio_write(state, writes, results);
+    }
+#endif
     return store(channel, state, writes, results, sim::Call::WRITE, *clock_);
 }
 
@@ -886,6 +865,11 @@ SCADA_RT HalStatus
 IoHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                       std::span<const HalWrite> writes,
                       std::span<HalWriteResult> results) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        return detail::gpio_write(state, writes, results);
+    }
+#endif
     return store(channel, state, writes, results, sim::Call::SAFE, *clock_);
 }
 

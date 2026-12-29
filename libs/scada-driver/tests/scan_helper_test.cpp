@@ -347,6 +347,32 @@ TEST_F(ScanHelperTest, AnOrderIsWrittenByTheHelperAndAnsweredOnce) {
     EXPECT_TRUE(outcomes().empty());
 }
 
+// A FAILED call of a helper keeps the result of each line (13.5; D-411), as
+// one on the scan thread: the order that moved its line is answered OK, the
+// one whose line is not known NO_RESPONSE.
+TEST_F(ScanHelperTest, AFailedCallOfAHelperKeepsTheResultOfEachLine) {
+    taken_over();
+    Order lamp = lamp_on();
+    Order horn = horn_on();
+    ASSERT_TRUE(admit_all({&lamp, &horn}));
+    scan();  // a read is out
+    ASSERT_TRUE(serve());
+    scan();  // the read applied; both orders picked and posted
+    lines().failed_at_write = 1;
+    ASSERT_TRUE(serve());
+    scan();  // the answers
+    const std::vector<detail::Outcome> answered = outcomes();
+    ASSERT_EQ(answered.size(), 2U);
+    EXPECT_EQ(answered[0].ticket, lamp.ticket);
+    EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
+    EXPECT_EQ(answered[1].status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(answered[1].reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(answered[0].sent && answered[1].sent);
+    EXPECT_EQ(counts().write_failures, 1U);
+    EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
+}
+
 // The committee on the 107-f plan, point 4: an order out when its expiry
 // passes is answered TIMEOUT NO_RESPONSE once; its late result answers
 // nothing more, and only settles the line's tag.
