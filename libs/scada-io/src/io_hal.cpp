@@ -4,6 +4,7 @@
 #include "gpio_backend.h"
 #include "handover.h"
 #include "iio_backend.h"
+#include "open_level.h"
 #include "scada/common/cpu_relax.h"
 #include "scada/common/log.h"
 #include "scada/common/mapped_region.h"
@@ -27,6 +28,7 @@
 #include "scada/io/sim_state.h"
 #include "simulator.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -79,7 +81,27 @@ struct SimulatorChannel final : HalChannelState {
     // no kernel, so every `debounce` is done in the decode (DI 13.1; the
     // committee's Q5 on #524, D-350). Sized at the open.
     std::vector<LineDebounce> debounce;
+    // What `release_lines` made ready for `reconfigure_channel`: the channel
+    // as `next` has it, its REPLACE outputs not placed yet. Null but between
+    // the two.
+    std::unique_ptr<SimulatorChannel> prepared;
+    // By the point's index: the level the open or the last hand-over found
+    // on each output line it holds (DI 13.5; D-411).
+    std::vector<driver::LineLevel> found;
 };
+
+// The level of each line of the channel now, by its place there; empty
+// without the shared state. A line no write reached yet is low (D-307).
+std::vector<bool> shared_levels(const SimulatorChannel& lines) {
+    std::vector<bool> levels;
+    if (lines.shared != nullptr) {
+        for (const sim::SimLevel& each :
+             lines.shared->levels(lines.shared_channel)) {
+            levels.push_back(each.level.value_or(false));
+        }
+    }
+    return levels;
+}
 
 // Each digital input of an enabled device with a `debounce` gets its
 // debounce in the decode; the others pass their samples as they are.
@@ -150,18 +172,6 @@ SCADA_RT bool on_wire(const PointBinding* binding, bool level) noexcept {
     return binding != nullptr && binding->digital && binding->active_low
                ? !level
                : level;
-}
-
-// The level an output's `safe_state` writes on a line: ON is high, OFF
-// low, a VALUE its low bit.
-bool safe_level(const driver::OrderChoice& choice) noexcept {
-    if (choice.list == driver::OrderList::ON) {
-        return true;
-    }
-    if (choice.list == driver::OrderList::OFF) {
-        return false;
-    }
-    return (choice.pattern & 1U) != 0;
 }
 
 // The point at `index` within `channel` (13.5: the channel's devices in
@@ -244,34 +254,21 @@ SCADA_RT HalStatus store(const CompiledChannel& channel, HalChannelState& state,
     return HalStatus::OK;
 }
 
-// The output's level on the wire for an open of `kind` (D-355, D-351): its
-// safe
-// level where driver::opens_at_safe says so (START: `at_start: safe`;
-// REOPEN: any safe value), the level given for LEVEL at START only (a
-// reopen after a GONE replays nothing), or empty for hold, an output that
-// is not one line of the channel, or one of a disabled device, to which
-// nothing is sent (3.5); `index` is set to its point. An `active_low`
-// line's level is inverted, its safe state's meaning kept (#664).
-std::optional<bool> level_at_start(const CompiledDevice& device,
-                                   const CompiledOutput& output,
-                                   driver::OpenKind kind, std::size_t first,
-                                   std::size_t points,
-                                   std::size_t& index) noexcept {
-    index = first + output.point;
-    if (!device.enabled || output.point >= device.points.size() ||
-        index >= points || !output.held.empty()) {
-        return std::nullopt;
-    }
-    const PointBinding* line = point_binding(device.points[output.point]);
-    const std::optional<driver::OrderChoice>& safe = output.fail_safe.safe;
-    if (safe.has_value() && driver::opens_at_safe(output, kind)) {
-        return on_wire(line, safe_level(*safe));
-    }
-    if (kind == driver::OpenKind::START &&
-        output.fail_safe.at_start == driver::AtStart::LEVEL) {
-        return on_wire(line, (output.fail_safe.start_level.pattern & 1U) != 0);
-    }
-    return std::nullopt;
+// The output's level on the wire for an open of `kind`: the rule every
+// backend shares (`detail::level_at_start`), inverted where the line is
+// `active_low`, its safe state's meaning kept (#664). The kernel does that for
+// a `gpio` line, so its backend takes the rule's level as it is.
+std::optional<bool> wire_at_start(const CompiledDevice& device,
+                                  const CompiledOutput& output,
+                                  driver::OpenKind kind, std::size_t first,
+                                  std::size_t points,
+                                  std::size_t& index) noexcept {
+    const std::optional<bool> level =
+        detail::level_at_start(device, output, kind, first, points, index);
+    return level.has_value()
+               ? std::optional(on_wire(
+                     point_binding(device.points[output.point]), *level))
+               : std::nullopt;
 }
 
 // In the shared state, each `safe` output whose line the tool set to
@@ -286,7 +283,7 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             const std::uint32_t line =
                 shared_line(lines, static_cast<std::uint32_t>(index));
@@ -305,6 +302,32 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
     return any;
 }
 
+// The level found on the line of `output`, held as it is, at `index` of
+// `lines`: `now` is `shared_levels`. Nothing for a line not requested.
+void note_found(const CompiledDevice& device, const CompiledOutput& output,
+                std::size_t index, const std::vector<bool>& now,
+                SimulatorChannel& lines) noexcept {
+    if (!device.enabled || !driver::requests_line(output) ||
+        index >= lines.found.size()) {
+        return;
+    }
+    bool high = lines.levels[index] != 0;
+    if (lines.shared != nullptr) {
+        const std::uint32_t line =
+            shared_line(lines, static_cast<std::uint32_t>(index));
+        if (line >= now.size()) {
+            return;
+        }
+        high = now[line];
+        lines.levels[index] = static_cast<std::uint8_t>(high);
+    }
+    // As a write's value, so inverted where the line is `active_low`, as the
+    // kernel gives a `gpio` line's (#664).
+    high = on_wire(point_binding(device.points[output.point]), high);
+    lines.found[index] =
+        high ? driver::LineLevel::HIGH : driver::LineLevel::LOW;
+}
+
 // Each output's `at_start`: `safe` at its safe state; `hold` keeps the
 // level found, 0 in a channel's fresh private memory. In the shared state a
 // safe level is a SAFE write, reported, so that a test sees it placed.
@@ -316,13 +339,16 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
                                   driver::OpenKind kind,
                                   SimulatorChannel& lines,
                                   const driver::Clock& clock) {
+    lines.found.assign(lines.levels.size(), driver::LineLevel::NOT_KNOWN);
+    const std::vector<bool> now = shared_levels(lines);
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
-            const std::optional<bool> level = level_at_start(
+            const std::optional<bool> level = wire_at_start(
                 device, output, kind, first, lines.levels.size(), index);
             if (!level) {
+                note_found(device, output, index, now, lines);
                 continue;
             }
             lines.levels[index] = static_cast<std::uint8_t>(*level);
@@ -344,15 +370,18 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
 }
 
 // Each point's line in the shared state of `lines`, for `channel`, into
-// `lines.line_of_point`: NO_LINE for a point of a disabled device. False
-// for a point whose key names no line there.
+// `lines.line_of_point`: NO_LINE for a point of a disabled device, whose
+// lines are not looked for (3.5), and for the line of an output that is not
+// requested (13.4). False for a point whose key names no line there.
 [[nodiscard]] bool shared_lines(const CompiledChannel& channel,
                                 SimulatorChannel& lines) {
     lines.line_of_point.clear();
     for (const CompiledDevice& device : channel.devices) {
-        for (const CompiledPoint& point : device.points) {
+        for (std::uint32_t point = 0; point < device.points.size(); ++point) {
             const PointBinding* binding =
-                device.enabled ? point_binding(point) : nullptr;
+                device.enabled && !driver::leaves_line_out(device, point)
+                    ? point_binding(device.points[point])
+                    : nullptr;
             std::uint32_t line = NO_LINE;
             if (binding != nullptr) {
                 const std::optional<std::uint32_t> found =
@@ -376,15 +405,21 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
                                   std::span<const driver::LineChange> changes,
                                   SimulatorChannel& lines,
                                   const driver::Clock& clock) {
+    lines.found.assign(lines.levels.size(), driver::LineLevel::NOT_KNOWN);
+    const std::vector<bool> now = shared_levels(lines);
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledOutput& output : device.outputs) {
             std::size_t index = 0;
             const std::optional<bool> level =
-                level_at_start(device, output, driver::OpenKind::START, first,
-                               lines.levels.size(), index);
-            if (!level || index >= changes.size() ||
+                wire_at_start(device, output, driver::OpenKind::START, first,
+                              lines.levels.size(), index);
+            if (index >= changes.size() ||
                 changes[index].kind != driver::LineChangeKind::REPLACE) {
+                continue;
+            }
+            if (!level) {
+                note_found(device, output, index, now, lines);
                 continue;
             }
             lines.levels[index] = static_cast<std::uint8_t>(*level);
@@ -401,6 +436,42 @@ bool refused_at_start(const CompiledChannel& channel, driver::OpenKind kind,
             }
         }
         first += device.points.size();
+    }
+    return true;
+}
+
+// The state of a channel for `next`, into `fresh`, from `lines`, opened for
+// the configuration `changes` compares it with: each line kept has its level
+// and its debounce. False if a line of `next` is not in the shared state.
+// May throw std::bad_alloc.
+[[nodiscard]] bool carry_over(const CompiledChannel& next,
+                              std::span<const driver::LineChange> changes,
+                              const SimulatorChannel& lines,
+                              SimulatorChannel& fresh) {
+    fresh.shared = lines.shared;
+    fresh.shared_channel = lines.shared_channel;
+    fresh.writer = lines.writer;
+    if (fresh.shared != nullptr && !shared_lines(next, fresh)) {
+        return false;
+    }
+    fresh.levels.assign(changes.size(), 0);
+    debounce_inputs(next, fresh);
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        const driver::LineChange& change = changes[index];
+        if (change.kind == driver::LineChangeKind::REPLACE ||
+            change.old_point >= lines.levels.size()) {
+            continue;
+        }
+        fresh.levels[index] = lines.levels[change.old_point];
+        if (change.old_point < lines.debounce.size()) {
+            // SAME: as it was; RECONFIGURE: its state, the stable level and
+            // a change pending, with the new duration.
+            const LineDebounce& was = lines.debounce[change.old_point];
+            fresh.debounce[index] =
+                change.kind == driver::LineChangeKind::SAME
+                    ? was
+                    : was.with_period(fresh.debounce[index].period_ns());
+        }
     }
     return true;
 }
@@ -498,23 +569,9 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
         auto lines = std::make_unique<SimulatorChannel>();
         lines->shared = shared_;
         lines->shared_channel = *index;
-        for (const CompiledDevice& device : channel.devices) {
-            for (const CompiledPoint& point : device.points) {
-                // A disabled device's lines are not looked for (3.5).
-                const PointBinding* binding =
-                    device.enabled ? point_binding(point) : nullptr;
-                std::uint32_t line = NO_LINE;
-                if (binding != nullptr) {
-                    const std::optional<std::uint32_t> found =
-                        shared_->find_line(*index, line_key(*binding));
-                    if (!found) {
-                        refuse(channel, "no line of a point's key");
-                        return HalStatus::FAILED;
-                    }
-                    line = *found;
-                }
-                lines->line_of_point.push_back(line);
-            }
+        if (!shared_lines(channel, *lines)) {
+            refuse(channel, "no line of a point's key");
+            return HalStatus::FAILED;
         }
         lines->writer = writer_;
         lines->levels.assign(lines->line_of_point.size(), 0);
@@ -580,10 +637,11 @@ void IoHal::note_decode(const CompiledChannel& channel,
 #endif
 
 HalStatus IoHal::open_gpio(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
 #if SCADA_IO_GPIO_V2
-    const detail::GpioOpened opened = detail::gpio_open(*gpio_, channel, state);
+    const detail::GpioOpened opened =
+        detail::gpio_open(*gpio_, channel, kind, state);
     try {
         note_open(channel, opened.status, "gpio", opened.reason, opened.points);
         if (opened.status == HalStatus::OK) {
@@ -596,6 +654,7 @@ HalStatus IoHal::open_gpio(
     return opened.status;
 #else
     (void)channel;
+    (void)kind;
     (void)state;
     return HalStatus::FAILED;  // the backend is not in this build
 #endif
@@ -652,11 +711,7 @@ HalStatus IoHal::open_channel(
     const CompiledChannel& channel, driver::OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     if (on_gpio(channel)) {
-        // The gpio backend runs no channel with an output until its write
-        // path lands, a pull request of its own (describe.cpp), so the kind
-        // changes nothing of its open yet: its REOPEN line request comes
-        // with its outputs (D-351).
-        return open_gpio(channel, state);
+        return open_gpio(channel, kind, state);
     }
     if (on_iio(channel)) {
         return open_iio(channel,
@@ -718,63 +773,111 @@ void IoHal::classify_change(const CompiledChannel& old,
     detail::classify_lines(old, next, out);
 }
 
-bool IoHal::reconfigures(const CompiledChannel& channel) const noexcept {
-    return simulated(channel);
+bool IoHal::reconfigures(const CompiledChannel& old,
+                         const CompiledChannel& next) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return true;
+    }
+#endif
+    return simulated(old) && simulated(next);
+}
+
+#if SCADA_IO_GPIO_V2
+HalStatus IoHal::note_hand_over(
+    const CompiledChannel& next,
+    const detail::GpioOpened& outcome) const noexcept {
+    if (outcome.status == HalStatus::OK) {
+        try {
+            if (!outcome.decode_points.empty()) {
+                note_decode(next, outcome);
+            }
+        } catch (const std::bad_alloc&) {
+            return HalStatus::OK;  // the record is lost; the outcome stands
+        }
+        return HalStatus::OK;
+    }
+    if (logger_ != nullptr) {
+        const std::string_view message = "gpio channel not handed over";
+        const std::string_view message_id = "io-gpio-channel-not-handed-over";
+        if (outcome.points.empty()) {
+            logger_->log(LogLevel::WARNING, message,
+                         {{"MESSAGE_ID", message_id},
+                          {"CHANNEL", next.name},
+                          {"REASON", outcome.reason}});
+        } else {
+            logger_->log(LogLevel::WARNING, message,
+                         {{"MESSAGE_ID", message_id},
+                          {"CHANNEL", next.name},
+                          {"REASON", outcome.reason},
+                          {"POINTS", outcome.points}});
+        }
+    }
+    // ABSENT, a chip or a line that is not there, is a hand-over's FAILED.
+    return HalStatus::FAILED;
+}
+#endif
+
+HalStatus IoHal::release_lines(const CompiledChannel& old,
+                               const CompiledChannel& next,
+                               std::span<const driver::LineChange> changes,
+                               HalChannelState& state) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return note_hand_over(next, detail::gpio_release(next, changes, state));
+    }
+#endif
+    auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
+    if (lines == nullptr || !simulated(old) || !simulated(next) ||
+        changes.size() != detail::points_of(next)) {
+        return HalStatus::FAILED;
+    }
+    try {
+        // Built aside, and kept for `reconfigure_channel`: a FAILED leaves
+        // `state` as it was. A simulated line has no holder, so nothing is
+        // released.
+        auto fresh = std::make_unique<SimulatorChannel>();
+        if (!carry_over(next, changes, *lines, *fresh)) {
+            return HalStatus::FAILED;
+        }
+        lines->prepared = std::move(fresh);
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;
+    }
+    return HalStatus::OK;
 }
 
 HalStatus IoHal::reconfigure_channel(
     const CompiledChannel& old, const CompiledChannel& next,
     std::span<const driver::LineChange> changes,
     HalChannelState& state) const noexcept {
-    // The `gpio` backend reconfigures with its write path (107-g3, D-404):
-    // until then a FAILED here takes the framework's fallback.
-    if (!simulated(old) || !simulated(next)) {
-        return HalStatus::FAILED;
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(old) && on_gpio(next)) {
+        return note_hand_over(next, detail::gpio_reconfigure(state));
     }
+#endif
     auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
-    const std::size_t points = detail::points_of(next);
-    if (lines == nullptr || changes.size() != points) {
+    if (lines == nullptr || !simulated(old) || !simulated(next)) {
         return HalStatus::FAILED;
     }
-    try {
-        // Built aside: a FAILED before the placements leaves `state` as it
-        // was. A placement the shared state refuses may follow others it
-        // took, so on that FAILED the levels are not known (DI 13.5).
-        SimulatorChannel fresh;
-        fresh.shared = lines->shared;
-        fresh.shared_channel = lines->shared_channel;
-        fresh.writer = lines->writer;
-        if (fresh.shared != nullptr && !shared_lines(next, fresh)) {
-            return HalStatus::FAILED;
-        }
-        fresh.levels.assign(points, 0);
-        debounce_inputs(next, fresh);
-        for (std::size_t index = 0; index < points; ++index) {
-            const driver::LineChange& change = changes[index];
-            if (change.kind == driver::LineChangeKind::REPLACE ||
-                change.old_point >= lines->levels.size()) {
-                continue;
-            }
-            fresh.levels[index] = lines->levels[change.old_point];
-            if (change.old_point < lines->debounce.size()) {
-                // SAME: as it was; RECONFIGURE: its state, the stable level
-                // and a change pending, with the new duration.
-                const LineDebounce& was = lines->debounce[change.old_point];
-                fresh.debounce[index] =
-                    change.kind == driver::LineChangeKind::SAME
-                        ? was
-                        : was.with_period(fresh.debounce[index].period_ns());
-            }
-        }
-        if (!place_replaced(next, changes, fresh, *clock_)) {
-            return HalStatus::FAILED;
-        }
-        lines->levels = std::move(fresh.levels);
-        lines->line_of_point = std::move(fresh.line_of_point);
-        lines->debounce = std::move(fresh.debounce);
-    } catch (const std::bad_alloc&) {
-        return HalStatus::FAILED;  // nothing was changed
+    // Taken, so that a second call finds none.
+    const std::unique_ptr<SimulatorChannel> fresh = std::move(lines->prepared);
+    if (fresh == nullptr || changes.size() != fresh->levels.size()) {
+        return HalStatus::FAILED;
     }
+    // A placement the shared state refuses may follow others it took, so on
+    // that FAILED the levels are not known (DI 13.5).
+    try {
+        if (!place_replaced(next, changes, *fresh, *clock_)) {
+            return HalStatus::FAILED;
+        }
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;  // the levels found are read first
+    }
+    lines->levels = std::move(fresh->levels);
+    lines->line_of_point = std::move(fresh->line_of_point);
+    lines->debounce = std::move(fresh->debounce);
+    lines->found = std::move(fresh->found);
     return HalStatus::OK;
 }
 
@@ -813,6 +916,23 @@ driver::HalPlacement IoHal::placement(
     }
     return driver::HalPlacement{
         .helper = helper, .call_bound_ns = SIM_CALL_BOUND_NS, .reason = reason};
+}
+
+void IoHal::found_levels(const CompiledChannel& channel,
+                         const HalChannelState& state,
+                         std::span<driver::LineLevel> out) const noexcept {
+    std::fill(out.begin(), out.end(), driver::LineLevel::NOT_KNOWN);
+    std::span<const driver::LineLevel> found;
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        found = detail::gpio_found(state);
+    }
+#endif
+    if (const auto* const lines = dynamic_cast<const SimulatorChannel*>(&state);
+        lines != nullptr && simulated(channel)) {
+        found = lines->found;
+    }
+    std::copy_n(found.begin(), std::min(found.size(), out.size()), out.begin());
 }
 
 SCADA_RT HalStatus IoHal::read_inputs(const CompiledChannel& channel,
@@ -879,6 +999,11 @@ SCADA_RT HalStatus
 IoHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                      std::span<const HalWrite> writes,
                      std::span<HalWriteResult> results) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        return detail::gpio_write(state, writes, results);
+    }
+#endif
     return store(channel, state, writes, results, sim::Call::WRITE, *clock_);
 }
 
@@ -886,6 +1011,11 @@ SCADA_RT HalStatus
 IoHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                       std::span<const HalWrite> writes,
                       std::span<HalWriteResult> results) const noexcept {
+#if SCADA_IO_GPIO_V2
+    if (on_gpio(channel)) {
+        return detail::gpio_write(state, writes, results);
+    }
+#endif
     return store(channel, state, writes, results, sim::Call::SAFE, *clock_);
 }
 

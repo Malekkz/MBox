@@ -238,3 +238,19 @@ scada_add_dependency_case(system-interface-unknown-key
   LIST system-interface-unknown-key
   SYSTEM_INTERFACES system-interface-unknown-key
   EXPECT_ERROR "system interface 0: unknown key \"version\"")
+
+# Tests of gtest_shares_check.cmake (#678, D-413) on made-up CTest lists of
+# a small executable: a sound split, a suite renamed beside one that still
+# matches, an emulator before the program, and a test case in no test, in
+# two, and a test that selects none. Under a second.
+add_executable(scada-gtest-shares-fixture gtest_shares_fixture.cpp)
+target_link_libraries(scada-gtest-shares-fixture PRIVATE GTest::gtest_main)
+scada_target_defaults(scada-gtest-shares-fixture)
+add_test(NAME scada-gtest-shares-check-test
+  COMMAND "${CMAKE_COMMAND}"
+    "-DCHECKER=${PROJECT_SOURCE_DIR}/cmake/gtest_shares_check.cmake"
+    "-DFIXTURE=$<TARGET_FILE:scada-gtest-shares-fixture>"
+    "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/gtest-shares-check"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/gtest_shares_check_test.cmake")
+set_tests_properties(scada-gtest-shares-check-test PROPERTIES
+  LABELS unit TIMEOUT 60)

@@ -76,6 +76,13 @@ public:
     [[nodiscard]] virtual int request_lines(
         int chip, gpio_v2_line_request& request) const noexcept = 0;
 
+    // Main thread. GPIO_V2_LINE_SET_CONFIG_IOCTL on a line request: the
+    // configuration of every line of it, in place, no line released. Always
+    // the whole configuration: Linux 5.10 and 6.1 apply the flags even of a
+    // line given no direction (D-411).
+    [[nodiscard]] virtual int set_config(
+        int request, gpio_v2_line_config& config) const noexcept = 0;
+
     // Main thread. Where the chip `name` sits (DI 13.1).
     [[nodiscard]] virtual Placement placement(
         std::string_view name) const noexcept = 0;
@@ -87,6 +94,14 @@ public:
     // Scan thread. GPIO_V2_LINE_GET_VALUES_IOCTL on a line request: one
     // non-blocking system call (DI 13.3), no allocation.
     SCADA_RT [[nodiscard]] virtual int get_values(
+        int request, gpio_v2_line_values& values) const noexcept = 0;
+
+    // Scan thread. GPIO_V2_LINE_SET_VALUES_IOCTL on a line request, as
+    // get_values. 0 says that the kernel took the values, not that the line
+    // has them: a kernel whose controller drivers return nothing from a
+    // write (6.12 and before; some drivers at 6.15) answers 0 for a write
+    // its controller refused (D-411).
+    SCADA_RT [[nodiscard]] virtual int set_values(
         int request, gpio_v2_line_values& values) const noexcept = 0;
 };
 

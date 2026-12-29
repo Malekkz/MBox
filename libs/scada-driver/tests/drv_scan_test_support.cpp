@@ -60,7 +60,7 @@ constexpr std::string_view USAGE =
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
-    "           [--gone-at-held-write]\n"
+    "           [--gone-at-held-write] [--assume-realtime]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -93,6 +93,9 @@ constexpr std::string_view USAGE =
     "--gone-at-held-write makes the first set_safe_state on the main\n"
     "thread, the write of a line held across a generation change, answer\n"
     "GONE, and the reads too until the channel is closed.\n"
+    "--assume-realtime arms the slow-call rule of 13.1 as if the scan ran\n"
+    "under SCHED_FIFO, its scheduling unchanged (D-410). This program's\n"
+    "only; scada-io and the drivers refuse it.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
     "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
     "level=G reconfigures=H` is printed on standard error once the HAL is\n"
@@ -219,6 +222,10 @@ private:
         }
         if (arg == "--wrong-kind-point") {
             return optional_count(options_.wrong_kind_point, MAX_COUNT);
+        }
+        if (arg == "--assume-realtime") {
+            options_.settings.assume_realtime_for_tests = true;
+            return true;
         }
         return std::nullopt;
     }
@@ -452,6 +459,15 @@ HalPlacement ScriptedHal::placement(
                ? HalPlacement{.helper = false,
                               .call_bound_ns = TEST_CALL_BOUND_NS}
                : inner_.placement(channel, *scripted->inner);
+}
+
+void ScriptedHal::found_levels(const CompiledChannel& channel,
+                               const HalChannelState& state,
+                               std::span<LineLevel> out) const noexcept {
+    if (const auto* const scripted =
+            dynamic_cast<const ScriptedState*>(&state)) {
+        inner_.found_levels(channel, *scripted->inner, out);
+    }
 }
 
 SCADA_RT HalChannelState& ScriptedHal::inner_of(

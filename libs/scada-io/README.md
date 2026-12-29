@@ -68,14 +68,39 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   mapped memory (coding standard section 9, D-309).
 - `scada/io/sim_tool.h` is the tool's logic; `services/scada-io-sim` is its
   thin executable. Its usage: `scada-io-sim --help`.
-- The `gpio` backend, inputs only (slice 107-g, D-345; `src/gpio_backend.cpp`
+- The `gpio` backend (slices 107-g, D-345, and 107-g3, D-411; `src/gpio_backend.cpp`
   over `scada/io/gpio_kernel.h`), through the GPIO character device's
   version 2:
   - It is built where `<linux/gpio.h>` has version 2 (Linux 5.10 or later;
     CMake option `SCADA_IO_GPIO`, on by default). Without it a `gpio` channel
     is not run, and its `driver-channel-not-run` record says why.
-  - A `gpio` channel with an output is not run in this build (D-355; #525),
-    and `scada-io` refuses its configuration. None of its lines is requested.
+  - A `gpio` channel with an output is not run in this build, and the check
+    mode refuses it (CF-671), until 107-g3's last slice. The backend itself
+    opens and writes outputs, for the tests:
+    - Each output line has a request of its own. An output with a level at
+      the open (its safe state, or the level kept over a generation change)
+      is requested at it; a `hold` one is requested as it is, its level read,
+      and then kept as an output at that level.
+    - A write is one `set values` call. An OK says that the kernel took the
+      value, not that the line has it: Linux 6.12 and before, and some
+      controllers' drivers after it, drop the controller's error. An output
+      that must be confirmed needs a `feedback` line.
+    - A write that fails is its line's alone: the others still go.
+    - Name a line the same way in every version, by its offset or by its
+      name: a change from one to the other is taken as another line, so the
+      output takes its `on_shutdown` and then its `at_start` (D-404, D-411).
+    - A generation change or a reload hands the lines over (D-404, D-411):
+      an output whose line is the same stays in its request, untouched. A
+      request of inputs is kept when none of its lines changes, else made
+      again whole, and the kernel's debounce of its lines starts again. A
+      hand-over that fails is one WARNING, "gpio channel not handed over"
+      (MESSAGE_ID `io-gpio-channel-not-handed-over`), with CHANNEL, REASON
+      and POINTS; the channel is then closed and opened again, each
+      output that has a safe value at it.
+    - The level found at a `hold` open is shown as the output's target,
+      UNCERTAIN, until the first write (D-411).
+    - `hold` needs a controller that can read back an output line; where it
+      cannot, use `at_start: safe`.
   - The open finds the chip by its label among the chips' character
     devices, never by number, and requests the input lines of the enabled
     devices (DI 3.5): at most 64 lines and 10 attribute sets a request,
@@ -128,10 +153,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     the open makes the read answer GONE (ENODEV, DI 13.5): the channel is
     closed and opened again by its chip's label when the chip is back,
     without a restart (D-346). The framework ends a channel with outputs
-    too (D-351), but `scada-io` serves no output before 107-c2b-3, and the
-    backend's writes, with their GONE, come with it. This relies on the
-    kernel answering ENODEV to a request's `get values` once its chip is
-    removed. Recent kernels' GPIO character device does, and the gpio-sim
+    too (D-351), and the backend's writes answer GONE as its reads do. This
+    relies on the kernel answering ENODEV to a request's `get values` and
+    `set values` once its chip is removed. Recent kernels' GPIO character device does, and the gpio-sim
     test checks it on the pipeline's kernels; an older kernel may not
     notice the removal, and the read then fails otherwise (FAILED) or
     keeps answering, so the chip is not found again without a restart.
@@ -215,9 +239,15 @@ against the contract and the sources (#107).
   line, the reads; a refused debounce retried with 0 (a debounce left on
   the controller cleared), then with none, the decode's record, a bouncing
   line filtered, the reset of a failed read, one clock read per read.
+- `gpio_output_test.cpp`: the backend's outputs on the same kernel: the
+  level each open gives and what it does to the line on the way, a held
+  line, the requests, an open that fails at each step, the writes, a chip
+  that goes at each write.
 - `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer
   builds): 10,000 reads of a `gpio` channel allocate nothing, also with
-  lines debounced in the decode.
+  lines debounced in the decode, nor do 10,000 cycles of writes.
+- `scada-io-gpio-sim-hal-root-test` (`tests/integration/`, labels `root` and
+  `board`): the backend's outputs on `gpio-sim`, with no process.
 - `scada-io-gpio-sim-root-test` (`tests/integration/`, labels `root` and
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is
