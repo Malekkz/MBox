@@ -40,6 +40,7 @@ namespace {
 using driver::HalStatus;
 using driver::HalWrite;
 using driver::HalWriteResult;
+using driver::LineLevel;
 using driver::OpenKind;
 using test::FakeEvent;
 using test::FakeLine;
@@ -117,6 +118,13 @@ struct Board : Fixture {
 FakeEvent event(Kind kind, std::uint32_t offset,
                 std::optional<bool> driven = std::nullopt) {
     return FakeEvent{.kind = kind, .offset = offset, .driven = driven};
+}
+
+// The levels the last open found, by point.
+std::vector<LineLevel> found(const Board& board) {
+    std::vector<LineLevel> out(3, LineLevel::HIGH);
+    board.hal->found_levels(board.channel(), *board.state, out);
+    return out;
 }
 
 // --- The open --------------------------------------------------------------
@@ -217,12 +225,55 @@ TEST_P(GpioOutputHold, TheLineStaysAtTheLevelFound) {
                                     : event(Kind::REQUESTED, 1, std::nullopt);
     EXPECT_EQ(board.happened(1),
               (std::vector{requested, event(Kind::CONFIGURED, 1, held.high)}));
+    // As a write sees it, `active_low` applied (D-411).
+    std::vector<LineLevel> levels(2, LineLevel::NOT_KNOWN);
+    board.hal->found_levels(board.channel(), *board.state, levels);
+    EXPECT_EQ(levels, (std::vector{LineLevel::NOT_KNOWN,
+                                   held.high != active_low ? LineLevel::HIGH
+                                                           : LineLevel::LOW}));
     // The configuration in place says all of the line's settings again.
     std::uint64_t flags = 0;
     std::uint32_t debounce = 0;
     ASSERT_TRUE(board.kernel.settings_of(0, 1, flags, debounce));
     EXPECT_EQ(flags, GPIO_V2_LINE_FLAG_OUTPUT |
                          (active_low ? GPIO_V2_LINE_FLAG_ACTIVE_LOW : 0));
+}
+
+// Only a line held as it was has a level found: not one that the open gave
+// its level, nor an input.
+TEST(GpioOutputOpen, OnlyAHeldLineHasALevelFound) {
+    Board board(output("lamp", "1", "safe") + output("horn", "2", "hold"),
+                drives("lamp", "on") + drives("horn", "off"));
+    ASSERT_TRUE(board.compiled.status.ok()) << board.compiled.errors;
+    board.line(2).output = true;
+    board.line(2).driven = true;
+    board.line(2).high = true;
+    ASSERT_EQ(board.open(), HalStatus::OK);
+    EXPECT_EQ(found(board),
+              (std::vector{LineLevel::NOT_KNOWN, LineLevel::NOT_KNOWN,
+                           LineLevel::HIGH}));
+    // At a REOPEN both have a safe value, so neither is held.
+    board.hal->close_channel(board.channel(), *board.state);
+    board.state.reset();
+    ASSERT_EQ(board.open(OpenKind::REOPEN), HalStatus::OK);
+    EXPECT_EQ(found(board), std::vector(3, LineLevel::NOT_KNOWN));
+}
+
+// The stop step's NOT_REQUESTED (13.4; D-411): nothing is done to the line,
+// which may not even be there, and its neighbour is opened and written.
+TEST(GpioOutputOpen, AnOutputNotRequestedIsNotTouched) {
+    Board board(output("lamp", "1", "safe") + output("horn", "gone", "safe"),
+                drives("lamp", "off") + drives("horn", "off"));
+    ASSERT_TRUE(board.compiled.status.ok()) << board.compiled.errors;
+    driver::CompiledDevice& device =
+        board.compiled.config.channels.at(0).devices.at(0);
+    device.outputs.at(1).fail_safe.at_start = driver::AtStart::NOT_REQUESTED;
+    ASSERT_EQ(board.open(), HalStatus::OK);
+    EXPECT_EQ(board.kernel.events.size(), 2U);  // the button and the lamp
+    const Board::Written written = board.write({{1, true}, {2, true}}, true);
+    EXPECT_EQ(written.status, HalStatus::OK);
+    EXPECT_EQ(written.results,
+              (std::vector{HalWriteResult::OK, HalWriteResult::REFUSED}));
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -3786,7 +3786,8 @@ protected:
 
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
-    // BAD with NOT_INIT and logged uncertain once. The rows of a new
+    // at the level found, high (D-411), and logged uncertain once with it.
+    // The rows of a new
     // generation have no condition, and the lamp has its one `reopen` record
     // all the same, since the open set its level (#640, D-399).
     void expect_taken_over_as_a_reopen() {
@@ -3794,7 +3795,8 @@ protected:
         ASSERT_TRUE(logs(driver(), REOPEN)) << driver().err();
         const std::string& err = driver().err();
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
-        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
+        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN, R"(LEVEL="high")"}))
+            << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
         expect_one_reopen_record(err);
         expect_targets_after_a_reopen();
@@ -3809,11 +3811,13 @@ protected:
             << err;
     }
 
-    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    // The horn at the level found, UNCERTAIN; the lamp its safe value, not
+    // BAD.
     void expect_targets_after_a_reopen() {
         EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_BAD &&
-                   (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+            return value.quality == SCADA_QUALITY_UNCERTAIN &&
+                   value.quality_flags == SCADA_FLAG_LOCAL_TIME &&
+                   value.value == 1;
         }));
         EXPECT_TRUE(reads_so("d1.lamp", [](const scada_value& value) {
             return value.quality != SCADA_QUALITY_BAD && value.value == 1;

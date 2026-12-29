@@ -931,6 +931,24 @@ void ScanRunner::log_uncertain(std::int64_t now) noexcept {
     }
 }
 
+namespace {
+
+// LEVEL of `io-output-level-uncertain` (11.3; D-411): the line's level as a
+// write sets it, not the tag's value.
+std::string_view level_word(LineLevel level) noexcept {
+    switch (level) {
+        case LineLevel::LOW:
+            return "low";
+        case LineLevel::HIGH:
+            return "high";
+        case LineLevel::NOT_KNOWN:
+            break;
+    }
+    return "unknown";
+}
+
+}  // namespace
+
 bool ScanRunner::log_uncertain_record(const Uncertain& record) noexcept {
     if (log_ == nullptr || clock_ == nullptr ||
         record.key >= output_keys_.size()) {
@@ -942,10 +960,14 @@ bool ScanRunner::log_uncertain_record(const Uncertain& record) noexcept {
         return log_->push(
             LogLevel::WARNING, clock_->realtime_ns(),
             "a local output's channel was opened again with the output as "
-            "it was: its level is not known until its next write",
+            "it was: its level is not one this process set, until its next "
+            "write",
             {{"MESSAGE_ID", "io-output-level-uncertain"},
              {"CHANNEL", scan_->channel_name(index)},
              {"OUTPUT", scan_->output_name(index, output)},
+             {"LEVEL", level_word(opener_ != nullptr
+                                      ? opener_->found_level(index, output)
+                                      : LineLevel::NOT_KNOWN)},
              {"EPISODES", count}});
     } catch (const std::bad_alloc&) {
         return false;

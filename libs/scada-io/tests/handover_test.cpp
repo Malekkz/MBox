@@ -354,6 +354,46 @@ TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
     }
 }
 
+// The lamp's level found at the open and then at the hand-over, for a lamp
+// held at both; `replaced` changes its polarity, which makes it a new output.
+void found_at_open_and_hand_over(bool replaced,
+                                 std::array<driver::LineLevel, 2>& out) {
+    HandedOver handed;
+    Keys old_keys;
+    old_keys.lamp = "line: 2, direction: output, at_start: hold";
+    Keys next = old_keys;
+    if (replaced) {
+        next.lamp += ", active_low: true";
+    }
+    open_and_write(handed, old_keys, next);
+    ASSERT_FALSE(testing::Test::HasFatalFailure());
+    std::array<driver::LineLevel, 3> found{};
+    handed.hal->found_levels(handed.old->config.channels.at(0), *handed.state,
+                             found);
+    out[0] = found[2];
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
+    handed.hal->found_levels(handed.next->config.channels.at(0), *handed.state,
+                             found);
+    out[1] = found[2];
+}
+
+// The levels found are the last call's (DI 13.5; D-411): after the open the
+// held lamp's; after a hand-over none for a lamp kept, and the fresh line's
+// for one that is new and held.
+TEST(HandOverReconfigure, TheLevelsFoundAreTheLastCalls) {
+    using driver::LineLevel;
+    std::array<LineLevel, 2> kept{};
+    found_at_open_and_hand_over(false, kept);
+    EXPECT_EQ(kept[0], LineLevel::LOW);
+    EXPECT_EQ(kept[1], LineLevel::NOT_KNOWN);
+    std::array<LineLevel, 2> replaced{};
+    found_at_open_and_hand_over(true, replaced);
+    EXPECT_EQ(replaced[0], LineLevel::LOW);
+    // The fresh line is low on the wire, which is on for `active_low`.
+    EXPECT_EQ(replaced[1], LineLevel::HIGH);
+}
+
 // FAILED leaves the state as it was, still good for its close: changes not
 // sized to `next`, and a channel of a backend that does not reconfigure.
 TEST(HandOverReconfigure, AFailedReconfigurationChangesNothing) {

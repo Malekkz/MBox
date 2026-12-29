@@ -111,6 +111,7 @@ public:
     void size_points(std::size_t points) {
         debounce_.assign(points, LineDebounce{});
         output_of_.assign(points, NO_OUTPUT);
+        found_.assign(points, driver::LineLevel::NOT_KNOWN);
     }
 
     // Takes the request `descriptor` of the output line of `point`, one of
@@ -120,6 +121,15 @@ public:
     void add_output(std::uint32_t point, int descriptor) {
         output_of_[point] = static_cast<std::uint32_t>(outputs_.size());
         outputs_.push_back(descriptor);
+    }
+
+    // The line of `point`, one of `size_points`'s, was found at `high` and is
+    // held there.
+    void found(std::uint32_t point, bool high) noexcept {
+        found_[point] = high ? driver::LineLevel::HIGH : driver::LineLevel::LOW;
+    }
+    [[nodiscard]] std::span<const driver::LineLevel> found() const noexcept {
+        return found_;
     }
 
     // The request of the output line of `point`, -1 if it is none.
@@ -157,6 +167,7 @@ private:
     // point's is in it.
     std::vector<int> outputs_;
     std::vector<std::uint32_t> output_of_;
+    std::vector<driver::LineLevel> found_;  // by the point's index
     bool decodes_ = false;
 };
 
@@ -447,10 +458,12 @@ GpioOpened wanted_lines(ChipLines& chip, const CompiledChannel& channel,
                         WantedLines& wanted) {
     std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
-        for (const CompiledPoint& point : device.points) {
+        for (std::uint32_t at = 0; at < device.points.size(); ++at) {
+            const CompiledPoint& point = device.points[at];
             const std::uint32_t this_point = index++;
             const PointBinding* binding = point_binding(point);
-            if (!device.enabled || binding == nullptr || !binding->digital) {
+            if (!device.enabled || binding == nullptr || !binding->digital ||
+                driver::leaves_line_out(device, at)) {
                 continue;
             }
             std::uint32_t offset = 0;
@@ -818,11 +831,13 @@ void drive(gpio_v2_line_config& config, std::uint64_t flags,
 // The request of `line` alone, into `descriptor`: with a level, as an output
 // at it from the request on; without one, as it is, its level then read and
 // the line made an output at that level (DI 13.4, CS B.2). An errno value;
-// on one, `descriptor` may hold the request, for the caller to close. The
+// on one, `descriptor` may hold the request, for the caller to close. On 0
+// `level_found` is the level read, none for a line given one. The
 // kernel refuses a bias of a line given no direction, so a held line gets
 // its bias with its direction.
 int request_output(const gpio::Kernel& kernel, int chip,
-                   const WantedOutput& line, int& descriptor) noexcept {
+                   const WantedOutput& line, int& descriptor,
+                   std::optional<bool>& level_found) noexcept {
     gpio_v2_line_request request{};
     gpio::set_name(request.consumer, CONSUMER);
     gpio::offsets(request).front() = line.offset;
@@ -845,7 +860,8 @@ int request_output(const gpio::Kernel& kernel, int chip,
         return error;
     }
     gpio_v2_line_config config{};
-    drive(config, line.flags, (found.bits & ONLY_LINE) != 0);
+    level_found = (found.bits & ONLY_LINE) != 0;
+    drive(config, line.flags, *level_found);
     return kernel.set_config(descriptor, config);
 }
 
@@ -862,13 +878,18 @@ GpioOpened open_outputs(const gpio::Kernel& kernel, int chip,
             }
             Descriptor request(kernel);
             int descriptor = -1;
-            const int error = request_output(kernel, chip, line, descriptor);
+            std::optional<bool> level_found;
+            const int error =
+                request_output(kernel, chip, line, descriptor, level_found);
             request.take(descriptor);
             if (error != 0) {
                 return refused(error, std::string(line.name));
             }
             held.add_output(line.point, request.get());
             (void)request.release();
+            if (level_found) {
+                held.found(line.point, *level_found);
+            }
         }
     }
     return opened();
@@ -995,6 +1016,13 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
 }
 
 }  // namespace
+
+std::span<const driver::LineLevel> gpio_found(
+    const HalChannelState& state) noexcept {
+    const auto* const lines = dynamic_cast<const GpioChannel*>(&state);
+    return lines != nullptr ? lines->found()
+                            : std::span<const driver::LineLevel>{};
+}
 
 GpioOpened gpio_open(const gpio::Kernel& kernel, const CompiledChannel& channel,
                      driver::OpenKind kind,

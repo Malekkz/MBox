@@ -240,10 +240,32 @@ TEST_F(StopStepTest, ADisabledDeviceOfAnEnabledChannelIsSkipped) {
     EXPECT_EQ(count_with(logged(), "lamp_cmd"), 0U);
 }
 
-// Every output is requested as hold whatever its `at_start`: the horn's
-// `at_start: safe` would drive it low at the open, and its on_shutdown is
-// hold, so the step must leave it high.
-TEST_F(StopStepTest, EveryOutputIsOpenedAsHoldWhateverItsAtStart) {
+// `on_shutdown: hold` is "not touched" (CS B.4; the committee's Q3 on
+// 107-g3, D-411): the horn's line, left an input by a reset, stays one. Its
+// neighbour is requested and written.
+TEST_F(StopStepTest, TheLineOfAHoldOutputIsNotRequested) {
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+}
+
+// Nor is that of an output the step may not write.
+TEST_F(StopStepTest, TheLineOfAnOutputNotCarriedOutIsNotRequested) {
+    lines_hal_.holds_outputs = true;
+    compile("");
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.held, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+}
+
+// No output's `at_start` is applied: the horn's `at_start: safe` would
+// drive it low at the open, and its on_shutdown is hold, so the step must
+// leave it high.
+TEST_F(StopStepTest, NoOutputsAtStartIsApplied) {
     ASSERT_EQ(
         config_.channels.at(0).devices.at(0).outputs.at(1).fail_safe.at_start,
         AtStart::SAFE);

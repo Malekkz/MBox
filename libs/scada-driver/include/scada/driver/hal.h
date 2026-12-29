@@ -15,6 +15,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -114,12 +115,34 @@ enum class OpenKind : std::uint8_t { START = 1, REOPEN };
 // level as the output's fail-safe write (D-351).
 [[nodiscard]] inline bool opens_at_safe(const CompiledOutput& output,
                                         OpenKind kind) noexcept {
-    if (!output.held.empty() || !output.fail_safe.safe.has_value()) {
+    if (!output.held.empty() || !output.fail_safe.safe.has_value() ||
+        output.fail_safe.at_start == AtStart::NOT_REQUESTED) {
         return false;
     }
     return kind == OpenKind::REOPEN ||
            output.fail_safe.at_start == AtStart::SAFE;
 }
+
+// Whether an open requests `output`'s line at all: not when its `at_start`
+// is NOT_REQUESTED (13.4; D-411). The backend then leaves the line out as it
+// leaves out a disabled device's: not looked for, not requested, not
+// written; a write that names it is REFUSED.
+[[nodiscard]] inline bool requests_line(const CompiledOutput& output) noexcept {
+    return output.fail_safe.at_start != AtStart::NOT_REQUESTED;
+}
+// The same by the line: whether point `point` of `device` is the target of
+// an output whose line an open does not request.
+[[nodiscard]] inline bool leaves_line_out(const CompiledDevice& device,
+                                          std::uint32_t point) noexcept {
+    return std::ranges::any_of(
+        device.outputs, [point](const CompiledOutput& output) {
+            return output.point == point && !requests_line(output);
+        });
+}
+
+// The level found on an output's line (`found_levels`), as a HalWrite's: HIGH
+// is what a write of 1 sets, after the line's `active_low`.
+enum class LineLevel : std::uint8_t { NOT_KNOWN = 0, LOW, HIGH };
 
 // What a line of a channel's new configuration keeps of the old one, at a
 // hand-over (13.5; 0.55, D-404). SAME: the same physical line, every
@@ -211,6 +234,18 @@ public:
     [[nodiscard]] virtual HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
+
+    // Main thread, as `placement`: after an OK open_channel, or an OK
+    // reconfigure_channel, on `state`, before the state is handed over
+    // (13.5; D-411). `out[i]`, for the point `i` of `channel`, gets the level
+    // that call found on an output line it requested as it was (hold), and
+    // keeps it at; NOT_KNOWN for any other point, and where the backend
+    // could not read it. The caller sizes `out` to the channel's points.
+    // Makes no system call and allocates nothing: what it gives was read by
+    // the call and kept in `state`.
+    virtual void found_levels(const CompiledChannel& channel,
+                              const HalChannelState& state,
+                              std::span<LineLevel> out) const noexcept = 0;
 
     // Loader or main thread (13.5's hand-over; 0.55, D-404). What each line
     // of `next` keeps of `old`, the same channel in two configurations:

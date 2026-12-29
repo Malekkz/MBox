@@ -66,7 +66,8 @@ enum class TakeOver : std::uint8_t {
 class ChannelSlot {
 public:
     // Room for a seed per point of the channel's `points` (D-404).
-    explicit ChannelSlot(std::size_t points = 0) : seeds_(points) {}
+    explicit ChannelSlot(std::size_t points = 0)
+        : seeds_(points), found_(points, LineLevel::NOT_KNOWN) {}
     // Main thread, before a `hand_over` as HANDED: point `point` (its index
     // in the channel) shows `seed` at the take-over (D-404). Published by
     // the release store of OPEN, as the state is.
@@ -74,6 +75,29 @@ public:
         if (point < seeds_.size()) {
             seeds_[point] = seed;
         }
+    }
+    // Main thread, before a `hand_over`: the level the open found on each
+    // output line it holds, by the point's index in the channel, for the HAL
+    // to set (`Hal::found_levels`; D-411). Published by the release store of
+    // OPEN, as the state is; the scan thread only reads it, and the main
+    // thread writes it again only once the state was given back.
+    [[nodiscard]] std::span<LineLevel> found_to_set() noexcept {
+        return found_;
+    }
+    // Main thread, as `found_to_set`, for a hand-over as HANDED: an output
+    // with a seed keeps its target as it was, so no level found is shown
+    // for it, whatever the backend gave (D-404, D-411).
+    void forget_found_of_seeded() noexcept {
+        for (std::size_t point = 0; point < seeds_.size(); ++point) {
+            if (seeds_[point].has_value()) {
+                found_[point] = LineLevel::NOT_KNOWN;
+            }
+        }
+    }
+    // Scan thread, after reading OPEN; or the main thread, for its records.
+    // NOT_KNOWN for a point out of range.
+    SCADA_RT [[nodiscard]] LineLevel found(std::size_t point) const noexcept {
+        return point < found_.size() ? found_[point] : LineLevel::NOT_KNOWN;
     }
     // Scan thread, after reading OPEN with a HANDED take-over: the seeds,
     // which it takes; the main thread no longer touches them.
@@ -180,6 +204,7 @@ private:
     std::atomic<TakeOver> take_over_{TakeOver::START};
     std::atomic<bool> movable_{false};
     std::vector<std::optional<OutputSeed>> seeds_;
+    std::vector<LineLevel> found_;
     std::atomic<bool> abandoned_{false};
     std::atomic<std::int64_t> call_bound_ns_{MAX_CALL_BOUND_NS};
 };
@@ -230,6 +255,11 @@ public:
         return *mailboxes_[index];
     }
     [[nodiscard]] std::size_t size() const noexcept { return slots_.size(); }
+    // Main thread: the level that the last open of channel `index` found on
+    // the line of its output `output`, counted over the channel's devices in
+    // order; NOT_KNOWN out of range (D-411).
+    [[nodiscard]] LineLevel found_level(std::size_t index,
+                                        std::size_t output) const noexcept;
 
     // Main thread, outside the cycle: first takes back every state the scan
     // thread gave back (GONE: closed, destroyed, its end logged, its retry

@@ -12,6 +12,7 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
@@ -19,6 +20,7 @@
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/types.h"
 
@@ -525,9 +527,12 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // Before RUNNING is published: a requester that sees it finds the
     // outputs' rows and targets settled, and the main thread their counts.
     if (take_over == TakeOver::REOPEN) {
-        reopen_outputs(channel);
-    } else if (take_over == TakeOver::HANDED) {
-        show_seeds(channel, *slot);
+        reopen_outputs(channel, *slot);
+    } else {
+        if (take_over == TakeOver::HANDED) {
+            show_seeds(channel, *slot);
+        }
+        show_found(channel, *slot);
     }
     publish_devices(channel, DeviceStatus::RUNNING);
     // The rows see the device usable at this cycle's evaluation: that edge
@@ -535,7 +540,8 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // the reopen took (reopen_outputs) is APPLIED and is not sent again.
 }
 
-SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
+SCADA_RT void ScanEngine::reopen_outputs(Channel& channel,
+                                         const ChannelSlot& slot) noexcept {
     const CompiledChannel& compiled = *channel.served.compiled;
     const std::int64_t now = clock_->monotonic_ns();
     TagSink& tags = *channel.served.tags;
@@ -559,7 +565,10 @@ SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
                              out.fail_safe.safe_shown);
                 continue;
             }
-            show_not_init(channel, device, out.point);
+            // Its level is the one the open found, or not known.
+            if (!show_level(channel, slot, device, out)) {
+                show_not_init(channel, device, out.point);
+            }
             // A held output was never driven by this process (W1): its
             // level was never one it set, so no reopen of it is counted.
             if (out.held.empty()) {
@@ -571,6 +580,46 @@ SCADA_RT void ScanEngine::reopen_outputs(Channel& channel) noexcept {
     }
     tags.delivery_ends();
     publish_fail_safe_states(channel);
+}
+
+SCADA_RT void ScanEngine::show_found(Channel& channel,
+                                     const ChannelSlot& slot) noexcept {
+    // The open at START holds an output without a level of its own at the
+    // level it found (13.4; D-411), and a hand-over does so for an output
+    // that is new. A kept output's line was not opened: nothing found.
+    const CompiledChannel& compiled = *channel.served.compiled;
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;
+        }
+        for (const CompiledOutput& output : each.outputs) {
+            (void)show_level(channel, slot, device, output);
+        }
+    }
+    tags.delivery_ends();
+}
+
+SCADA_RT bool ScanEngine::show_level(Channel& channel, const ChannelSlot& slot,
+                                     std::uint32_t device,
+                                     const CompiledOutput& output) noexcept {
+    const LineLevel found =
+        slot.found(channel.first_point[device] + output.point);
+    if (found == LineLevel::NOT_KNOWN) {
+        return false;
+    }
+    const std::optional<TagValue> value = value_at_level(
+        channel.served.compiled->devices[device].points[output.point], output,
+        found == LineLevel::HIGH);
+    if (!value.has_value()) {
+        return false;
+    }
+    // As after an OK write (8.10): UNCERTAIN with LOCAL_TIME, never GOOD. It
+    // is not the value written last: nothing of this process set it.
+    settle_point(channel, device, output.point, HalWriteResult::OK, *value);
+    return true;
 }
 
 SCADA_RT void ScanEngine::show_seeds(Channel& channel,

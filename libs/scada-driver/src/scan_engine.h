@@ -348,8 +348,8 @@ public:
         const OutputAt& place) const noexcept;
     // Main thread, after the scan thread has ended: the last level known of
     // that output's line, which is never read back (13.2): the value last
-    // written OK. Nothing before a write, or after one whose result is not
-    // known.
+    // written OK, or before a write the level its open found (D-411). Nothing
+    // when neither is known, or after a write whose result is not.
     [[nodiscard]] std::optional<TagValue> last_level(
         const OutputAt& place) const noexcept;
     // The same as the HAL got it: what the next generation requests the line
@@ -693,10 +693,20 @@ private:
     // At the take-over of a reopened state (13.5; the committee on #525,
     // D-351): each output's row told of the reopen (FailSafeTable::
     // reopened), the target of an output the open requested at its safe
-    // value shown as that write's, and that of any other output BAD with
-    // NOT_INIT, its level not known, with its reopen counted for the main
-    // thread.
-    SCADA_RT void reopen_outputs(Channel& channel) noexcept;
+    // value shown as that write's, and that of any other output at the level
+    // the open found (D-411), or BAD with NOT_INIT when it is not known,
+    // with its reopen counted for the main thread.
+    SCADA_RT void reopen_outputs(Channel& channel,
+                                 const ChannelSlot& slot) noexcept;
+    // At any other take-over: each output whose level the open found, and
+    // holds, shown at it (D-411); every other target is left as it is.
+    SCADA_RT void show_found(Channel& channel,
+                             const ChannelSlot& slot) noexcept;
+    // The target of `output` of `device` at the level the open found; false,
+    // with nothing written, when none was found or no value stands for it.
+    SCADA_RT bool show_level(Channel& channel, const ChannelSlot& slot,
+                             std::uint32_t device,
+                             const CompiledOutput& output) noexcept;
     // The HANDED take-over (D-404): each output seeded shows its target as
     // the previous generation left it; the seeds are taken.
     SCADA_RT void show_seeds(Channel& channel, ChannelSlot& slot) noexcept;
