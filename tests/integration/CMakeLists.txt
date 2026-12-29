@@ -557,7 +557,7 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
   ENVIRONMENT ${scan_env}
   SHARES
     scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
-    io-process "IoProcess:IoControlLost:IoDisabledProcess" 150
+    io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
     io-outputs "IoOutputCommands:IoOutputChange:IoOutputs:IoCommands" 180
   EXCLUDE ${scan_own_tests}
   TIMEOUT 240)
