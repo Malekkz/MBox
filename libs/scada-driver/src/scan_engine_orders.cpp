@@ -450,10 +450,7 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
             channel.counters->orders_written.fetch_add(
                 channel.writes.size(), std::memory_order_relaxed);
         }
-        if (duration_ns > SLOW_HAL_CALL_NS) {
-            channel.counters->slow_calls.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        }
+        note_call(channel, duration_ns);
         if (status != HalStatus::OK) {
             // The channel was not usable. Each write keeps the result the
             // backend gave its line, NOT_WRITTEN where it gave none, so that
