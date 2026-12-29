@@ -29,6 +29,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_test.cpp
     failure_test.cpp
     hal_test.cpp
+    hand_over_order_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
     helper_mailbox_test.cpp
