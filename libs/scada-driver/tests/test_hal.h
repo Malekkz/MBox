@@ -48,8 +48,8 @@ struct TestLines {
     bool absent = false;        // open_channel answers ABSENT
     bool failing_open = false;  // open_channel answers FAILED
     // reconfigure_channel answers FAILED (D-404's fallback); its calls.
-    bool not_reconfiguring = false;  // reconfigures() answers false
     bool failing_reconfigure = false;
+    bool not_reconfiguring = false;  // reconfigures() answers false
     // The channel, by its old name, whose release_lines or whose
     // reconfigure_channel is FAILED; the latter after its first request.
     std::string failing_release_of;
@@ -126,6 +126,10 @@ struct TestLines {
     // Called at the start of each read_inputs when set: a test moves its
     // clock here to make the call slow.
     std::function<void()> before_read;
+    // The same at the start of each write_outputs and of each
+    // set_safe_state call (13.1's slow calls, D-410).
+    std::function<void()> before_write;
+    std::function<void()> before_safe;
     // Called at the start of each close_channel when set: what a test must
     // see done before the lines are released.
     std::function<void()> before_close;

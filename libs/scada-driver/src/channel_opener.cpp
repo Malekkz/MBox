@@ -389,7 +389,8 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
         slots_[index]->forget_found_of_seeded();
     }
     slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
-                             take_over);
+                             take_over,
+                             placed.reason != PlacementReason::SCAN_EXPLICIT);
     log_placement(index, placed, {});
     return true;
 }

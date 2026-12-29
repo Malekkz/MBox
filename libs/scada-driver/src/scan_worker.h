@@ -122,6 +122,14 @@ public:
     // with `context`; it must be SCADA_RT (no allocation, no lock, no
     // system call). None by default. The scan thread of a driver process
     // publishes its tag sinks' counts from it (107-c1b1, D-305).
+    // For tests only (D-410), before start() or run(): 13.1's slow-call
+    // rule is armed as under SCHED_FIFO whatever the scheduling. The policy
+    // itself is not changed, and `io-scan-realtime` reports the real one;
+    // one WARNING `io-realtime-assumed` says the rule is armed by
+    // assumption. False by default; only a test's command line sets it.
+    void assume_realtime_for_tests(bool assumed) noexcept {
+        assume_realtime_ = assumed;
+    }
     void set_cycle_hook(void (*hook)(void*) noexcept, void* context) noexcept {
         hook_ = hook;
         hook_context_ = context;
@@ -184,6 +192,7 @@ public:
 private:
     SCADA_RT void cycle_loop() noexcept;
     void log_realtime(const RealtimeOutcome& outcome) noexcept;
+    void log_realtime_assumed() noexcept;
 
     ScanEngine* engine_;
     std::optional<ScanPeriod> owned_;
@@ -198,6 +207,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> realtime_applied_{false};
+    bool assume_realtime_ = false;
     std::atomic<int> realtime_error_{0};
     std::atomic<std::uint64_t> progress_{0};
     std::atomic<std::uint64_t> overruns_{0};

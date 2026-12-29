@@ -351,9 +351,7 @@ SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
                                      std::int64_t duration_ns) noexcept {
     channel.counters->safe_writes.fetch_add(channel.safe_writes.size(),
                                             std::memory_order_relaxed);
-    if (duration_ns > SLOW_HAL_CALL_NS) {
-        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    note_call(channel, duration_ns);
     if (status != HalStatus::OK) {
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;

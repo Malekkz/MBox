@@ -603,6 +603,9 @@ SCADA_RT HalStatus
 TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                        std::span<const HalWrite> writes,
                        std::span<HalWriteResult> results) const noexcept {
+    if (lines_->before_write) {
+        lines_->before_write();
+    }
     ++lines_->write_calls;
     lines_->last_write_call = ++lines_->calls;
     note_closed(*lines_, state);
@@ -622,6 +625,9 @@ SCADA_RT HalStatus
 TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<const HalWrite> writes,
                         std::span<HalWriteResult> results) const noexcept {
+    if (lines_->before_safe) {
+        lines_->before_safe();
+    }
     lines_->last_safe_call = ++lines_->calls;
     note_closed(*lines_, state);
     if (lines_->gone.load()) {
