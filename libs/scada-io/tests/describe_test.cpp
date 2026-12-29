@@ -434,8 +434,6 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
     EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
-// A gpio or iio channel is compiled and not run until its backend is
-// built (DI 11.3).
 // An output on a `gpio` channel (D-305, amended): the run-time compile
 // accepts it and marks the channel not run, so a tree active before an
 // upgrade still starts; the check mode's compile refuses it, once, at its
@@ -484,7 +482,10 @@ TEST(IoDescribe, AHelperChannelOutputIsCf671InTheCheckAndNotRunAtRunTime) {
                     .status.ok());
 }
 
-TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
+// A gpio channel with an output is compiled and not run until the gpio
+// outputs come (DI 11.3); an iio channel is compiled and run (107-h1,
+// D-403).
+TEST(IoDescribe, GpioAndIioChannelsAreCompiled) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
     ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
@@ -496,6 +497,7 @@ TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
         "backend: iio, device: adc0",
         "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(iio.status.ok()) << iio.errors;
+    EXPECT_TRUE(iio.config.channels.at(0).not_run.empty());
     const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
     ASSERT_NE(voltage, nullptr);
     EXPECT_FALSE(voltage->digital);
@@ -673,19 +675,90 @@ TEST(IoDescribe, AProfileOnAnOutputGivesCf665) {
         << compiled.errors;
 }
 
-// CF-646 (#136 c69, D-363) is for an explicit write encoding of a frame
-// protocol: io has none, and its HAL's lists (one write of the line) are
-// its own, so an io output whose target has `invert: true` compiles.
-TEST(IoDescribe, AnInvertedOutputLineIsNoEncoding) {
-    const IoCompiled compiled = compile_io(io_tree(
+// `invert: true` on a scada-io line is refused, output or input (CF-672,
+// #664, D-363 amended): a line's inversion is `active_low`, which the
+// kernel applies to writes, `at_start` and the stop step too. A frame
+// protocol keeps its `invert` (EncodeWrite.APlainInvertedPulseIsNoEncoding).
+TEST(IoDescribe, AnInvertedLineIsCf672) {
+    const IoCompiled output = compile_io(io_tree(
         SIM,
         "          - { name: lamp, access: rw, storage: volatile, invert: "
         "true, address: { line: 5, direction: output, at_start: safe } }\n",
         "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
         "target: d1.lamp, no_feedback: true }\n"));
-    EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
-    EXPECT_EQ(compiled.errors.find("CF-646"), std::string::npos)
-        << compiled.errors;
+    EXPECT_FALSE(output.status.ok());
+    EXPECT_NE(output.errors.find("CF-672"), std::string::npos) << output.errors;
+    EXPECT_NE(output.errors.find("lamp: invert is not used on scada-io "
+                                 "lines; use active_low"),
+              std::string::npos)
+        << output.errors;
+    const IoCompiled input = compile_io(
+        io_tree(SIM,
+                "          - { name: button, invert: true, address: { line: 3, "
+                "direction: input } }\n"));
+    EXPECT_FALSE(input.status.ok());
+    EXPECT_NE(input.errors.find("CF-672"), std::string::npos) << input.errors;
+    EXPECT_NE(input.errors.find("button: invert is not used"),
+              std::string::npos)
+        << input.errors;
+}
+
+// A bit's `invert` (CS 5.4) is the same second inversion on the bit's tag,
+// so it is CF-672 too, at the bit's key (the C++ review of PR 665). A bit
+// given by its name alone, or with `invert: false`, is accepted. Whether
+// `bits` belong on a scada-io point at all is another question.
+TEST(IoDescribe, AnInvertedBitIsCf672) {
+    const IoCompiled inverted = compile_io(
+        io_tree(SIM,
+                "          - { name: button, bits: { 0: { name: b0, invert: "
+                "true }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_FALSE(inverted.status.ok());
+    EXPECT_NE(inverted.errors.find("CF-672"), std::string::npos)
+        << inverted.errors;
+    EXPECT_NE(inverted.errors.find("b0: invert is not used on scada-io lines"),
+              std::string::npos)
+        << inverted.errors;
+    const IoCompiled plain = compile_io(io_tree(
+        SIM,
+        "          - { name: button, bits: { 0: { name: b0, invert: "
+        "false }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_EQ(plain.errors.find("CF-672"), std::string::npos) << plain.errors;
+}
+
+// And on an analog point, simulator or iio: the rule is every io point's.
+TEST(IoDescribe, AnInvertedAnalogPointIsCf672) {
+    for (const char* channel : {SIM, "backend: iio, device: adc0"}) {
+        const IoCompiled compiled = compile_io(
+            io_tree(channel,
+                    "          - { name: level, invert: true, address: { "
+                    "channel: in_voltage0 } }\n"));
+        EXPECT_FALSE(compiled.status.ok()) << channel;
+        EXPECT_NE(compiled.errors.find("level: invert is not used"),
+                  std::string::npos)
+            << channel << "\n"
+            << compiled.errors;
+    }
+}
+
+// `active_low` is the line's inversion, and `invert: false` changes nothing:
+// both are accepted (#664).
+TEST(IoDescribe, ActiveLowAndInvertFalseAreAccepted) {
+    const IoCompiled active_low = compile_io(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: safe, active_low: true } }\n"
+        "          - { name: button, address: { line: 3, direction: input, "
+        "active_low: true } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_TRUE(active_low.status.ok()) << active_low.errors;
+    const IoCompiled not_inverted = compile_io(io_tree(
+        SIM,
+        "          - { name: button, invert: false, address: { line: 3, "
+        "direction: input } }\n"));
+    EXPECT_TRUE(not_inverted.status.ok()) << not_inverted.errors;
+    EXPECT_EQ(not_inverted.errors.find("CF-672"), std::string::npos)
+        << not_inverted.errors;
 }
 
 // Every profile B.3 allows is accepted, its keys compiled.

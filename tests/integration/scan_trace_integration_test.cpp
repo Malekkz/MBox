@@ -138,12 +138,15 @@ TEST(ScanTrace, PollsAndReadErrorsMakeOnlyTheCallsOf13_3) {
 
 // Orders reached write_outputs, at most one per cycle on one line, and
 // every one written was answered: the command thread reads the last
-// cycle's outcomes after the stop.
+// cycle's outcomes after the stop. With orders the probe runs on past 300
+// cycles until one is written (#669).
 void expect_orders_answered(const std::string& out) {
     const long answered = field(out, "answered");
     const long written = field(out, "written");
+    const long cycles = field(out, "cycles");
+    EXPECT_GE(cycles, 300) << out;
     EXPECT_GT(written, 0) << out;
-    EXPECT_LE(written, 300) << out;
+    EXPECT_LE(written, cycles) << out;
     EXPECT_GE(answered, written) << out;
 }
 
@@ -154,7 +157,9 @@ void expect_order_calls(const scada::test::TraceResult& result,
     const OrderCalls calls = order_calls(result, command_fd);
     EXPECT_TRUE(calls.strays.empty())
         << "calls outside 13.3, by number(descriptor): " << calls.strays;
-    EXPECT_EQ(calls.cycles, 300U);
+    // One mark per cycle the probe ran.
+    EXPECT_EQ(static_cast<long>(calls.cycles), field(result.out, "cycles"))
+        << result.out;
     EXPECT_GT(calls.writes, 0U);
     EXPECT_LE(calls.most_in_a_cycle, 1U);
 }
@@ -162,29 +167,38 @@ void expect_order_calls(const scada::test::TraceResult& result,
 // The probe run with orders every cycle (`--orders`, or `--orders-full-wake`
 // with the command thread's eventfd counter full): at most one write per
 // cycle, of the command thread's eventfd only, and every order written
-// answered. The link has no order eventfd (-1).
-void expect_no_read_and_at_most_one_wake(const std::string& mode) {
+// answered. The link has no order eventfd (-1). Returns the probe's line.
+std::string expect_no_read_and_at_most_one_wake(const std::string& mode) {
     const scada::test::TraceResult result = trace_probe(mode);
-    ASSERT_TRUE(result.traced);
-    ASSERT_EQ(result.exit_code, 0) << result.out;
-    ASSERT_EQ(result.marked_parts, 1) << result.out;
+    EXPECT_TRUE(result.traced);
+    EXPECT_EQ(result.exit_code, 0) << result.out;
+    EXPECT_EQ(result.marked_parts, 1) << result.out;
     const long command_fd = field(result.out, "command_fd");
     EXPECT_EQ(field(result.out, "order_fd"), -1) << result.out;
-    ASSERT_GE(command_fd, 0) << result.out;
+    EXPECT_GE(command_fd, 0) << result.out;
+    if (!result.traced || result.exit_code != 0 || result.marked_parts != 1 ||
+        command_fd < 0) {
+        return result.out;
+    }
     expect_orders_answered(result.out);
     expect_order_calls(result, static_cast<int>(command_fd));
     (void)std::fputs(("probe: " + result.out).c_str(), stdout);
+    return result.out;
 }
 
 TEST(ScanTrace, OrdersMakeNoReadAndAtMostOneWakePerCycle) {
-    expect_no_read_and_at_most_one_wake("--orders");
+    (void)expect_no_read_and_at_most_one_wake("--orders");
 }
 
 // Every wake meets EAGAIN (the counter is full and never read): it is not
 // retried, so still at most one write per cycle (13.3, 0.16; the C++
 // review of PR 332).
 TEST(ScanTrace, AWakeThatMeetsAFullCounterIsNotRetried) {
-    expect_no_read_and_at_most_one_wake("--orders-full-wake");
+    const std::string out =
+        expect_no_read_and_at_most_one_wake("--orders-full-wake");
+    // The counter was still full after the run: each traced wake met
+    // EAGAIN, none of them was taken.
+    EXPECT_EQ(field(out, "still_full"), 1) << out;
 }
 
 // A link but no order: no call for the orders at all.

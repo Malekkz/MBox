@@ -189,6 +189,42 @@ TEST(HelperMailbox, TheHelperCallsInTheContractsOrder) {
     EXPECT_LT(lines.last_safe_call, lines.last_write_call);
 }
 
+// One request of a safe write and an order, both to the lamp, served; its
+// result, null if it was not.
+const HelperResult* serve_both(const TestHal& hal, Opened& opened,
+                               HelperMailbox& mailbox) {
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = raw_bool(true)};
+    request.safe_count = 1;
+    request.writes[0] = HalWrite{.point = LAMP, .value = raw_bool(true)};
+    request.write_count = 1;
+    mailbox.post(1);
+    (void)serve_request(hal, opened.channel(), opened.state(), mailbox,
+                        opened.clock());
+    return mailbox.take();
+}
+
+// A call that fails before it touches a line leaves its results as given:
+// they read NOT_WRITTEN, never the OK of the request before (D-411).
+TEST(HelperMailbox, AFailedCallNeverReadsAsTheLastRequestsOk) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened opened(hal);
+    HelperMailbox mailbox(1, 1);
+    const HelperResult* result = serve_both(hal, opened, mailbox);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->safe_results.at(0), HalWriteResult::OK);
+    EXPECT_EQ(result->write_results.at(0), HalWriteResult::OK);
+    lines.failing_safe = 1;
+    lines.failing_writes = 1;
+    result = serve_both(hal, opened, mailbox);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->safe.status, HalStatus::FAILED);
+    EXPECT_EQ(result->write.status, HalStatus::FAILED);
+    EXPECT_EQ(result->safe_results.at(0), HalWriteResult::NOT_WRITTEN);
+    EXPECT_EQ(result->write_results.at(0), HalWriteResult::NOT_WRITTEN);
+}
+
 TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
     TestLines lines;
     TestHal hal(lines);
@@ -295,6 +331,96 @@ TEST(HelperMailbox, AnAbandonedHelperMakesNoFurtherCallAndNoAnswer) {
     EXPECT_EQ(lines.write_calls, 0U);           // none after it
     EXPECT_EQ(mailbox.take(), nullptr);
     EXPECT_EQ(mailbox.call_in_progress(), HelperCallKind::NONE);
+}
+
+// A request with a safe write, an order's write and a read.
+void post_all(HelperMailbox& mailbox) {
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = RawValue{}};
+    request.safe_count = 1;
+    request.writes[0] =
+        HalWrite{.point = LAMP, .value = RawValue{.pattern = 1, .number_u = 1}};
+    request.write_count = 1;
+    request.read = true;
+    mailbox.post(1);
+}
+
+// A result whose set_safe_state answered GONE and which holds nothing
+// after it: no write call, every write NOT_WRITTEN, no read.
+::testing::AssertionResult ended_at_safe(const HelperResult* result) {
+    if (result == nullptr) {
+        return ::testing::AssertionFailure() << "no answer";
+    }
+    if (!result->safe.made || result->safe.status != HalStatus::GONE) {
+        return ::testing::AssertionFailure() << "set_safe_state not GONE";
+    }
+    if (result->write.made || result->read.made) {
+        return ::testing::AssertionFailure() << "a call after the GONE";
+    }
+    if (result->write_results[0] != HalWriteResult::NOT_WRITTEN) {
+        return ::testing::AssertionFailure() << "a write not made reads set";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// GONE (13.5; D-406): the call that answers it is the channel's last. The
+// helper makes no further call, the order's write reads as not written, it
+// lets the state go, then answers.
+TEST(HelperMailbox, AGoneCallIsTheLastAndTheHelperLetsTheStateGo) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    // An earlier answer's OK must not be read again.
+    mailbox.result().write_results[0] = HalWriteResult::OK;
+    post_all(mailbox);
+    lines.gone.store(true);
+    int reads = 0;
+    lines.before_read = [&reads] { ++reads; };
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, nullptr, &holder));
+    EXPECT_EQ(lines.write_calls, 0U);
+    EXPECT_EQ(reads, 0);
+    EXPECT_EQ(holder.load(), nullptr);
+    EXPECT_TRUE(ended_at_safe(mailbox.take()));
+}
+
+// The same for a read: the helper lets the state go before its answer.
+TEST(HelperMailbox, AGoneReadLetsTheStateGo) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    HelperRequest& request = mailbox.request();
+    request.read = true;
+    mailbox.post(1);
+    lines.gone.store(true);
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, nullptr, &holder));
+    EXPECT_EQ(holder.load(), nullptr);
+    const HelperResult* result = mailbox.take();
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(result->read.made);
+    EXPECT_EQ(result->read.status, HalStatus::GONE);
+}
+
+// Given up on in the call that answered GONE (D-406, the abandon checked
+// first): the helper neither lets the state go nor answers.
+TEST(HelperMailbox, AnAbandonedHelperNeitherLetsAGoneStateGoNorAnswers) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened setup(hal);
+    HelperMailbox mailbox(1, 2);
+    post_all(mailbox);
+    lines.gone.store(true);
+    const std::atomic<bool> abandoned{true};
+    std::atomic<HalChannelState*> holder{&setup.state()};
+    ASSERT_TRUE(serve_request(hal, setup.channel(), setup.state(), mailbox,
+                              setup.clock(), nullptr, &abandoned, &holder));
+    EXPECT_EQ(holder.load(), &setup.state());
+    EXPECT_EQ(mailbox.take(), nullptr);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

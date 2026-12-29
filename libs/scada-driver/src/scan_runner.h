@@ -396,6 +396,21 @@ public:
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // Main thread, before channel `place.channel` takes a state handed over:
+    // output `place` shows `seed` at its take-over (D-404).
+    void seed(const OutputAt& place, const OutputSeed& seed) noexcept;
+    // Main thread, after `assign` and before the first `poll`: channel
+    // `index` takes `state`, handed over from the previous generation
+    // (D-404), with no open.
+    // A state not taken (no opener, or `index` out of range) is given
+    // back, for its close (13.5): never dropped.
+    [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
+        std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
+        if (!opener_) {
+            return state;
+        }
+        return opener_->adopt_handed(index, std::move(state));
+    }
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device
     // answered GONE while its lines were held (KeptLines::reopens).
@@ -436,6 +451,9 @@ public:
     // Main thread, after the scan thread is joined and before `close_all`:
     // the open channels with an output `kept` plans, moved to it, which then
     // holds their lines (13.5, D-355). Allocates nothing.
+    // A channel whose state was given back (GONE), or whose helper answered
+    // GONE after the scan's last cycle (taken here, D-406), is held gone:
+    // closed with no call, and reopened as a REOPEN, never at LEVEL.
     void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
@@ -473,6 +491,11 @@ private:
     // The journal's records, if any output has a fail-safe action: as many
     // as the log queue has room for, or, with `last`, all of them.
     void drain_journal(bool last = false) noexcept;
+    // Main thread, the scan and the helpers joined (keep): takes the result
+    // channel `index`'s helper published and the scan never took, and says
+    // whether a call of it answered GONE (D-406). False for a channel not
+    // open or not on a helper.
+    [[nodiscard]] bool untaken_gone(std::size_t index) noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,
