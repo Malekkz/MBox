@@ -525,8 +525,8 @@ TEST_F(KeptLinesTest, AnUnknownLimitWriteIsSeededAsNotKnown) {
     }
 }
 
-// The C++ review of PR 663: a backend that does not reconfigure yet (`gpio`
-// and `iio` until 107-g3) is no defect: no `reconfigure_channel`, the state
+// The C++ review of PR 663: a backend that does not reconfigure yet (`iio`)
+// is no defect: no `reconfigure_channel`, the state
 // closed once and the channel opened as a reopen, logged at NOTICE, not
 // counted as a failed hand-over.
 TEST_F(KeptLinesTest, ABackendThatDoesNotReconfigureIsReopenedQuietly) {

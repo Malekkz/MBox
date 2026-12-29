@@ -292,8 +292,8 @@ public:
     // serves both. False: a hand-over never calls `release_lines` or
     // `reconfigure_channel` for them; the channel is closed and opened again
     // as a REOPEN, the expected path of a channel whose backend changed under
-    // the same name and of a backend that does not reconfigure yet (`gpio`
-    // and `iio` until 107-g3), not a defect. Makes no system call.
+    // the same name and of a backend that does not reconfigure yet (`iio`),
+    // not a defect. Makes no system call.
     [[nodiscard]] virtual bool reconfigures(
         const CompiledChannel& old,
         const CompiledChannel& next) const noexcept = 0;

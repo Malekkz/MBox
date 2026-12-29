@@ -276,9 +276,9 @@ void KeptLines::release_channel(Held& held, const CompiledConfig& next,
     const CompiledChannel& channel = next.channels[handover.new_channel];
     if (!hal_->reconfigures(old, channel)) {
         // Expected, not a defect: a backend that does not reconfigure yet
-        // (`gpio` and `iio` until 107-g3; the C++ review of PR 663), or a
-        // channel that keeps its name and changes its backend. Closed once and
-        // opened as a REOPEN; not counted.
+        // (`iio`; the C++ review of PR 663), or a channel that keeps its
+        // name and changes its backend. Closed once and opened as a REOPEN; not
+        // counted.
         close_held(held);
         reopens_.push_back(handover.new_channel);
         log_reopened(channel.name);

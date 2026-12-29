@@ -588,10 +588,11 @@ TEST(HandOverReconfigure, ANewDebounceDurationKeepsAChangePending) {
     handed.hal->close_channel(channel, *handed.state);
 }
 
-// The C++ review of PR 663: the simulator reconfigures; `gpio` does not yet
-// (107-g3), so a hand-over reopens it quietly instead of calling
-// `reconfigure_channel`, which would answer FAILED.
-TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
+// Two channels of one backend that reconfigures: the simulator, and `gpio`
+// where it is built (107-g3). A channel whose backend changed under its name
+// is reopened quietly, never a counted fallback (the C++ review of PR 663),
+// and so is `iio`, which does not reconfigure yet.
+TEST(HandOverReconfigure, OnlyOneBackendsChannelsAreReconfigured) {
     const IoCompiled simulator = compiled({});
     Keys gpio_keys;
     gpio_keys.channel = "backend: gpio, chip: board";
@@ -599,14 +600,14 @@ TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
     const IoCompiled gpio = compiled(gpio_keys);
     ASSERT_FALSE(simulator.config.channels.empty());
     ASSERT_FALSE(gpio.config.channels.empty());
-    const TestClock clock;
-    const IoHal hal(clock);
     const CompiledChannel& first = simulator.config.channels.at(0);
     const CompiledChannel& second = gpio.config.channels.at(0);
+    const TestClock clock;
+    const IoHal hal(clock);
     EXPECT_TRUE(hal.reconfigures(first, first));
     EXPECT_FALSE(hal.reconfigures(first, second));
     EXPECT_FALSE(hal.reconfigures(second, first));
-    EXPECT_FALSE(hal.reconfigures(second, second));
+    EXPECT_EQ(hal.reconfigures(second, second), SCADA_IO_GPIO_V2 != 0);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
