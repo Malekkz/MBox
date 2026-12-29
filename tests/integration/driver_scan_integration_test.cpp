@@ -4810,6 +4810,7 @@ TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
 }
 #endif
 
+#ifdef SCADA_IT_MEMORY_PERF
 // The memory of scada-io across a generation change at the size limit of
 // B.5 (CF-667; D-355): the old configuration is held beside the new one while
 // an output's line is held, amending D-213. Measured only: printed for
@@ -5081,6 +5082,10 @@ TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
     ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
 }
+// Compiled only where scada-io-memory-perf-test runs it (outside the
+// sanitizer builds), so that every test case of this executable runs in
+// one CTest test (D-413).
+#endif  // SCADA_IT_MEMORY_PERF
 
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
