@@ -556,6 +556,24 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     SKIP_RETURN_CODE 77)
   set_property(TEST scada-driver-scan-integration-test APPEND PROPERTY
     ENVIRONMENT "GTEST_FILTER=-IoGpioSim.*:IoIioDummy.*:IoMemoryPerf.*")
+  # The backend's outputs on the same simulator, through the HAL and with no
+  # process (107-g3, D-411): what the unit tests' made-up kernel assumes of
+  # the real one. Needs, labels, lock and limit as above.
+  scada_add_test(scada-io-gpio-sim-hal-root-test KIND integration
+    SOURCES gpio_sim_hal_test.cpp gpio_sim.cpp
+    DEPENDS scada::io scada::driver scada::conf scada::test-support
+    TIMEOUT 120)
+  target_include_directories(scada-io-gpio-sim-hal-root-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-io/tests
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+  set_tests_properties(scada-io-gpio-sim-hal-root-test PROPERTIES
+    LABELS "root;board"
+    RESOURCE_LOCK gpio-sim
+    SKIP_RETURN_CODE 77)
+  if("$ENV{SCADA_REQUIRE_GPIO_SIM}" STREQUAL "1")
+    set_property(TEST scada-io-gpio-sim-hal-root-test APPEND PROPERTY
+      ENVIRONMENT "SCADA_REQUIRE_GPIO_SIM=1")
+  endif()
 else()
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
     SCADA_IT_GPIO_SIM=0)

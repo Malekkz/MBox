@@ -173,11 +173,13 @@ public:
     // call; the simulator places line by line). FAILED for a channel of another
     // backend (it is not run).
     //
-    // A `gpio` channel (inputs only, D-345): the chip found by its label
-    // and its input lines requested, those of disabled devices left out
-    // (3.5). FAILED or ABSENT as `gpio_backend.h` says, with one WARNING
-    // record of the reason ("gpio channel not opened", CHANNEL and REASON)
-    // each time the reason changes, not at every retry.
+    // A `gpio` channel (D-345, D-411): the chip found by its label and its
+    // lines requested, those of disabled devices left out (3.5); each
+    // output line in a request of its own, at its level by `kind` in the
+    // request itself, or for `hold` kept at the level read. FAILED or ABSENT as
+    // `gpio_backend.h` says, with one WARNING record of the reason ("gpio
+    // channel not opened", CHANNEL and REASON) each time the reason changes,
+    // not at every retry.
     //
     // An `iio` channel (analog inputs, D-403): the device found by its name
     // and each point's `<channel>_raw` attribute opened, those of disabled
@@ -248,7 +250,10 @@ public:
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         driver::SampleSink& out) const noexcept override;
 
-    // Scan thread. A `gpio` or `iio` channel has no output: FAILED.
+    // Scan thread. A `gpio` channel: one `set values` call per write; GONE
+    // when the chip was unplugged; another error is that write's result
+    // alone, and FAILED if a line's level is then not known
+    // (`gpio_backend.h`). An `iio` channel has no output: FAILED.
     //
     // A simulator channel: stores each write's level and, with the shared
     // state, reports it; REFUSED for a write that does not name an output line
@@ -276,7 +281,7 @@ private:
     void refuse(const driver::CompiledChannel& channel,
                 std::string_view why) const noexcept;
     [[nodiscard]] driver::HalStatus open_gpio(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state) const noexcept;
     [[nodiscard]] driver::HalStatus open_iio(
         const driver::CompiledChannel& channel,

@@ -1,13 +1,14 @@
-// The `gpio` backend, inputs only (#107 slice 107-g, D-345): the chip found
-// by its label, the probe of what the kernel offers, the line requests, and
-// the read of the cycle. Outputs come with 107-c2b; until then a `gpio`
-// channel with an output is not run (describe.cpp).
+// The `gpio` backend (#107 slices 107-g, D-345, and 107-g3, D-411): the
+// chip found by its label, the probe of what the kernel offers, the line
+// requests, and the reads and writes of the cycle. A `gpio` channel with an
+// output is not run until 107-g3's last slice (describe.cpp).
 
 #include "gpio_backend.h"
 
 #if SCADA_IO_GPIO_V2
 
 #include "gpio_uapi.h"
+#include "open_level.h"
 #include "scada/common/realtime.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
@@ -30,6 +31,7 @@
 #include <iterator>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -42,9 +44,12 @@ namespace {
 
 using driver::CompiledChannel;
 using driver::CompiledDevice;
+using driver::CompiledOutput;
 using driver::CompiledPoint;
 using driver::HalChannelState;
 using driver::HalStatus;
+using driver::HalWrite;
+using driver::HalWriteResult;
 using gpio::MAX_ATTRIBUTES;
 using gpio::MAX_LINES;
 using gpio::MAX_NAME;
@@ -55,8 +60,13 @@ static_assert(MAX_NAME == GPIO_NAME_BYTES);
 constexpr std::string_view CONSUMER = "scada-io";
 constexpr std::int64_t NS_PER_US = 1'000;
 
-// One line request: its descriptor, the mask of its lines, and each line's
-// point by its index within the channel, in the order of the request.
+// The mask of the one line of an output's request.
+constexpr std::uint64_t ONLY_LINE = 1;
+// A point that is no output line of the channel.
+constexpr std::uint32_t NO_OUTPUT = UINT32_MAX;
+
+// One line request of inputs: its descriptor, the mask of its lines, and each
+// line's point by its index within the channel, in the order of the request.
 struct Request {
     int descriptor = -1;
     std::uint32_t lines = 0;
@@ -84,6 +94,11 @@ public:
             request.descriptor = -1;
         }
         requests_.clear();
+        for (int& output : outputs_) {
+            kernel_->close(std::exchange(output, -1));
+        }
+        outputs_.clear();
+        std::fill(output_of_.begin(), output_of_.end(), NO_OUTPUT);
     }
 
     // Takes a request whose lines the kernel granted. May throw
@@ -95,6 +110,23 @@ public:
     // the open, so that the read never allocates. May throw std::bad_alloc.
     void size_points(std::size_t points) {
         debounce_.assign(points, LineDebounce{});
+        output_of_.assign(points, NO_OUTPUT);
+    }
+
+    // Takes the request `descriptor` of the output line of `point`, one of
+    // `size_points`'s. May throw std::bad_alloc, and nothing else, after
+    // which the caller still holds it: the place is noted before the
+    // descriptor is taken, and `output` gives no place past the last.
+    void add_output(std::uint32_t point, int descriptor) {
+        output_of_[point] = static_cast<std::uint32_t>(outputs_.size());
+        outputs_.push_back(descriptor);
+    }
+
+    // The request of the output line of `point`, -1 if it is none.
+    SCADA_RT [[nodiscard]] int output(std::uint32_t point) const noexcept {
+        const std::uint32_t place =
+            point < output_of_.size() ? output_of_[point] : NO_OUTPUT;
+        return place < outputs_.size() ? outputs_[place] : -1;
     }
 
     // The point's line is debounced in the decode for `period_ns`.
@@ -121,18 +153,23 @@ private:
     const gpio::Kernel* kernel_;
     std::vector<Request> requests_;
     std::vector<LineDebounce> debounce_;  // by the point's index
+    // Each output line's request, of that line alone (DI 13.5), and where a
+    // point's is in it.
+    std::vector<int> outputs_;
+    std::vector<std::uint32_t> output_of_;
     bool decodes_ = false;
 };
 
-// A chip descriptor held while the open runs.
-class Chip {
+// A descriptor, a chip's or a line request's, held while the open runs.
+class Descriptor {
 public:
-    explicit Chip(const gpio::Kernel& kernel) noexcept : kernel_(&kernel) {}
-    ~Chip() { kernel_->close(descriptor_); }
-    Chip(const Chip&) = delete;
-    Chip& operator=(const Chip&) = delete;
-    Chip(Chip&&) = delete;
-    Chip& operator=(Chip&&) = delete;
+    explicit Descriptor(const gpio::Kernel& kernel) noexcept
+        : kernel_(&kernel) {}
+    ~Descriptor() { kernel_->close(descriptor_); }
+    Descriptor(const Descriptor&) = delete;
+    Descriptor& operator=(const Descriptor&) = delete;
+    Descriptor(Descriptor&&) = delete;
+    Descriptor& operator=(Descriptor&&) = delete;
 
     [[nodiscard]] int get() const noexcept { return descriptor_; }
     // Holds `descriptor`, closing what it held.
@@ -159,6 +196,16 @@ struct Wanted {
     std::int64_t debounce_ns = 0;  // the configured duration, for the decode
     std::uint32_t point = 0;
     std::string_view name;  // the point's, for the records
+};
+
+// One output line to request: as Wanted, with the level the request drives
+// it at, or none for `hold`, the line as it is (DI 13.4).
+struct WantedOutput {
+    std::uint32_t offset = 0;
+    std::uint64_t flags = 0;  // ACTIVE_LOW and the bias, no direction
+    std::optional<bool> level;
+    std::uint32_t point = 0;
+    std::string_view name;
 };
 
 GpioOpened failed(std::string reason, std::string points = {}) {
@@ -194,6 +241,10 @@ std::string errno_text(int number) {
             return "EINVAL";
         case EIO:
             return "EIO";
+        case EMFILE:
+            return "EMFILE";
+        case ENFILE:
+            return "ENFILE";
         case ENODEV:
             return "ENODEV";
         case ENOENT:
@@ -211,10 +262,10 @@ std::string errno_text(int number) {
     }
 }
 
-// The kernel's flags for an input line (B.2): `active_low` and `bias`; a
-// `bias: none` leaves the line's bias as it is.
-std::uint64_t input_flags(const PointBinding& binding) noexcept {
-    std::uint64_t flags = GPIO_V2_LINE_FLAG_INPUT;
+// The kernel's flags of a line but its direction (B.2): `active_low` and
+// `bias`; a `bias: none` leaves the line's bias as it is.
+std::uint64_t line_flags(const PointBinding& binding) noexcept {
+    std::uint64_t flags = 0;
     if (binding.active_low) {
         flags |= GPIO_V2_LINE_FLAG_ACTIVE_LOW;
     }
@@ -230,7 +281,7 @@ std::uint64_t input_flags(const PointBinding& binding) noexcept {
 // label; FAILED when two have it, or when a chip could not be opened or
 // asked and none matched (it might have been the one).
 GpioOpened find_chip(const gpio::Kernel& kernel, std::string_view label,
-                     Chip& chip, std::string& name, gpiochip_info& info) {
+                     Descriptor& chip, std::string& name, gpiochip_info& info) {
     std::vector<std::string> names;
     if (const int error = kernel.chips(names); error != 0) {
         return failed("the GPIO chips could not be listed: " +
@@ -241,7 +292,7 @@ GpioOpened find_chip(const gpio::Kernel& kernel, std::string_view label,
     for (const std::string& each : names) {
         int descriptor = -1;
         int error = kernel.open_chip(each, descriptor);
-        Chip candidate(kernel);
+        Descriptor candidate(kernel);
         if (error == 0) {
             candidate.take(descriptor);
             error = kernel.chip_info(candidate.get(), info);
@@ -368,52 +419,105 @@ GpioOpened resolve(ChipLines& chip, const CompiledPoint& point,
     return opened();
 }
 
-// The input lines of the channel's enabled devices (3.5), with their
-// offsets on the chip.
+// The lines the channel wants of the chip.
+struct WantedLines {
+    std::vector<Wanted> inputs;
+    std::vector<WantedOutput> outputs;
+};
+
+// The name of the point of `wanted` that is line `offset`, empty if none.
+std::string_view user_of(const WantedLines& wanted,
+                         std::uint32_t offset) noexcept {
+    for (const Wanted& each : wanted.inputs) {
+        if (each.offset == offset) {
+            return each.name;
+        }
+    }
+    for (const WantedOutput& each : wanted.outputs) {
+        if (each.offset == offset) {
+            return each.name;
+        }
+    }
+    return {};
+}
+
+// The lines of the channel's enabled devices (3.5), with their offsets on
+// the chip; every output without a level yet (`give_levels`).
 GpioOpened wanted_lines(ChipLines& chip, const CompiledChannel& channel,
-                        std::vector<Wanted>& wanted) {
+                        WantedLines& wanted) {
     std::uint32_t index = 0;
     for (const CompiledDevice& device : channel.devices) {
         for (const CompiledPoint& point : device.points) {
             const std::uint32_t this_point = index++;
             const PointBinding* binding = point_binding(point);
-            if (!device.enabled || binding == nullptr || !binding->digital ||
-                binding->direction != Direction::INPUT) {
+            if (!device.enabled || binding == nullptr || !binding->digital) {
                 continue;
             }
-            Wanted line{.offset = 0,
-                        .flags = input_flags(*binding),
-                        .debounce_us = static_cast<std::uint32_t>(
-                            binding->debounce_ns / NS_PER_US),
-                        .debounce_ns = binding->debounce_ns,
-                        .point = this_point,
-                        .name = point.name};
-            if (GpioOpened found = resolve(chip, point, *binding, line.offset);
+            std::uint32_t offset = 0;
+            if (GpioOpened found = resolve(chip, point, *binding, offset);
                 found.status != HalStatus::OK) {
                 return found;
             }
-            const auto other = std::find_if(
-                wanted.begin(), wanted.end(), [&line](const Wanted& each) {
-                    return each.offset == line.offset;
-                });
-            if (other != wanted.end()) {
-                return failed("two points are line " +
-                                  std::to_string(line.offset) + " of the chip",
-                              std::string(other->name) + ", " + point.name);
+            if (const std::string_view other = user_of(wanted, offset);
+                !other.empty()) {
+                return failed("two points are line " + std::to_string(offset) +
+                                  " of the chip",
+                              std::string(other) + ", " + point.name);
             }
-            wanted.push_back(line);
+            if (binding->direction == Direction::OUTPUT) {
+                wanted.outputs.push_back(
+                    WantedOutput{.offset = offset,
+                                 .flags = line_flags(*binding),
+                                 .level = std::nullopt,
+                                 .point = this_point,
+                                 .name = point.name});
+                continue;
+            }
+            wanted.inputs.push_back(Wanted{
+                .offset = offset,
+                .flags = line_flags(*binding) | GPIO_V2_LINE_FLAG_INPUT,
+                .debounce_us = static_cast<std::uint32_t>(binding->debounce_ns /
+                                                          NS_PER_US),
+                .debounce_ns = binding->debounce_ns,
+                .point = this_point,
+                .name = point.name});
         }
     }
-    if (!wanted.empty() && !chip.names_read) {
+    if (!chip.names_read &&
+        !(wanted.inputs.empty() && wanted.outputs.empty())) {
         // The interface's version, asked of one line the channel uses.
         gpio_v2_line_info probe{};
-        probe.offset = wanted.front().offset;
+        probe.offset = wanted.inputs.empty() ? wanted.outputs.front().offset
+                                             : wanted.inputs.front().offset;
         if (const int error = chip.kernel->line_info(chip.chip, probe);
             error != 0) {
             return line_info_failed(probe.offset, error);
         }
     }
     return opened();
+}
+
+// Each output's level for an open of `kind`, by the rule every backend
+// shares (`level_at_start`).
+void give_levels(const CompiledChannel& channel, driver::OpenKind kind,
+                 std::size_t points, WantedLines& wanted) noexcept {
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledOutput& output : device.outputs) {
+            std::size_t index = 0;
+            const std::optional<bool> level =
+                level_at_start(device, output, kind, first, points, index);
+            const auto line =
+                std::find_if(wanted.outputs.begin(), wanted.outputs.end(),
+                             [index](const WantedOutput& each) {
+                                 return each.point == index;
+                             });
+            if (line != wanted.outputs.end()) {
+                line->level = level;
+            }
+        }
+        first += device.points.size();
+    }
 }
 
 // A request being built: the uapi struct and each line's point.
@@ -701,6 +805,84 @@ void note_decoded(const Building& building, const std::vector<Wanted>& wanted,
     }
 }
 
+// `config` drives its one line, with the line's `flags`, at `level`.
+void drive(gpio_v2_line_config& config, std::uint64_t flags,
+           bool level) noexcept {
+    config.flags = flags | GPIO_V2_LINE_FLAG_OUTPUT;
+    config.num_attrs = 1;
+    gpio_v2_line_config_attribute& slot = gpio::attributes(config).front();
+    gpio::set_output_values(slot.attr, level ? ONLY_LINE : 0);
+    slot.mask = ONLY_LINE;
+}
+
+// The request of `line` alone, into `descriptor`: with a level, as an output
+// at it from the request on; without one, as it is, its level then read and
+// the line made an output at that level (DI 13.4, CS B.2). An errno value;
+// on one, `descriptor` may hold the request, for the caller to close. The
+// kernel refuses a bias of a line given no direction, so a held line gets
+// its bias with its direction.
+int request_output(const gpio::Kernel& kernel, int chip,
+                   const WantedOutput& line, int& descriptor) noexcept {
+    gpio_v2_line_request request{};
+    gpio::set_name(request.consumer, CONSUMER);
+    gpio::offsets(request).front() = line.offset;
+    request.num_lines = 1;
+    if (line.level) {
+        drive(request.config, line.flags, *line.level);
+    } else {
+        request.config.flags = line.flags & GPIO_V2_LINE_FLAG_ACTIVE_LOW;
+    }
+    if (const int error = kernel.request_lines(chip, request); error != 0) {
+        return error;
+    }
+    descriptor = request.fd;
+    if (line.level) {
+        return 0;
+    }
+    gpio_v2_line_values found{};
+    found.mask = ONLY_LINE;
+    if (const int error = kernel.get_values(descriptor, found); error != 0) {
+        return error;
+    }
+    gpio_v2_line_config config{};
+    drive(config, line.flags, (found.bits & ONLY_LINE) != 0);
+    return kernel.set_config(descriptor, config);
+}
+
+// The output lines, each in a request of its own (DI 13.5), into `held`:
+// the held ones first, since the others move their line, which a refusal
+// after them would have done for an open that fails (D-411).
+GpioOpened open_outputs(const gpio::Kernel& kernel, int chip,
+                        const std::vector<WantedOutput>& outputs,
+                        GpioChannel& held) {
+    for (const bool driven : {false, true}) {
+        for (const WantedOutput& line : outputs) {
+            if (line.level.has_value() != driven) {
+                continue;
+            }
+            Descriptor request(kernel);
+            int descriptor = -1;
+            const int error = request_output(kernel, chip, line, descriptor);
+            request.take(descriptor);
+            if (error != 0) {
+                return refused(error, std::string(line.name));
+            }
+            held.add_output(line.point, request.get());
+            (void)request.release();
+        }
+    }
+    return opened();
+}
+
+// The result of a write the kernel answered `error`, not ENODEV. These
+// three say that the line was not touched; any other error may have come
+// after it was (D-411, the committee's mapping).
+SCADA_RT HalWriteResult failed_write(int error) noexcept {
+    return error == EPERM || error == EINVAL || error == EBUSY
+               ? HalWriteResult::REFUSED
+               : HalWriteResult::UNKNOWN;
+}
+
 // What the channel's binding and the kernel allow, before any chip is
 // opened.
 GpioOpened check_channel(const gpio::Kernel& kernel,
@@ -730,14 +912,14 @@ GpioOpened check_channel(const gpio::Kernel& kernel,
 }
 
 GpioOpened open_lines(const gpio::Kernel& kernel,
-                      const CompiledChannel& channel,
+                      const CompiledChannel& channel, driver::OpenKind kind,
                       std::unique_ptr<HalChannelState>& state) {
     const ChannelBinding* binding = channel_binding(channel);
     if (GpioOpened checked = check_channel(kernel, binding);
         checked.status != HalStatus::OK) {
         return checked;
     }
-    Chip chip(kernel);
+    Descriptor chip(kernel);
     std::string name;
     gpiochip_info info{};
     if (GpioOpened found = find_chip(kernel, binding->chip, chip, name, info);
@@ -755,7 +937,7 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
                     .count = info.lines,
                     .names = {},
                     .names_read = false};
-    std::vector<Wanted> wanted;
+    WantedLines wanted;
     if (GpioOpened found = wanted_lines(lines, channel, wanted);
         found.status != HalStatus::OK) {
         return found;
@@ -766,8 +948,10 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
         points += device.points.size();
     }
     held->size_points(points);
+    give_levels(channel, kind, points, wanted);
     Decoded decoded;
-    for (Building& building : pack(wanted)) {
+    // The inputs first: a request of theirs refused then moves no output.
+    for (Building& building : pack(wanted.inputs)) {
         const gpio_v2_line_request asked = building.request;
         int error = kernel.request_lines(chip.get(), building.request);
         std::string why;
@@ -778,11 +962,11 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
                                            error, why);
         }
         if (error != 0) {
-            return refused(error, points_of(building, wanted));
+            return refused(error, points_of(building, wanted.inputs));
         }
         if (retried) {
-            note_decoded(building, wanted, binding->scan_period_ns, *held, why,
-                         decoded);
+            note_decoded(building, wanted.inputs, binding->scan_period_ns,
+                         *held, why, decoded);
         }
         building.lines.descriptor = building.request.fd;
         try {
@@ -791,6 +975,11 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
             kernel.close(building.lines.descriptor);
             throw;
         }
+    }
+    if (GpioOpened outputs =
+            open_outputs(kernel, chip.get(), wanted.outputs, *held);
+        outputs.status != HalStatus::OK) {
+        return outputs;
     }
     state = std::move(held);
     GpioOpened outcome = opened();
@@ -808,9 +997,10 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
 }  // namespace
 
 GpioOpened gpio_open(const gpio::Kernel& kernel, const CompiledChannel& channel,
+                     driver::OpenKind kind,
                      std::unique_ptr<HalChannelState>& state) noexcept {
     try {
-        return open_lines(kernel, channel, state);
+        return open_lines(kernel, channel, kind, state);
     } catch (const std::bad_alloc&) {
         // A state half built released its lines with its destructor; the
         // reason is empty, as no memory is left to write it.
@@ -870,6 +1060,48 @@ SCADA_RT HalStatus gpio_read(HalChannelState& state, const driver::Clock& clock,
         }
     }
     return HalStatus::OK;
+}
+
+SCADA_RT HalStatus gpio_write(HalChannelState& state,
+                              std::span<const HalWrite> writes,
+                              std::span<HalWriteResult> results) noexcept {
+    const auto* lines = dynamic_cast<const GpioChannel*>(&state);
+    if (lines == nullptr || results.size() != writes.size()) {
+        return HalStatus::FAILED;
+    }
+    HalStatus status = HalStatus::OK;
+    for (std::size_t each = 0; each < writes.size(); ++each) {
+        const int request = lines->output(writes[each].point);
+        if (request < 0) {
+            results[each] = HalWriteResult::REFUSED;
+            continue;
+        }
+        gpio_v2_line_values values{};
+        values.mask = ONLY_LINE;
+        // The pattern: a list's fixed value and every fail-safe value carry
+        // nothing else (8.4).
+        values.bits = writes[each].value.pattern & ONLY_LINE;
+        const int error = lines->kernel().set_values(request, values);
+        if (error == 0) {
+            results[each] = HalWriteResult::OK;
+            continue;
+        }
+        if (error == ENODEV) {
+            // The chip was unplugged: this write and the rest did not go,
+            // those before keep their results (DI 13.5, GONE; D-351).
+            std::fill(results.begin() + static_cast<std::ptrdiff_t>(each),
+                      results.end(), HalWriteResult::NOT_WRITTEN);
+            return HalStatus::GONE;
+        }
+        // The rest still go: one bad line keeps no other from its safe
+        // state. A line whose level is not known fails the call, and so
+        // demotes the device (D-344).
+        results[each] = failed_write(error);
+        if (results[each] == HalWriteResult::UNKNOWN) {
+            status = HalStatus::FAILED;
+        }
+    }
+    return status;
 }
 
 }  // namespace scada::io::detail

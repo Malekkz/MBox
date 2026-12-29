@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.yy |
+| Contract version | 0.62 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2724,12 +2724,12 @@ log at configure), counts per exception code (the log:
   - `io-slow-calls` (WARNING, 0.38): a channel's HAL calls on the scan
     thread above 1 ms, counted and not moved (the normal scheduler, or an
     explicit `every_cycle`): CHANNEL, SLOW_CALLS and CYCLES since the last
-    record, and MAX_US, the slowest of them in microseconds (0.yy); per
+    record, and MAX_US, the slowest of them in microseconds (0.62); per
     channel the first at once, then at most one summary per 10 s. Only
     the scan thread's calls: a helper's are never counted toward it. A
     channel whose rule is armed has the record too until the move is
-    built (0.yy; D-410).
-  - `io-realtime-assumed` (WARNING, 0.yy; D-410): once at the scan's
+    built (0.62; D-410).
+  - `io-realtime-assumed` (WARNING, 0.62; D-410): once at the scan's
     start, no fields, when a test's command line armed 13.1's slow-call
     rule without `SCHED_FIFO` (`scada-drv-scan-test --assume-realtime`).
     No production program logs it.
@@ -3115,7 +3115,7 @@ CS annex B.
   test runner) and for an explicit `every_cycle`, they are counted and
   alarmed (`io-slow-calls`, 11.3), never moved, so that one preemption does
   not change the behaviour of a tree. Until the move is built (D-410), a
-  channel whose rule is armed is alarmed the same way (0.yy; D-410):
+  channel whose rule is armed is alarmed the same way (0.62; D-410):
   - Each call counts, two in one cycle as two, of any of the three calls
     (`read_inputs`, `write_outputs`, `set_safe_state`), on a channel the
     scan thread serves; a helper's calls are not counted toward it.
@@ -3338,7 +3338,8 @@ enum class HalStatus : std::uint8_t {
              // is ended at once and opened again as ABSENT (below). A
              // write call that answers GONE still sets each result: OK for
              // the writes of the line requests that went before the
-             // failing one, NOT_WRITTEN for the rest (D-351)
+             // failing one, NOT_WRITTEN for the rest (D-351). One that
+             // answers FAILED sets each too (0.61; D-411)
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -3545,7 +3546,9 @@ public:
     // Allocates nothing; bounded as read_inputs. GONE as read_inputs': the
     // framework ends the channel; the results are still set, OK for the
     // writes of the line requests that went before the failing one,
-    // NOT_WRITTEN for the rest (D-351).
+    // NOT_WRITTEN for the rest (D-351). FAILED: the results are set too, as
+    // each line has it (D-411); a write whose result the backend does not
+    // set is NOT_WRITTEN, which the framework sets before the call.
     SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
         const CompiledChannel& channel, HalChannelState& state,
         std::span<const HalWrite> writes,
@@ -3607,6 +3610,13 @@ public:
     REFUSED and UNKNOWN count toward `failsafe_max_refusals`; UNKNOWN is
     never APPLIED, it stays PENDING and is repeated; NOT_WRITTEN stays
     PENDING and is repeated.
+  - A write call that answers FAILED (0.61; D-411): each write keeps the
+    result that the backend set for its line, and the two rules above apply
+    to each. So an order whose line took its value is answered OK, though
+    another line of the call failed. A write whose result the backend did
+    not set is NOT_WRITTEN. The call is still a failed call: its devices
+    are DEMOTED (below). Before 0.61 every write of a FAILED call was taken
+    as NOT_WRITTEN.
 - **A disabled device of an enabled channel** (3.5; D-334). `open_channel`
   is given the whole channel, so the backend leaves out the lines of a
   device with `enabled: false`: they are not looked for and not requested,
@@ -4515,7 +4525,8 @@ match, so these are no longer differences from the reference in force.
 | 0.58 | 2026-12-28 | The reviews of PR 655 (#107 107-d2b; D-404). **Review by a person: fail-safe output behaviour.** 13.5: the line identity `classify_change` compares includes the direction, the `bias` of an output line as well as of a feedback input (an output's pull defines "off" where the line is open-drain or keeps its bias in output mode), and any drive-mode key if one is added. **Migration:** a stricter classification only: a line that 0.55 called RECONFIGURE for its `bias` may now be REPLACE; no line moves the other way, and no call or type changes. |
 | 0.59 | 2026-12-28 | SCADA's ruling on 107-d2c (D-404). **Review by a person: fail-safe output behaviour.** 13.5: a HANDED take-over keeps each output's target value, quality and flags exactly as they were; nothing is written or journalled. **Migration:** wording only: 0.55's "UNCERTAIN only where the result of its last write was not known" said the same less exactly; no behaviour changes. Also the SCADA review of PR 663: 8.13.1 and 11.3 add EVENT `replaced` (NOTICE), one record at a HANDED take-over for each new or REPLACE output whose `at_start` set its line to its safe value, as 0.55's 13.5 promised ("both journalled"). **Migration:** a journal reader accepts the new EVENT value; no other record changes. And the C++ review of PR 663: `Hal::reconfigures(channel)`, and 11.3's `io-channel-reopened` (NOTICE): a hand-over of a channel whose backend does not reconfigure (`gpio` and `iio` until 107-g3) closes it and opens it as a REOPEN with no WARNING; a FAILED from a backend that reconfigures stays the fallback's WARNING. **Migration:** every `Hal` backend implements `reconfigures`; a journal or log reader accepts the new EVENT value and message. |
 | 0.60 | 2026-12-28 | #107, 107-f2a: the plan approved by the lead with its blocker and two conditions (D-406), under D-359's slices and the committee's rulings on #525 (D-351). 13.5: GONE ends a channel served by a helper as it ends one on the scan thread, where it was a FAILED call. The helper makes no further call in the request after the call that answered GONE (a write call not made reads as NOT_WRITTEN), lets the state go, then publishes its answer; the scan takes it, ends the channel and hands the state back; a late GONE after a stall ends it too; a helper given up on does neither. A GONE the scan never took because it was joined first (a generation change) is taken by the main thread before any line is held: the channel is held gone, closed with no call, and reopened as a REOPEN, never at LEVEL. A channel ended as gone and not yet taken back at a generation change, on the scan thread or a helper, is held gone and opened as a REOPEN; before, it was not held, and the next configuration opened it at START with its own `at_start`. A fail-safe row's attempt moves at `level_unknown` and at a reopen's APPLIED too, each still with its one record, so a helper's answer to a write sent before is late (LATE_WRITE). 13.1: a late result with a GONE ends the channel. **Migration:** no backend changes: a backend already answers GONE as 0.42 has it. A helper channel whose device goes away now reads 5.2's ABSENT with its devices CONNECTING, closed and opened again as ABSENT, where it read COMM_FAIL with its devices DEMOTED; a consumer keyed on COMM_FAIL for such a channel sees ABSENT. `scada-io` places no channel on a helper on real hardware until 107-f3, so no process behaves differently until then. No key, default, tag or `config_hash` changes. |
-| 0.yy | 2026-12-28 | #107, 107-f2b-1: the committee's ruling on the 107-f2b plan (D-410), under D-359's slices. Its number is given at merge. 13.1: the slow-call window stated: every slow call counts, of any of the three calls on a scan-thread channel; the rule holds when the oldest of the last 3 is within 1,000 cycles of the newest; a test may arm it without `SCHED_FIFO`, the scheduling unchanged. 11.3: `io-slow-calls` counts the scan thread's calls only, never a helper's, and gains MAX_US, the slowest call it stands for; until the move is built it is logged for a channel whose rule is armed too, so that a unit under `SCHED_FIFO` is never silent; new `io-realtime-assumed` (WARNING), a test's only. The move itself is 107-f2b-2's. **Migration:** none for a backend. `scada-io` now logs `io-slow-calls` (DI 0.38 named it; no build logged it before): a channel whose HAL calls on the scan thread take over 1 ms under the normal scheduler, or with `scan: every_cycle`, now writes a WARNING, at most two per 10 s per channel, and so does one under `SCHED_FIFO` until the move is built. A helper channel never does. No key, default, tag or `config_hash` changes. |
+| 0.61 | 2026-12-28 | Ruled by the committee on the plan of #107 107-g3, its question Q1, under the owner's delegation (D-411). **Review by a person: fail-safe output behaviour.** 13.5: the framework keeps each write's result of a `write_outputs` or `set_safe_state` call that answers FAILED, as it does for GONE since 0.42, so that an order whose line took its value is not answered as not sent. **Migration:** a FAILED call's per-line results are now kept; before, all were NOT_WRITTEN. A backend that answers FAILED must set each result as its line has it, or leave it as given (NOT_WRITTEN). An order of such a call may be answered OK, DEVICE_ERROR `DEVICE_FAULT` or TIMEOUT `NO_RESPONSE` where it was REJECTED `COMM_FAIL`, and a fail-safe output may be APPLIED, or count a refusal. The device is DEMOTED as before. No key, default, tag, layout or `config_hash` changes. |
+| 0.62 | 2026-12-28 | #107, 107-f2b-1: the committee's ruling on the 107-f2b plan (D-410), under D-359's slices. 13.1: the slow-call window stated: every slow call counts, of any of the three calls on a scan-thread channel; the rule holds when the oldest of the last 3 is within 1,000 cycles of the newest; a test may arm it without `SCHED_FIFO`, the scheduling unchanged. 11.3: `io-slow-calls` counts the scan thread's calls only, never a helper's, and gains MAX_US, the slowest call it stands for; until the move is built it is logged for a channel whose rule is armed too, so that a unit under `SCHED_FIFO` is never silent; new `io-realtime-assumed` (WARNING), a test's only. The move itself is 107-f2b-2's. **Migration:** none for a backend. `scada-io` now logs `io-slow-calls` (DI 0.38 named it; no build logged it before): a channel whose HAL calls on the scan thread take over 1 ms under the normal scheduler, or with `scan: every_cycle`, now writes a WARNING, at most two per 10 s per channel, and so does one under `SCHED_FIFO` until the move is built. A helper channel never does. No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

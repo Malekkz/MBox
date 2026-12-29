@@ -339,6 +339,32 @@ TEST_F(KeptLinesTest, AWriteOfUnknownResultLeavesNoLevel) {
               1U);
 }
 
+// The same from a call that answers FAILED, as a `gpio` line's does (D-411).
+TEST_F(KeptLinesTest, AFailedWriteOfUnknownResultLeavesNoLevel) {
+    log();
+    hold();
+    lines_.unknown_writes = 2;
+    lines_.unknown_fails = true;
+    kept_->limit_passed();
+    kept_->end();
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-output-uncontrolled|",
+                                    "OUTPUT=horn_cmd", "LEVEL=unknown"}),
+              1U);
+}
+
+// A write call that fails before it touches the line, and sets no result, is
+// journalled failed (D-411).
+TEST_F(KeptLinesTest, AFailedCallWithNoResultIsNotApplied) {
+    log();
+    hold();
+    lines_.failing_safe = 1;
+    kept_->limit_passed();
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"OUTPUT=lamp_cmd", "TO=failed"}), 1U);
+    EXPECT_EQ(count_with(lines, {"OUTPUT=lamp_cmd", "TO=applied"}), 0U);
+}
+
 // The device goes away while its lines are held (D-351): the first write
 // finds it, nothing more is sent to it but the close, and each line is
 // opened again as a reopen requests it: at its safe value (both have one,

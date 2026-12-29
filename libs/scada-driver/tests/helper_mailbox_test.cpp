@@ -189,6 +189,42 @@ TEST(HelperMailbox, TheHelperCallsInTheContractsOrder) {
     EXPECT_LT(lines.last_safe_call, lines.last_write_call);
 }
 
+// One request of a safe write and an order, both to the lamp, served; its
+// result, null if it was not.
+const HelperResult* serve_both(const TestHal& hal, Opened& opened,
+                               HelperMailbox& mailbox) {
+    HelperRequest& request = mailbox.request();
+    request.safe[0] = HalWrite{.point = LAMP, .value = raw_bool(true)};
+    request.safe_count = 1;
+    request.writes[0] = HalWrite{.point = LAMP, .value = raw_bool(true)};
+    request.write_count = 1;
+    mailbox.post(1);
+    (void)serve_request(hal, opened.channel(), opened.state(), mailbox,
+                        opened.clock());
+    return mailbox.take();
+}
+
+// A call that fails before it touches a line leaves its results as given:
+// they read NOT_WRITTEN, never the OK of the request before (D-411).
+TEST(HelperMailbox, AFailedCallNeverReadsAsTheLastRequestsOk) {
+    TestLines lines;
+    TestHal hal(lines);
+    Opened opened(hal);
+    HelperMailbox mailbox(1, 1);
+    const HelperResult* result = serve_both(hal, opened, mailbox);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->safe_results.at(0), HalWriteResult::OK);
+    EXPECT_EQ(result->write_results.at(0), HalWriteResult::OK);
+    lines.failing_safe = 1;
+    lines.failing_writes = 1;
+    result = serve_both(hal, opened, mailbox);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->safe.status, HalStatus::FAILED);
+    EXPECT_EQ(result->write.status, HalStatus::FAILED);
+    EXPECT_EQ(result->safe_results.at(0), HalWriteResult::NOT_WRITTEN);
+    EXPECT_EQ(result->write_results.at(0), HalWriteResult::NOT_WRITTEN);
+}
+
 TEST(HelperMailbox, ARequestWithNothingMakesNoCall) {
     TestLines lines;
     TestHal hal(lines);

@@ -1,9 +1,9 @@
 #ifndef SCADA_IO_SRC_GPIO_BACKEND_H
 #define SCADA_IO_SRC_GPIO_BACKEND_H
 
-// The `gpio` backend of the I/O HAL, inputs only (driver interface
-// contract 13; configuration schemas contract annex B; #107 slice 107-g,
-// D-345). Internal to libscada-io: `IoHal` calls it for a channel of
+// The `gpio` backend of the I/O HAL (driver interface contract 13;
+// configuration schemas contract annex B; #107 slices 107-g, D-345, and
+// 107-g3, D-411). Internal to libscada-io: `IoHal` calls it for a channel of
 // `backend: gpio`. Only in a build with the GPIO character device's
 // version 2 (`scada/io/gpio_kernel.h`).
 
@@ -17,6 +17,7 @@
 #include "scada/io/gpio_kernel.h"
 
 #include <memory>
+#include <span>
 #include <string>
 
 namespace scada::io::detail {
@@ -51,12 +52,17 @@ struct GpioOpened {
 // controller before refusing; on EINVAL to that, once more with no debounce
 // attribute. If the request is then granted, its debounced lines are
 // debounced in the decode (D-350); if not, the open fails with that retry's
-// own reason. On OK sets `state`; on FAILED or ABSENT every line it
-// requested is released and `state` stays empty.
-// FAILED for a channel that needs a helper thread (13.1), which this build
-// has not. Allocates.
+// own reason. Then the output lines, each in a request of its own (DI 13.5,
+// D-411): at the level an open of `kind` gives it in the request itself, or
+// for `hold` as it is, its level read and the line made an output at that
+// level. The lines whose level an open sets come last, so that a line
+// refused moves none of them where it can be known before. On OK sets `state`;
+// on FAILED or ABSENT every line it requested is released and `state` stays
+// empty. FAILED for a channel that needs a helper thread (13.1), which this
+// build has not. Allocates.
 [[nodiscard]] GpioOpened gpio_open(
     const gpio::Kernel& kernel, const driver::CompiledChannel& channel,
+    driver::OpenKind kind,
     std::unique_ptr<driver::HalChannelState>& state) noexcept;
 
 // Main thread: releases the lines of a state `gpio_open` set.
@@ -71,6 +77,19 @@ void gpio_close(driver::HalChannelState& state) noexcept;
 SCADA_RT [[nodiscard]] driver::HalStatus gpio_read(
     driver::HalChannelState& state, const driver::Clock& clock,
     driver::SampleSink& out) noexcept;
+
+// Scan thread, and the stop step. Both writes of the HAL: one `set values`
+// call per write, in their order, each on the output's own line request.
+// `results[i]` is REFUSED for a write that names no output line held. GONE
+// when a call answers ENODEV: the writes before it keep their results, it
+// and the rest are NOT_WRITTEN (DI 13.5, D-351). Any other error is its
+// write's result alone, and the writes after it still go: REFUSED for one
+// that says the line was not touched (EPERM, EINVAL, EBUSY), else UNKNOWN.
+// FAILED if any write is UNKNOWN, else OK (D-411). An OK is the kernel's:
+// see gpio::Kernel::set_values. Allocates nothing.
+SCADA_RT [[nodiscard]] driver::HalStatus gpio_write(
+    driver::HalChannelState& state, std::span<const driver::HalWrite> writes,
+    std::span<driver::HalWriteResult> results) noexcept;
 
 }  // namespace scada::io::detail
 
