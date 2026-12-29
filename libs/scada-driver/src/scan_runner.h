@@ -534,6 +534,9 @@ private:
     // kept for every later generation (D-410), and `io-channel-moved`
     // logged with THREAD (`none` when it has no helper yet).
     void note_moved(std::size_t index, std::string_view thread) noexcept;
+    // `channel` kept in the moved list, once; false if it could not be (no
+    // memory).
+    [[nodiscard]] bool remember_moved(std::string_view channel) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
     // Logs the outputs reopened at hold since the last look (the committee

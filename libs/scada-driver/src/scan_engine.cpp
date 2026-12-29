@@ -12,14 +12,17 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
+#include "scada/driver/write_outcome.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>

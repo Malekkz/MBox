@@ -1304,14 +1304,9 @@ void ScanRunner::finish_moves() noexcept {
 void ScanRunner::note_moved(std::size_t index,
                             std::string_view thread) noexcept {
     const std::string_view channel = channels_[index].name;
-    try {
-        if (std::ranges::find(moved_, channel) == moved_.end()) {
-            moved_.emplace_back(channel);
-        }
-    } catch (const std::bad_alloc&) {
-        // Not remembered: the channel runs on its helper in this generation
-        // and is placed by `placement` again in the next.
-    }
+    // Not remembered (no memory): the channel runs on its helper in this
+    // generation and is placed by `placement` again in the next.
+    (void)remember_moved(channel);
     if (log_ == nullptr || clock_ == nullptr || scan_ == nullptr) {
         return;
     }
@@ -1328,7 +1323,18 @@ void ScanRunner::note_moved(std::size_t index,
                           {"CYCLES", cycles},
                           {"THREAD", thread}});
     } catch (const std::bad_alloc&) {
-        // The record is lost, as any the queue refuses; the move is not.
+        return;  // the record is lost, as any the queue refuses; not the move
+    }
+}
+
+bool ScanRunner::remember_moved(std::string_view channel) noexcept {
+    try {
+        if (std::ranges::find(moved_, channel) == moved_.end()) {
+            moved_.emplace_back(channel);
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
     }
 }
 

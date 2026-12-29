@@ -467,18 +467,18 @@ template <typename Done>
 // What the scan thread is given for tree()'s one channel, without a tag
 // file: its context of none refuses every handle.
 std::vector<detail::ScanBegin> one_channel_begin(bool outputs = true) {
-    const std::size_t POINTS = outputs ? 2 : 1;
-    const std::size_t OUTPUTS = outputs ? 1 : 0;
+    const std::size_t point_count = outputs ? 2 : 1;
+    const std::size_t output_count = outputs ? 1 : 0;
     std::vector<detail::ScanBegin> begins(1);
     detail::PointHandles& points = begins.front().points;
     points.first = {0};
-    points.handles.assign(POINTS, 1);
-    points.bit_first.assign(POINTS, 0);
-    points.panels.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.handles.assign(point_count, 1);
+    points.bit_first.assign(point_count, 0);
+    points.panels.assign(output_count, SCADA_INVALID_HANDLE);
     points.panel_first = {0};
-    points.fail_safes.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.fail_safes.assign(output_count, SCADA_INVALID_HANDLE);
     begins.front().watch.first = {0};
-    begins.front().watch.outputs.resize(OUTPUTS);
+    begins.front().watch.outputs.resize(output_count);
     return begins;
 }
 
@@ -550,6 +550,15 @@ protected:
         return eventually([&] {
             (void)runner_.poll(clock_.monotonic_ns(), open);
             return count_with(logged(), part) >= count;
+        });
+    }
+
+    // Polled until the scan read `more` times past now.
+    [[nodiscard]] bool polled_past_reads(std::uint64_t more) {
+        const std::uint64_t reads = scan().counts(0).reads;
+        return eventually([&] {
+            (void)runner_.poll(clock_.monotonic_ns());
+            return scan().counts(0).reads > reads + more;
         });
     }
 
@@ -683,15 +692,9 @@ TEST_F(SlowCallRunnerTest, TheTestsAssumptionArmsTheRuleAndIsLogged) {
     EXPECT_FALSE(applied);  // the real policy, unchanged
 }
 
-// 13.1's move with the tests' assumption (D-410): the main thread's poll
-// gives the channel to its helper and logs `io-channel-moved` once, with
-// the window and the helper's thread; the reads go on, on the helper.
-TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
-    start(true);
-    ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
-    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
-    const std::vector<std::string> lines = logged();
+// One `io-channel-moved` of c1, with the window of 3 slow calls and its
+// helper's thread.
+void expect_moved_to_h0(const std::vector<std::string>& lines) {
     EXPECT_EQ(count_with(lines,
                          "MESSAGE_ID=io-channel-moved|CHANNEL=c1|"
                          "SLOW_CALLS=3|CYCLES="),
@@ -701,13 +704,31 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     });
     ASSERT_NE(moved, lines.end());
     EXPECT_NE(moved->find("|THREAD=io.h0"), std::string::npos) << *moved;
-    const std::uint64_t reads = scan().counts(0).reads;
-    EXPECT_TRUE(eventually([&] {
-        (void)runner_.poll(clock_.monotonic_ns());
-        return scan().counts(0).reads > reads + 3;
-    }));
+}
+
+// 13.1's move with the tests' assumption (D-410): the main thread's poll
+// gives the channel to its helper and logs `io-channel-moved` once, with
+// the window and the helper's thread; the reads go on, on the helper.
+TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
+    expect_moved_to_h0(logged());
+    EXPECT_TRUE(polled_past_reads(3));
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-channel-moved"), 1U);
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
+}
+
+// One refusal of c1's move for its outputs, and no move or helper.
+void expect_refused_once(const std::vector<std::string>& lines) {
+    EXPECT_EQ(count_with(lines,
+                         "MESSAGE_ID=io-slow-call-move-refused|"
+                         "CHANNEL=c1|REASON=outputs"),
+              1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-call-move-refused"), 1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 0U);
+    EXPECT_EQ(count_with(lines, "PLACEMENT=helper"), 0U);
 }
 
 // A channel that serves an output, its rule armed, stays on the scan thread
@@ -723,19 +744,8 @@ TEST_F(SlowCallRunnerTest,
     ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-slow-call-move-refused", 1));
     ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-slow-calls", 1));
     ASSERT_TRUE(slow_reads(3));
-    const std::uint64_t reads = scan().counts(0).reads;
-    EXPECT_TRUE(eventually([&] {
-        (void)runner_.poll(clock_.monotonic_ns());
-        return scan().counts(0).reads > reads + 3;
-    }));
-    const std::vector<std::string> lines = logged();
-    EXPECT_EQ(count_with(lines,
-                         "MESSAGE_ID=io-slow-call-move-refused|"
-                         "CHANNEL=c1|REASON=outputs"),
-              1U);
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-call-move-refused"), 1U);
-    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 0U);
-    EXPECT_EQ(count_with(lines, "PLACEMENT=helper"), 0U);
+    EXPECT_TRUE(polled_past_reads(3));
+    expect_refused_once(logged());
     EXPECT_FALSE(scan().counts(0).move_wanted);
     EXPECT_FALSE(scan().counts(0).movable);
 }
@@ -815,21 +825,26 @@ public:
 // The opener's guard (D-411): a channel placed by `auto` on the scan thread
 // is movable only if it serves no output; one that serves an output is
 // kept, so that its held rule is a refusal.
+// tree(`outputs`) opened by `auto` on the scan thread: the slot's movable
+// and kept are each other's opposite, by the output (D-411).
+void expect_kept_by_outputs(bool outputs) {
+    TestLines lines;
+    const TestHal hal{lines};
+    HalCompiled compiled = compile_with(hal, tree(outputs));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    EXPECT_EQ(serves_outputs(compiled.config.channels.at(0)), outputs);
+    const StepClock clock;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    lines.placement.reason = PlacementReason::AUTO_PLATFORM;
+    ASSERT_EQ(opener.poll(clock.monotonic_ns()), NEVER_NS);
+    EXPECT_FALSE(opener.slot(0).on_helper());
+    EXPECT_EQ(opener.slot(0).movable(), !outputs) << outputs;
+    EXPECT_EQ(opener.slot(0).kept(), outputs) << outputs;
+}
+
 TEST(ScanMoveOpenerTest, AChannelThatServesAnOutputIsKeptNotMovable) {
-    for (const bool outputs : {true, false}) {
-        TestLines lines;
-        const TestHal hal{lines};
-        HalCompiled compiled = compile_with(hal, tree(outputs));
-        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-        EXPECT_EQ(serves_outputs(compiled.config.channels.at(0)), outputs);
-        StepClock clock;
-        ChannelOpener opener(hal, compiled.config.channels, clock);
-        lines.placement.reason = PlacementReason::AUTO_PLATFORM;
-        ASSERT_EQ(opener.poll(clock.monotonic_ns()), NEVER_NS);
-        EXPECT_FALSE(opener.slot(0).on_helper());
-        EXPECT_EQ(opener.slot(0).movable(), !outputs) << outputs;
-        EXPECT_EQ(opener.slot(0).kept(), outputs) << outputs;
-    }
+    expect_kept_by_outputs(true);
+    expect_kept_by_outputs(false);
 }
 
 TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {

@@ -625,11 +625,12 @@ private:
     // the orders and READ_NOWs wait, each ended at its own expiry.
     SCADA_RT bool moving_cycle(Channel& channel, std::int64_t now) noexcept;
     // After a scan-thread channel's cycle: MOVING stored if the rule held.
-    SCADA_RT void start_move(Channel& channel) noexcept;
+    SCADA_RT static void start_move(Channel& channel) noexcept;
     // While MOVING: the main thread's answer taken, once it stored OPEN.
-    SCADA_RT void finish_move(Channel& channel) noexcept;
+    SCADA_RT static void finish_move(Channel& channel) noexcept;
     // The READ_NOWs held past their expiry, ended EXPIRED (D-410).
-    SCADA_RT bool expire_reads(Channel& channel, std::int64_t now) noexcept;
+    SCADA_RT static bool expire_reads(Channel& channel,
+                                      std::int64_t now) noexcept;
     // Every fail-safe row of the channel evaluated at `now` (8.13).
     SCADA_RT void evaluate_rows(Channel& channel, std::int64_t now) noexcept;
     // A helper's result applied: the fail-safe writes, the orders' writes,
