@@ -54,14 +54,21 @@ public:
     // Whether channel `index` has an output that stays.
     [[nodiscard]] bool plans(std::size_t index) const noexcept;
     // The state of channel `index`, planned, whose scan thread is joined.
-    void hold(std::size_t index,
-              std::unique_ptr<HalChannelState> state) noexcept;
+    // `gone`: a call on it answered GONE that the scan never took over, or
+    // the scan gave it back (null `state`, which the opener closes): no call
+    // is made on it but its close, and its opens under the next
+    // configuration are reopens (`reopens`; D-351, D-406).
+    void hold(std::size_t index, std::unique_ptr<HalChannelState> state,
+              bool gone = false) noexcept;
     // The value the scan wrote last to the line of each output planned, by
-    // `last_written(place)`.
+    // `last_written(place)`; none on a channel held gone, whose levels are
+    // no longer known (D-351).
     template <typename LastWritten>
     void written(const LastWritten& last_written) noexcept {
         for (Output& output : outputs_) {
-            output.written = last_written(output.place);
+            output.written = gone_while_held(output.place.channel)
+                                 ? std::nullopt
+                                 : last_written(output.place);
         }
     }
     // The outputs of channels never opened have no line to hold: forgotten.

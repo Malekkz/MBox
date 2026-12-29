@@ -80,9 +80,11 @@ bool KeptLines::plans(std::size_t index) const noexcept {
            });
 }
 
-void KeptLines::hold(std::size_t index,
-                     std::unique_ptr<HalChannelState> state) noexcept {
-    channels_.push_back(Held{.index = index, .state = std::move(state)});
+void KeptLines::hold(std::size_t index, std::unique_ptr<HalChannelState> state,
+                     bool gone) noexcept {
+    // Within the capacity `plan` took: one per channel planned.
+    channels_.push_back(
+        Held{.index = index, .state = std::move(state), .gone = gone});
 }
 
 void KeptLines::drop_not_held() noexcept {
@@ -116,8 +118,9 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
     output.touched = true;
     const HalStatus status =
         hal_->set_safe_state(channel, *held->state, writes, results);
+    // By the line's own result, of a FAILED call too (13.5; D-411).
     const bool applied =
-        status == HalStatus::OK && results.front() == HalWriteResult::OK;
+        status != HalStatus::GONE && results.front() == HalWriteResult::OK;
     if (status == HalStatus::GONE) {
         // Its device went away: no call follows but the close (13.5), and
         // no level of its lines is known any more (D-351).
@@ -129,8 +132,7 @@ void KeptLines::write(Output& output, const OrderChoice& choice,
         }
     } else if (applied) {
         output.written = writes.front().value;
-    } else if (status == HalStatus::OK &&
-               results.front() == HalWriteResult::UNKNOWN) {
+    } else if (results.front() == HalWriteResult::UNKNOWN) {
         output.written.reset();
     }
     if (log_ == nullptr) {
@@ -459,6 +461,8 @@ void KeptLines::log_handover_failed(std::string_view channel,
 void KeptLines::release() noexcept {
     if (config_ != nullptr) {
         for (Held& held : channels_) {
+            // Null: given back (the opener's) or handed over (the next
+            // generation's).
             if (held.state != nullptr) {
                 hal_->close_channel(config_->channels[held.index], *held.state);
             }

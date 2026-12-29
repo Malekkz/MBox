@@ -436,6 +436,9 @@ public:
     // Main thread, after the scan thread is joined and before `close_all`:
     // the open channels with an output `kept` plans, moved to it, which then
     // holds their lines (13.5, D-355). Allocates nothing.
+    // A channel whose state was given back (GONE), or whose helper answered
+    // GONE after the scan's last cycle (taken here, D-406), is held gone:
+    // closed with no call, and reopened as a REOPEN, never at LEVEL.
     void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
@@ -466,6 +469,11 @@ private:
     // The journal's records, if any output has a fail-safe action: as many
     // as the log queue has room for, or, with `last`, all of them.
     void drain_journal(bool last = false) noexcept;
+    // Main thread, the scan and the helpers joined (keep): takes the result
+    // channel `index`'s helper published and the scan never took, and says
+    // whether a call of it answered GONE (D-406). False for a channel not
+    // open or not on a helper.
+    [[nodiscard]] bool untaken_gone(std::size_t index) noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,

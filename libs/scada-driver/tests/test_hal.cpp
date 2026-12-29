@@ -603,6 +603,9 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
     }
     const std::optional<std::uint32_t> gone_at =
         std::exchange(lines_->gone_at_write, std::nullopt);
+    const std::optional<std::uint32_t> failed_at =
+        std::exchange(lines_->failed_at_write, std::nullopt);
+    bool failed = failed_at.has_value();
     for (std::size_t index = 0; index < writes.size() && index < results.size();
          ++index) {
         if (gone_at.has_value() && index >= *gone_at) {
@@ -610,6 +613,10 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
                       results.end(), HalWriteResult::NOT_WRITTEN);
             lines_->gone.store(true);
             return HalStatus::GONE;
+        }
+        if (failed_at == index) {
+            results[index] = HalWriteResult::UNKNOWN;
+            continue;
         }
         const HalWrite& write = writes[index];
         const TestHalPoint* binding = binding_at(channel, write.point);
@@ -625,6 +632,7 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
         if (lines_->unknown_writes > 0) {
             --lines_->unknown_writes;
             results[index] = HalWriteResult::UNKNOWN;
+            failed = failed || lines_->unknown_fails;
             continue;
         }
         TestLines::Line& line = line_of(*lines_, *binding);
@@ -632,7 +640,7 @@ SCADA_RT HalStatus TestHal::write(const CompiledChannel& channel,
         ++(safe ? line.safe_writes : line.writes);
         results[index] = HalWriteResult::OK;
     }
-    return HalStatus::OK;
+    return failed ? HalStatus::FAILED : HalStatus::OK;
 }
 
 }  // namespace scada::driver::test

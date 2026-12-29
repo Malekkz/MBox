@@ -691,7 +691,9 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      std::size_t reads) noexcept {
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
     if (ends_gone(channel, status)) {
-        return end_gone(channel, reads);
+        // Every READ_NOW held, a helper's taken after its post included:
+        // none can reach the device now (D-406).
+        return end_gone(channel, channel.reads.size());
     }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
@@ -741,11 +743,11 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
 SCADA_RT bool ScanEngine::ends_gone(const Channel& channel,
                                     HalStatus status) noexcept {
     // A test channel built with its state and no slot has no main thread
-    // to give it back to: its GONE stays a FAILED call. GONE on a helper
-    // channel is #525's on a helper (107-f2): until then it reads as a
-    // failed call, and the helper keeps the state.
+    // to give it back to: its GONE stays a FAILED call. On a helper channel
+    // the helper let the state go before its answer (D-406), so the scan,
+    // which took that answer, gives it back.
     return status == HalStatus::GONE && channel.state != nullptr &&
-           !channel.on_helper && channel.served.slot != nullptr;
+           channel.served.slot != nullptr;
 }
 
 SCADA_RT bool ScanEngine::end_gone(Channel& channel,

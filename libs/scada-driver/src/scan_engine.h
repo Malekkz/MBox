@@ -584,17 +584,18 @@ private:
     // and the read, posted at `now`.
     SCADA_RT void post_request(Channel& channel, std::int64_t now) noexcept;
     // Whether `status`, the answer of a HAL call on the open `channel`,
-    // ends it: GONE, on a scan-thread channel whose state came through its
-    // slot. A helper channel's GONE is 107-f2's (D-359): until then it reads
-    // as a failed call, and the helper keeps the state.
+    // ends it: GONE, on a channel whose state came through its slot, a
+    // helper's included (D-406), whose helper let the state go before the
+    // answer the scan took.
     SCADA_RT [[nodiscard]] static bool ends_gone(const Channel& channel,
                                                  HalStatus status) noexcept;
     // A HAL call that answered GONE (ends_gone; 13.5; D-346, D-351): its
     // devices CONNECTING, a new epoch each, its points 5.2's ABSENT, each
     // APPLIED fail-safe row PENDING again (`level_unknown`), no HAL call
     // from now on, and the state handed back to the main thread; then a
-    // READ_NOW held is answered (`reads`, those kept before the call). True
-    // when it posted an outcome.
+    // READ_NOW held is answered (`reads`, the first so many held: every
+    // one, since none can reach the device now). True when it posted an
+    // outcome.
     SCADA_RT bool end_gone(Channel& channel, std::size_t reads) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and

@@ -158,11 +158,24 @@ std::string GpioSim::device(std::size_t bank) const {
     return "/dev/" + banks_.at(bank).chip;
 }
 
+std::string GpioSim::line_attribute(std::size_t bank, unsigned offset,
+                                    const std::string& name) const {
+    return fs::path(PLATFORM_DEVICES) / device_name_ / banks_.at(bank).chip /
+           ("sim_gpio" + std::to_string(offset)) / name;
+}
+
 bool GpioSim::pull(std::size_t bank, unsigned offset, bool high) const {
-    const fs::path line = fs::path(PLATFORM_DEVICES) / device_name_ /
-                          banks_.at(bank).chip /
-                          ("sim_gpio" + std::to_string(offset)) / "pull";
-    return write_attribute(line, high ? "pull-up" : "pull-down");
+    return write_attribute(line_attribute(bank, offset, "pull"),
+                           high ? "pull-up" : "pull-down");
+}
+
+std::optional<bool> GpioSim::level(std::size_t bank, unsigned offset) const {
+    const std::optional<std::string> value =
+        read_attribute(line_attribute(bank, offset, "value"));
+    if (value != "0" && value != "1") {
+        return std::nullopt;
+    }
+    return value == "1";
 }
 
 }  // namespace scada::test
