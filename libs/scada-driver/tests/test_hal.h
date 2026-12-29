@@ -49,6 +49,7 @@ struct TestLines {
     bool failing_open = false;  // open_channel answers FAILED
     // reconfigure_channel answers FAILED (D-404's fallback); its calls.
     bool failing_reconfigure = false;
+    bool not_reconfiguring = false;  // reconfigures() answers false
     // The channel, by its old name, whose release_lines or whose
     // reconfigure_channel is FAILED; the latter after its first request.
     std::string failing_release_of;
@@ -56,7 +57,6 @@ struct TestLines {
     // The main thread's calls "release c1", "request c1" and "close c1", in
     // the order made.
     std::vector<std::string> handover_calls;
-    bool not_reconfiguring = false;  // reconfigures() answers false
     // When set, this channel is another backend's, which reconfigures too:
     // reconfigures() answers false for it with any other channel.
     const CompiledChannel* other_backend = nullptr;
