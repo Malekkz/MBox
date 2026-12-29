@@ -640,6 +640,21 @@ if(NOT SCADA_SANITIZER)
   set_tests_properties(scada-io-no-child PROPERTIES
     LABELS integration TIMEOUT 60)
 endif()
+# The tests' assumption of realtime (D-410) is scada-drv-scan-test's alone:
+# no production program carries the option's name.
+foreach(program IN ITEMS scada-io scada-io-safe scada-drv-modbus
+    scada-drv-scan-test)
+  set(present OFF)
+  if(program STREQUAL "scada-drv-scan-test")
+    set(present ON)
+  endif()
+  add_test(NAME ${program}-test-only-option
+    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${program}>"
+      "-DEXPECT_PRESENT=${present}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_option_check.cmake")
+  set_tests_properties(${program}-test-only-option PROPERTIES
+    LABELS integration TIMEOUT 60)
+endforeach()
 # Conformance test 3's process row on scada-io (D-312): its counted build,
 # which exists only outside the sanitizer builds.
 if(NOT SCADA_SANITIZER)

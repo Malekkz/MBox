@@ -30,6 +30,7 @@
 #include "system_tags.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,12 @@ namespace scada::driver::detail {
 
 // A HAL call longer than this is counted as slow (13.1).
 inline constexpr std::int64_t SLOW_HAL_CALL_NS = 1'000'000;
+// 13.1's slow-call rule (D-359, D-410): this many slow calls of one
+// scan-thread channel within SLOW_WINDOW_CYCLES scan cycles move it to a
+// helper, where the rule is armed (SCHED_FIFO, and not an explicit
+// `every_cycle`).
+inline constexpr std::size_t SLOW_CALLS_TO_MOVE = 3;
+inline constexpr std::uint64_t SLOW_WINDOW_CYCLES = 1'000;
 // What a helper channel's exchange may take past its call bound before it
 // is a stall (13.1, 0.38; D-359): the bound plus 1 s, at most 6 s.
 inline constexpr std::int64_t HELPER_STALL_MARGIN_NS = 1'000'000'000;
@@ -171,6 +178,9 @@ struct ScanCounts {
     std::uint64_t reads = 0;          // read_inputs calls
     std::uint64_t read_failures = 0;  // of them FAILED
     std::uint64_t slow_calls = 0;     // HAL calls above SLOW_HAL_CALL_NS
+    // Of them, the scan thread's own: a helper's calls may sleep on a bus,
+    // and are neither 13.1's window nor `io-slow-calls` (D-410).
+    std::uint64_t scan_slow_calls = 0;
     // Samples naming no input point (out of range, or an output's point),
     // and samples beyond the buffer, which the sink dropped.
     std::uint64_t stray_samples = 0;
@@ -190,6 +200,16 @@ struct ScanCounts {
     // and whether the exchange out now is one.
     std::uint64_t helper_stalls = 0;
     bool helper_stalled = false;
+    // The scan's cycles so far, every channel's alike (13.1's window and
+    // `io-slow-calls`' CYCLES; D-410).
+    std::uint64_t cycles = 0;
+    // 13.1's slow-call rule held for this channel, armed (D-410): it is to
+    // move to a helper (107-f2b-2). Set once, never cleared.
+    bool move_wanted = false;
+    // The rule is armed for this channel: SCHED_FIFO (or the tests'
+    // assumption of it), and a placement that is not an explicit
+    // `every_cycle`. Unarmed, slow calls are counted and alarmed only.
+    bool slow_rule_armed = false;
 };
 
 // One device's demotions (D-344), for the main thread's records: DEMOTED
@@ -305,6 +325,15 @@ public:
     void request_fail_safe_shutdown() noexcept {
         shutdown_requested_.store(true, std::memory_order_release);
     }
+    // The scan thread, before its first cycle: 13.1's slow-call rule is
+    // armed (SCHED_FIFO applied, or assumed by a test; D-410). Unarmed,
+    // slow calls are counted only.
+    void arm_slow_rule(bool armed) noexcept { slow_rule_armed_ = armed; }
+    // Main thread: the slowest of channel `index`'s slow calls on the scan
+    // thread since the last take, in ns, 0 if none; then 0 again (D-410).
+    [[nodiscard]] std::int64_t take_slow_max_ns(std::size_t index) noexcept;
+    // Main thread: `slowest` taken and not logged, kept for the next take.
+    void keep_slow_max_ns(std::size_t index, std::int64_t slowest) noexcept;
     void request_generation_limit() noexcept {
         generation_requested_.store(true, std::memory_order_release);
     }
@@ -433,6 +462,12 @@ private:
         std::atomic<std::uint64_t> helper_stalls{0};
         std::atomic<bool> helper_stalled{false};
         std::atomic<bool> disagrees{false};
+        std::atomic<bool> move_wanted{false};
+        std::atomic<bool> slow_rule_armed{false};
+        std::atomic<std::uint64_t> scan_slow_calls{0};
+        // The slowest of the scan thread's slow calls since the main thread
+        // last took it (`io-slow-calls`' MAX_US; D-410).
+        std::atomic<std::int64_t> slow_max_ns{0};
     };
 
     // One device's demotions, written by the scan thread and read by any.
@@ -457,6 +492,10 @@ private:
         // none after a write whose result is not known (D-355).
         std::vector<std::optional<RawValue>> written;
         std::uint64_t scans = 0;
+        // 13.1's window (D-410): the cycles of the channel's last slow calls
+        // on the scan thread, oldest first, and how many of them are set.
+        std::array<std::uint64_t, SLOW_CALLS_TO_MOVE> slow_at{};
+        std::size_t slow_seen = 0;
         Counters* counters = nullptr;
         // The orders (D-265): the first point of each device by its index
         // within the channel, the orders taken and not yet ended in the
@@ -486,6 +525,9 @@ private:
         // (13.1; D-359), cleared when its result is taken.
         std::int64_t stall_after_ns = 0;
         bool stalled = false;
+        // Its placement may move (not an explicit `every_cycle`), read from
+        // the slot at the take-over (13.1; D-410).
+        bool movable = false;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
@@ -597,6 +639,12 @@ private:
     // one, since none can reach the device now). True when it posted an
     // outcome.
     SCADA_RT bool end_gone(Channel& channel, std::size_t reads) noexcept;
+    // A HAL call of `channel` that took `duration_ns`: above
+    // SLOW_HAL_CALL_NS it is counted, and on a scan-thread channel whose
+    // rule is armed it enters 13.1's window, which sets `move_wanted` once
+    // SLOW_CALLS_TO_MOVE of them fall within SLOW_WINDOW_CYCLES (D-410).
+    SCADA_RT void note_call(Channel& channel,
+                            std::int64_t duration_ns) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
@@ -756,6 +804,8 @@ private:
     FailSafeBudgets* budgets_ = nullptr;
     std::vector<std::uint32_t> slot_of_row_;
     bool budget_asked_ = false;
+    bool slow_rule_armed_ = false;
+    std::atomic<std::uint64_t> cycles_{0};
     std::vector<std::uint8_t> shown_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<std::atomic<std::uint8_t>> published_;
