@@ -223,27 +223,45 @@ public:
                                  std::span<LineChange> out) const noexcept = 0;
 
     // Main thread, outside the cycle, once the scan thread and the
-    // channel's helper are joined (0.55, D-404). Applies `changes`, as
-    // classify_change gave them for `old` and `next`, to `state`, opened
-    // for `old`: SAME lines untouched; RECONFIGURE lines reconfigured in
-    // their line request at the level they hold, never released; REPLACE
-    // lines released and requested again by `next`, an output by its
-    // `at_start` as a START open requests it. Validates and allocates
-    // before its first system call. OK: `state` serves `next` only, and
-    // `old` may be destroyed. FAILED: `state` is valid only for
-    // close_channel, and the levels of its output lines are not known.
+    // channel's helper are joined: the first half of a hand-over (13.5;
+    // D-404). Makes ready in `state` all that reconfigure_channel needs,
+    // `changes` being as classify_change gave them for `old` and `next`;
+    // then releases every line of `state`, opened for `old`, that `next`
+    // does not keep in place. Requests and writes no line, and touches none
+    // that is SAME or RECONFIGURE (but for inputs that share a line request,
+    // 13.5). What is made ready is `state`'s own: no pointer into `old`,
+    // `next` or `changes` stays. OK: reconfigure_channel with the same
+    // arguments may follow, once; or close_channel. FAILED: no line was
+    // released, and only close_channel may follow.
+    [[nodiscard]] virtual HalStatus release_lines(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept = 0;
+
+    // Main thread, as release_lines: the second half (0.55, D-404), after
+    // release_lines answered OK on every channel that is handed over.
+    // RECONFIGURE lines are reconfigured in their line request at the level
+    // they hold, never released; then the lines that release_lines released
+    // or `next` adds are requested, an output by its `at_start` as a START
+    // open requests it. Without an OK release_lines on this `state` since
+    // its open, or a second time after one: FAILED. OK: `state` serves
+    // `next` only, and `old` may be destroyed. FAILED: `state` is valid only
+    // for close_channel, which releases every line it still holds, kept or
+    // requested here, and the levels of its output lines are not known.
     [[nodiscard]] virtual HalStatus reconfigure_channel(
         const CompiledChannel& old, const CompiledChannel& next,
         std::span<const LineChange> changes,
         HalChannelState& state) const noexcept = 0;
-    // Any thread (0.59, D-404). Whether this backend reconfigures
-    // `channel`'s lines at all. False: a hand-over never calls
-    // `reconfigure_channel` for it; the channel is closed and opened again
-    // as a REOPEN, the expected path of a backend that does not reconfigure
-    // yet (`gpio` and `iio` until 107-g3), not a defect. Makes no system
-    // call.
+    // Any thread (0.59, D-404; the pair since 0.63). Whether a state of `old`
+    // can be reconfigured to `next` at all: one backend, which reconfigures,
+    // serves both. False: a hand-over never calls `release_lines` or
+    // `reconfigure_channel` for them; the channel is closed and opened again
+    // as a REOPEN, the expected path of a channel whose backend changed under
+    // the same name and of a backend that does not reconfigure yet (`gpio`
+    // and `iio` until 107-g3), not a defect. Makes no system call.
     [[nodiscard]] virtual bool reconfigures(
-        const CompiledChannel& channel) const noexcept = 0;
+        const CompiledChannel& old,
+        const CompiledChannel& next) const noexcept = 0;
 
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`

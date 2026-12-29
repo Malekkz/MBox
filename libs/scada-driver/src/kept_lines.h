@@ -122,11 +122,13 @@ public:
         std::unique_ptr<HalChannelState> state;
     };
     // After `hand_over` and the running record of `next` (D-354; D-404's
-    // step 5), before the opener opens: each channel held, and not gone
-    // while held, is reconfigured to its channel of `next`. OK: the state is
-    // kept for `take_handed`, and each output RECONFIGURE logged. FAILED:
-    // the state is closed once, the channel is one of `reopens`, and the
-    // fallback is counted in `failures` and logged (WARNING).
+    // step 5), before the opener opens: first every channel held releases
+    // the lines `next` does not keep, and one that is not handed over is
+    // ended and closed; then each is reconfigured to its channel of `next`
+    // (D-404). OK: the state is kept for `take_handed`, and each output
+    // RECONFIGURE logged. FAILED, of either half: the state is closed at
+    // once, the channel is one of `reopens`, and the fallback is counted in
+    // `failures` and logged (WARNING).
     void reconfigure(const CompiledConfig& next,
                      std::uint64_t& failures) noexcept;
     // The states `reconfigure` handed over, given up to the caller.
@@ -178,6 +180,17 @@ private:
     // those not at it.
     void limit(bool all) noexcept;
     void release() noexcept;
+    // `reconfigure`'s first half for `held`, which has its state still: its
+    // lines not kept released, or its state closed.
+    void release_channel(Held& held, const CompiledConfig& next,
+                         std::uint64_t& failures) noexcept;
+    // The fallback of `held`, handed over to `channel`, for `reason`.
+    void fall_back(Held& held, std::string_view channel,
+                   std::string_view reason, std::uint64_t& failures) noexcept;
+    void close_held(Held& held) noexcept;
+    // The `on_shutdown` of each output of channel `channel` that `hand_over`
+    // found gone, once.
+    void end_gone(std::size_t channel) noexcept;
     // `io-output-reconfigured` for each output of `channel` whose line
     // `changes` has RECONFIGURE (11.3).
     void log_reconfigured(const CompiledChannel& channel,
@@ -185,8 +198,9 @@ private:
     // `io-channel-reopened` (11.3, NOTICE): a channel whose backend does not
     // reconfigure, opened again as a REOPEN.
     void log_reopened(std::string_view channel) const noexcept;
-    // `io-channel-handover-failed` (11.3): `count` is the process's total.
-    void log_handover_failed(std::string_view channel,
+    // `io-channel-handover-failed` (11.3): `reason` is the call that failed,
+    // `count` the process's total.
+    void log_handover_failed(std::string_view channel, std::string_view reason,
                              std::uint64_t count) const noexcept;
     // Whether channel `channel` is held and a call on it answered GONE.
     [[nodiscard]] bool gone_while_held(std::size_t channel) const noexcept;

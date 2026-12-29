@@ -213,23 +213,31 @@ public:
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<driver::LineChange> out) const noexcept override;
 
-    // A simulator channel: its lines' levels, shared-state lines and
-    // debounce rebuilt for `next` through the correspondence, aside, then
-    // swapped in. A SAME or RECONFIGURE line keeps its level; a SAME input
-    // its debounce, a RECONFIGURE one the new debounce; a REPLACE output is
-    // placed by its `at_start`, as a START open places it (with the shared
-    // state, reported). FAILED, `state` unchanged, without memory, for a
-    // line the shared state does not have, for `changes` not sized to
-    // `next`, or when the shared state refuses a placement. A `gpio`
-    // channel: FAILED until its write path (107-g3), which takes the
-    // fallback; any other backend: FAILED.
+    // The two halves of a hand-over (DI 13.5; D-404). A simulator
+    // channel: the first builds its lines' levels, shared-state lines and
+    // debounce for `next` through the correspondence, aside in `state`: a
+    // SAME or RECONFIGURE line keeps its level; a SAME input its debounce, a
+    // RECONFIGURE one its state with the new duration. It releases nothing,
+    // as a simulated line has no holder. FAILED, `state` unchanged: without
+    // memory, for a line the shared state does not have, or for `changes`
+    // not sized to `next`. The second places each REPLACE output by its
+    // `at_start`, as a START open does (with the shared state, reported),
+    // and takes the new lines. FAILED: without the first, a second time, or
+    // when the shared state refuses a placement. Any other backend: both
+    // FAILED (`reconfigures`).
+    [[nodiscard]] driver::HalStatus release_lines(
+        const driver::CompiledChannel& old, const driver::CompiledChannel& next,
+        std::span<const driver::LineChange> changes,
+        driver::HalChannelState& state) const noexcept override;
     [[nodiscard]] driver::HalStatus reconfigure_channel(
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<const driver::LineChange> changes,
         driver::HalChannelState& state) const noexcept override;
-    // The simulator reconfigures; `gpio` and `iio` do not yet (107-g3).
+    // True for two simulator channels; `gpio` and `iio` do not reconfigure
+    // yet (107-g3).
     [[nodiscard]] bool reconfigures(
-        const driver::CompiledChannel& channel) const noexcept override;
+        const driver::CompiledChannel& old,
+        const driver::CompiledChannel& next) const noexcept override;
 
     // Scan thread. A `gpio` channel: one `get values` call per line
     // request, one sample per input line, a line whose debounce the kernel
