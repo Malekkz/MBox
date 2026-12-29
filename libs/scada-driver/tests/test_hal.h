@@ -142,6 +142,8 @@ struct TestLines {
     // The kind of each open_channel call, the last one's (D-351).
     std::optional<OpenKind> last_open_kind;
     std::uint32_t reopens = 0;  // open_channel calls of kind REOPEN
+    // found_levels gives no level, as a backend that cannot read one back.
+    bool finds_no_level = false;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
     // The order of the write calls: each takes the next number, and the
@@ -176,6 +178,9 @@ public:
     [[nodiscard]] HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept override;
+    void found_levels(const CompiledChannel& channel,
+                      const HalChannelState& state,
+                      std::span<LineLevel> out) const noexcept override;
     // A hand-over (D-404): a point of `next` is SAME as the point of `old`
     // of its device's name and its own; every other is REPLACE with no old
     // point. No reconfiguration yet: FAILED, the framework's fallback.

@@ -1823,6 +1823,12 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
 // safe value, so a reopen requests it as it is.
 class ScanReopenHoldTest : public ScanGoneOutputTest {
 protected:
+    // A backend that cannot read a line back: no level is found.
+    // ScanFoundLevelTest has the levels found (D-411).
+    void SetUp() override {
+        lines_hal_.finds_no_level = true;
+        ScanGoneOutputTest::SetUp();
+    }
     [[nodiscard]] std::string source() const override {
         return test::one_device(
                    "          - { name: button, address: { line: 3, "
@@ -1964,6 +1970,104 @@ TEST_F(ScanReopenHoldTest, AStartIsNotCounted) {
     ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
     build(tags_);
     engine_->scan();
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+}
+
+// The same output where the backend reads the line back: its level found at
+// the open is shown, UNCERTAIN with LOCAL_TIME, as after an OK write (the
+// committee's Q2 on 107-g3; D-411).
+class ScanFoundLevelTest : public ScanReopenHoldTest {
+protected:
+    void SetUp() override {
+        ScanReopenHoldTest::SetUp();
+        lines_hal_.finds_no_level = false;
+    }
+    [[nodiscard]] bool shows(std::int64_t value) const {
+        const RecordingTags::Written lamp = tags_.point(0, LAMP);
+        return lamp.value == value && lamp.quality == tag::Quality::UNCERTAIN &&
+               lamp.flags == static_cast<std::uint16_t>(SCADA_FLAG_LOCAL_TIME);
+    }
+    static constexpr OutputAt LAMP_CMD{.channel = 0, .device = 0, .output = 0};
+};
+
+// At a START too, with no reopen counted, so no WARNING. It is not a level
+// this process wrote.
+TEST_F(ScanFoundLevelTest, AStartShowsTheLevelFound) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_TRUE(shows(1));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+    EXPECT_FALSE(engine_->last_written(LAMP_CMD).has_value());
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
+TEST_F(ScanFoundLevelTest, AReopenShowsTheLevelFoundAndIsCounted) {
+    open(tags_);
+    ASSERT_TRUE(shows(0));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();  // the line comes back high
+    engine_->scan();
+    EXPECT_TRUE(shows(1));  // not the level shown before
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::HIGH);
+    EXPECT_EQ(opener_->found_level(0, 1), LineLevel::NOT_KNOWN);
+    EXPECT_FALSE(engine_->last_written(LAMP_CMD).has_value());
+}
+
+// An output that the open gave a level has none found: its target is left
+// as before any write.
+TEST_F(ScanFoundLevelTest, AnOutputOpenedAtALevelShowsNoneFound) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    open(tags_);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::NOT_KNOWN);
+    EXPECT_EQ(tags_.point(0, LAMP).writes, 0);
+}
+
+// Two devices, an output on each: the main thread's level of an output, by
+// its place over the devices, is its own line's.
+class ScanFoundSecondDeviceTest : public ScanFoundLevelTest {
+protected:
+    [[nodiscard]] std::string source() const override {
+        const std::string first = ScanFoundLevelTest::source();
+        const std::size_t outputs = first.find("outputs:\n");
+        return first.substr(0, outputs) +
+               "      - name: d2\n"
+               "        unit_id: 2\n"
+               "        points:\n"
+               "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n" +
+               first.substr(outputs) +
+               "  - { name: horn_cmd, area: a, safe_state: hold, kind: single, "
+               "target: d2.horn, no_feedback: true, on_shutdown: hold, "
+               "on_control_loss: { action: hold, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+};
+
+TEST_F(ScanFoundSecondDeviceTest, TheLevelOfAnOutputIsItsOwnLines) {
+    lines_hal_.lines[HORN_LINE].level = true;
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::LOW);
+    EXPECT_EQ(opener_->found_level(0, 1), LineLevel::HIGH);
+    EXPECT_EQ(opener_->found_level(0, 2), LineLevel::NOT_KNOWN);
+    EXPECT_EQ(opener_->found_level(1, 0), LineLevel::NOT_KNOWN);
+}
+
+// An output new at a hand-over has no seed: the level found is shown.
+TEST_F(ScanFoundLevelTest, AHandedChannelShowsTheLevelOfANewOutput) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    build(tags_);
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+    engine_->scan();
+    EXPECT_TRUE(shows(1));
     EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
 }
 

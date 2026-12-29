@@ -209,6 +209,22 @@ void ChannelOpener::seed(const OutputAt& place,
     slots_[place.channel]->seed(point, seed);
 }
 
+LineLevel ChannelOpener::found_level(std::size_t index,
+                                     std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return LineLevel::NOT_KNOWN;
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        if (output < device.outputs.size()) {
+            return slots_[index]->found(first + device.outputs[output].point);
+        }
+        output -= device.outputs.size();
+        first += device.points.size();
+    }
+    return LineLevel::NOT_KNOWN;
+}
+
 std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
     std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
     if (index >= entries_.size() || state == nullptr) {
@@ -367,6 +383,10 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
             log_placement(index, placed, "no helper thread could be had");
             return false;
         }
+    }
+    hal_->found_levels(channels_[index], state, slots_[index]->found_to_set());
+    if (take_over == TakeOver::HANDED) {
+        slots_[index]->forget_found_of_seeded();
     }
     slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
                              take_over);

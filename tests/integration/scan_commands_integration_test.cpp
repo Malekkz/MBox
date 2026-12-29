@@ -956,7 +956,7 @@ TEST_F(ScanCommands, AnOutputReopenedAsItWasIsLoggedUncertain) {
     ASSERT_TRUE(gone_and_back());
     main_thread_looks(0);
     EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
-                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+                        "OUTPUT=lamp_cmd", "LEVEL=high", "EPISODES=1"}));
     EXPECT_EQ(records_with({"MESSAGE_ID=io-output-level-uncertain"}), 1U);
     EXPECT_EQ(writes(), 1U);  // the DIRECT's: nothing written again
 }
@@ -972,7 +972,7 @@ TEST_F(ScanCommands, AChannelMarkedAReopenIsLoggedUncertain) {
     ASSERT_TRUE(runs(wiring));
     main_thread_looks(0);
     EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
-                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+                        "OUTPUT=lamp_cmd", "LEVEL=low", "EPISODES=1"}));
     EXPECT_EQ(writes(), 0U);
 }
 

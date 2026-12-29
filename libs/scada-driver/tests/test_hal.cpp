@@ -46,6 +46,8 @@ TestLines::Line& line_of(TestLines& lines,
 // channel's set_safe_state).
 struct TestHalChannel final : HalChannelState {
     bool closed = false;
+    // By the point's index: the level found on each output line held.
+    std::vector<LineLevel> found;
     std::vector<std::uint32_t> held;  // its lines requested
     bool released = false;            // release_lines answered OK, once
 };
@@ -274,11 +276,13 @@ std::optional<bool> level_at_open(const CompiledOutput& output,
     return std::nullopt;
 }
 
-// The lines of `device` requested, and added to `held`.
+// The lines of `device` requested, and added to `held`, but for one that the
+// open leaves out (13.4; D-411).
 void request_lines(TestLines& lines, const CompiledDevice& device,
                    std::vector<std::uint32_t>& held) noexcept {
-    for (const CompiledPoint& point : device.points) {
-        if (const TestHalPoint* binding = binding_of(point)) {
+    for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+        const TestHalPoint* binding = binding_of(device.points[point]);
+        if (binding != nullptr && !leaves_line_out(device, point)) {
             TestLines::Line& line = line_of(lines, *binding);
             line.requested = true;
             line.output = binding->output;
@@ -304,10 +308,37 @@ void points_of(const CompiledChannel& channel,
     }
 }
 
-// The line of point `point` of `device` requested as at a START; false if
-// it is requested already.
+// Each output of `device`, whose points start at `first`, placed where
+// level_at_open says so (START: `at_start: safe` or LEVEL; REOPEN: a safe
+// value); else the level found is kept (13.4, 13.5; D-351, D-355), into
+// `found`.
+void place_outputs(TestLines& lines, const CompiledDevice& device,
+                   OpenKind kind, std::size_t first,
+                   std::vector<LineLevel>& found) noexcept {
+    for (const CompiledOutput& output : device.outputs) {
+        const TestHalPoint* binding =
+            output.point < device.points.size()
+                ? binding_of(device.points[output.point])
+                : nullptr;
+        if (binding == nullptr || !requests_line(output)) {
+            continue;
+        }
+        TestLines::Line& line = line_of(lines, *binding);
+        if (const std::optional<bool> level = level_at_open(output, kind)) {
+            line.level = *level;
+        } else {
+            found[first + output.point] =
+                line.level ? LineLevel::HIGH : LineLevel::LOW;
+        }
+    }
+}
+
+// The line of point `point` of `device` requested as at a START, and an
+// output's level found, where it is not placed, into `found`; false if the
+// line is requested already.
 bool request_line(TestLines& lines, const TestHalPoint& binding,
-                  const CompiledDevice& device, std::uint32_t point) noexcept {
+                  const CompiledDevice& device, std::uint32_t point,
+                  LineLevel& found) noexcept {
     TestLines::Line& line = line_of(lines, binding);
     if (line.requested) {
         return false;
@@ -315,10 +346,14 @@ bool request_line(TestLines& lines, const TestHalPoint& binding,
     line.requested = true;
     line.output = binding.output;
     for (const CompiledOutput& output : device.outputs) {
-        const std::optional<bool> level =
-            level_at_open(output, OpenKind::START);
-        if (output.point == point && level.has_value()) {
+        if (output.point != point) {
+            continue;
+        }
+        if (const std::optional<bool> level =
+                level_at_open(output, OpenKind::START)) {
             line.level = *level;
+        } else {
+            found = line.level ? LineLevel::HIGH : LineLevel::LOW;
         }
     }
     return true;
@@ -384,28 +419,18 @@ HalStatus TestHal::open_channel(
     std::unique_ptr<TestHalChannel> made;
     try {
         made = std::make_unique<TestHalChannel>();
+        made->found.assign(points, LineLevel::NOT_KNOWN);
         made->held.reserve(points);
     } catch (const std::bad_alloc&) {
         return HalStatus::FAILED;
     }
+    std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
-        if (!device.enabled) {
-            continue;  // nothing is sent to a disabled device (3.5)
+        if (device.enabled) {  // nothing is sent to a disabled one (3.5)
+            request_lines(*lines_, device, made->held);
+            place_outputs(*lines_, device, kind, first, made->found);
         }
-        request_lines(*lines_, device, made->held);
-        // Placed where level_at_open says so (START: `at_start: safe` or
-        // LEVEL; REOPEN: a safe value); else the level found is kept (13.4,
-        // 13.5; D-351, D-355).
-        for (const CompiledOutput& output : device.outputs) {
-            const TestHalPoint* binding =
-                output.point < device.points.size()
-                    ? binding_of(device.points[output.point])
-                    : nullptr;
-            const std::optional<bool> level = level_at_open(output, kind);
-            if (binding != nullptr && level.has_value()) {
-                line_of(*lines_, *binding).level = *level;
-            }
-        }
+        first += device.points.size();
     }
     state = std::move(made);
     return lines_->failing_open_with_state ? HalStatus::FAILED : HalStatus::OK;
@@ -476,6 +501,7 @@ HalStatus TestHal::reconfigure_channel(const CompiledChannel& old,
         lines_->failing_reconfigure) {
         return HalStatus::FAILED;
     }
+    lines->found.assign(changes.size(), LineLevel::NOT_KNOWN);
     std::size_t first = 0;
     for (const CompiledDevice& device : next.devices) {
         for (std::uint32_t point = 0; point < device.points.size(); ++point) {
@@ -487,7 +513,8 @@ HalStatus TestHal::reconfigure_channel(const CompiledChannel& old,
                 changes[index].kind != LineChangeKind::REPLACE) {
                 continue;
             }
-            if (!request_line(*lines_, *binding, device, point)) {
+            if (!request_line(*lines_, *binding, device, point,
+                              lines->found[index])) {
                 return HalStatus::FAILED;  // still held elsewhere: EBUSY
             }
             lines->held.push_back(binding->line);
@@ -504,6 +531,20 @@ HalPlacement TestHal::placement(
     const CompiledChannel& /*channel*/,
     const HalChannelState& /*state*/) const noexcept {
     return lines_->placement;
+}
+
+void TestHal::found_levels(const CompiledChannel& /*channel*/,
+                           const HalChannelState& state,
+                           std::span<LineLevel> out) const noexcept {
+    std::fill(out.begin(), out.end(), LineLevel::NOT_KNOWN);
+    const auto* const lines = dynamic_cast<const TestHalChannel*>(&state);
+    if (lines == nullptr || lines_->finds_no_level) {
+        return;
+    }
+    for (std::size_t index = 0;
+         index < out.size() && index < lines->found.size(); ++index) {
+        out[index] = lines->found[index];
+    }
 }
 
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,

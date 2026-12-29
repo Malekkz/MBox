@@ -636,6 +636,22 @@ CheckOutcome check_request(const scada_write_request& request,
     return outcome;
 }
 
+SCADA_RT std::optional<TagValue> value_at_level(const CompiledPoint& point,
+                                                const CompiledOutput& output,
+                                                bool high) noexcept {
+    if (output.kind == OutputKind::SINGLE &&
+        point.rules.tag_type == tag::TagType::BOOL) {
+        // As order_choice: its lists take no `invert`, a converted value does.
+        return bool_value(
+            sends_converted_value(output) ? high != point.rules.invert : high);
+    }
+    if (output.kind == OutputKind::DOUBLE &&
+        point.rules.tag_type == tag::TagType::INT64) {
+        return int64_value(high ? DOUBLE_CLOSED : DOUBLE_OPEN);
+    }
+    return std::nullopt;  // no order of it only sets a level
+}
+
 OrderChoice order_choice(const CompiledOutput& output,
                          const TagValue& requested,
                          const RawValue& converted) noexcept {
