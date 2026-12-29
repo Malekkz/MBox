@@ -13,7 +13,6 @@
 #include "hal_fixture.h"
 #include "helper_mailbox.h"
 #include "scada/common/fd.h"
-#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
@@ -145,6 +144,24 @@ protected:
         ASSERT_EQ(slot_.status(), OpenStatus::MOVING);
         lines_.forbid_calls = true;
     }
+    // `count` scans a period apart.
+    void scans(int count) {
+        for (int each = 0; each < count; ++each) {
+            scan();
+        }
+    }
+    // `count` scans, each followed by the helper's turn; the outcomes
+    // answered meanwhile.
+    [[nodiscard]] std::vector<detail::Outcome> scans_served(int count) {
+        std::vector<detail::Outcome> answered;
+        for (int each = 0; each < count; ++each) {
+            scan();
+            const std::vector<detail::Outcome> taken = outcomes();
+            answered.insert(answered.end(), taken.begin(), taken.end());
+            (void)serve();
+        }
+        return answered;
+    }
     // The main thread's part: the state given to the helper (the test
     // serves its mailbox), then OPEN on the helper.
     void moved() { slot_.moved(); }
@@ -200,6 +217,23 @@ protected:
     [[nodiscard]] detail::ScanCounts counts() const {
         return engine_->counts(0);
     }
+    // The journal's records of `event`, and for STATE only those to `state`.
+    [[nodiscard]] static std::ptrdiff_t events(
+        const std::vector<FailSafeRecord>& records, FailSafeEvent event,
+        FailSafeState state = FailSafeState::APPLIED) {
+        return std::ranges::count_if(
+            records, [&](const FailSafeRecord& record) {
+                return record.event == event &&
+                       (event != FailSafeEvent::STATE || record.to == state);
+            });
+    }
+    // The device kept its epoch and state, and no device state was
+    // published: the move is no take-over (D-410).
+    void expect_device_kept(std::uint64_t epoch, std::size_t published) {
+        EXPECT_EQ(link_.device(0).epoch(), epoch);
+        EXPECT_EQ(link_.device(0).state(), DeviceStatus::RUNNING);
+        EXPECT_EQ(tags_.states().size(), published);
+    }
     [[nodiscard]] std::uint32_t safe_writes() const {
         return lines_.lines[LAMP_LINE].safe_writes;
     }
@@ -244,9 +278,7 @@ TEST_F(ScanMoveTest, WhileMovingTheScanMakesNoCallAndKeepsTheDevice) {
     const std::uint64_t epoch = link_.device(0).epoch();
     const std::size_t published = tags_.states().size();
     moving();
-    for (int each = 0; each < 5; ++each) {
-        scan();
-    }
+    scans(5);
     EXPECT_EQ(slot_.status(), OpenStatus::MOVING);
     EXPECT_FALSE(mailbox_.in_flight());
     const std::uint64_t reads = counts().reads;
@@ -256,9 +288,7 @@ TEST_F(ScanMoveTest, WhileMovingTheScanMakesNoCallAndKeepsTheDevice) {
     ASSERT_TRUE(serve());
     scan();
     EXPECT_EQ(counts().reads, reads + 1);
-    EXPECT_EQ(link_.device(0).epoch(), epoch);
-    EXPECT_EQ(link_.device(0).state(), DeviceStatus::RUNNING);
-    EXPECT_EQ(tags_.states().size(), published);
+    expect_device_kept(epoch, published);
     EXPECT_FALSE(counts().slow_rule_armed);
 }
 
@@ -266,26 +296,18 @@ TEST_F(ScanMoveTest, WhileMovingTheScanMakesNoCallAndKeepsTheDevice) {
 // helper's first exchange, and is answered once.
 TEST_F(ScanMoveTest, AnOrderTakenWhileMovingIsWrittenByTheHelperOnce) {
     moving();
-    Order on = lamp_on(10'000'000'000);
-    ASSERT_TRUE(link_.admit(on));
-    for (int each = 0; each < 3; ++each) {
-        scan();
-    }
+    Order order = lamp_on(10'000'000'000);
+    ASSERT_TRUE(link_.admit(order));
+    scans(3);
     EXPECT_TRUE(outcomes().empty());
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
     moved();
     scan();  // posted with the order
     ASSERT_TRUE(serve());
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
-    std::vector<detail::Outcome> answered;
-    for (int each = 0; each < 5; ++each) {
-        scan();
-        const std::vector<detail::Outcome> taken = outcomes();
-        answered.insert(answered.end(), taken.begin(), taken.end());
-        (void)serve();
-    }
+    const std::vector<detail::Outcome> answered = scans_served(5);
     ASSERT_EQ(answered.size(), 1U);
-    EXPECT_EQ(answered[0].ticket, on.ticket);
+    EXPECT_EQ(answered[0].ticket, order.ticket);
     EXPECT_EQ(answered[0].status, SCADA_RESULT_OK);
 }
 
@@ -294,24 +316,21 @@ TEST_F(ScanMoveTest, AnOrderTakenWhileMovingIsWrittenByTheHelperOnce) {
 // third condition).
 TEST_F(ScanMoveTest, OrdersAndReadNowsKeepTheirOwnExpiryWhileMoving) {
     moving();
-    Order on = lamp_on(15'000'000);
+    Order order = lamp_on(15'000'000);
     Order read = read_now(15'000'000);
-    ASSERT_TRUE(link_.admit(on));
+    ASSERT_TRUE(link_.admit(order));
     ASSERT_TRUE(link_.admit(read));
     scan();  // 10 ms: both wait
     EXPECT_TRUE(outcomes().empty());
     scan();  // 20 ms: both past their expiry
     const std::vector<detail::Outcome> answered = outcomes();
     ASSERT_EQ(answered.size(), 2U);
-    for (const detail::Outcome& outcome : answered) {
-        EXPECT_NE(outcome.status, SCADA_RESULT_OK);
-    }
+    EXPECT_TRUE(
+        std::ranges::none_of(answered, [](const detail::Outcome& outcome) {
+            return outcome.status == SCADA_RESULT_OK;
+        }));
     moved();
-    for (int each = 0; each < 3; ++each) {
-        scan();
-        (void)serve();
-    }
-    EXPECT_TRUE(outcomes().empty());
+    EXPECT_TRUE(scans_served(3).empty());
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
 }
 
@@ -334,25 +353,12 @@ TEST_F(ScanMoveTest, AFailSafeWriteDueWhileMovingGoesAtTheFirstExchangeOnce) {
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
     scan();
     EXPECT_EQ(engine_->fail_safe_state(0), FailSafeState::APPLIED);
-    for (int each = 0; each < 3; ++each) {
-        (void)serve();
-        scan();
-    }
+    (void)serve();
+    (void)scans_served(3);
     EXPECT_EQ(safe_writes(), 1U);
     const std::vector<FailSafeRecord> records = journal();
-    EXPECT_EQ(std::ranges::count_if(records,
-                                    [](const FailSafeRecord& record) {
-                                        return record.event ==
-                                               FailSafeEvent::FIRST_WRITE;
-                                    }),
-              1);
-    EXPECT_EQ(
-        std::ranges::count_if(records,
-                              [](const FailSafeRecord& record) {
-                                  return record.event == FailSafeEvent::STATE &&
-                                         record.to == FailSafeState::APPLIED;
-                              }),
-        1);
+    EXPECT_EQ(events(records, FailSafeEvent::FIRST_WRITE), 1);
+    EXPECT_EQ(events(records, FailSafeEvent::STATE, FailSafeState::APPLIED), 1);
 }
 
 // The stop asked while MOVING: the scan writes nothing itself, and the
