@@ -252,7 +252,7 @@ public:
         const CompiledChannel& old, const CompiledChannel& next,
         std::span<const LineChange> changes,
         HalChannelState& state) const noexcept = 0;
-    // Any thread (0.59, D-404; the pair since 0.xx). Whether a state of `old`
+    // Any thread (0.59, D-404; the pair since 0.63). Whether a state of `old`
     // can be reconfigured to `next` at all: one backend, which reconfigures,
     // serves both. False: a hand-over never calls `release_lines` or
     // `reconfigure_channel` for them; the channel is closed and opened again
