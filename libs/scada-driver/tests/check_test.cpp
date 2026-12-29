@@ -868,6 +868,12 @@ public:
                          std::span<LineChange> out) const noexcept override {
         inner_.classify_change(old, next, out);
     }
+    [[nodiscard]] HalStatus release_lines(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept override {
+        return inner_.release_lines(old, next, changes, state);
+    }
     [[nodiscard]] HalStatus reconfigure_channel(
         const CompiledChannel& old, const CompiledChannel& next,
         std::span<const LineChange> changes,
@@ -875,8 +881,9 @@ public:
         return inner_.reconfigure_channel(old, next, changes, state);
     }
     [[nodiscard]] bool reconfigures(
-        const CompiledChannel& channel) const noexcept override {
-        return inner_.reconfigures(channel);
+        const CompiledChannel& old,
+        const CompiledChannel& next) const noexcept override {
+        return inner_.reconfigures(old, next);
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,

@@ -48,6 +48,8 @@ struct TestHalChannel final : HalChannelState {
     bool closed = false;
     // By the point's index: the level found on each output line held.
     std::vector<LineLevel> found;
+    std::vector<std::uint32_t> held;  // its lines requested
+    bool released = false;            // release_lines answered OK, once
 };
 
 // Counts a write call on a state already closed.
@@ -274,15 +276,34 @@ std::optional<bool> level_at_open(const CompiledOutput& output,
     return std::nullopt;
 }
 
-// The lines of `device` requested, but for one that the open leaves out
-// (13.4; D-411).
-void request_lines(TestLines& lines, const CompiledDevice& device) noexcept {
+// The lines of `device` requested, and added to `held`, but for one that the
+// open leaves out (13.4; D-411).
+void request_lines(TestLines& lines, const CompiledDevice& device,
+                   std::vector<std::uint32_t>& held) noexcept {
     for (std::uint32_t point = 0; point < device.points.size(); ++point) {
         const TestHalPoint* binding = binding_of(device.points[point]);
         if (binding != nullptr && !leaves_line_out(device, point)) {
             TestLines::Line& line = line_of(lines, *binding);
             line.requested = true;
             line.output = binding->output;
+            held.push_back(binding->line);
+        }
+    }
+}
+
+void release_line(TestLines& lines, std::uint32_t line) noexcept {
+    TestLines::Line& each = lines.lines.at(line);
+    each.requested = false;
+    ++each.releases;
+}
+
+// Each point's binding, by its index within the channel; null for one of a
+// disabled device, whose line is never requested.
+void points_of(const CompiledChannel& channel,
+               std::vector<const TestHalPoint*>& out) {
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            out.push_back(device.enabled ? binding_of(point) : nullptr);
         }
     }
 }
@@ -310,6 +331,32 @@ void place_outputs(TestLines& lines, const CompiledDevice& device,
                 line.level ? LineLevel::HIGH : LineLevel::LOW;
         }
     }
+}
+
+// The line of point `point` of `device` requested as at a START, and an
+// output's level found, where it is not placed, into `found`; false if the
+// line is requested already.
+bool request_line(TestLines& lines, const TestHalPoint& binding,
+                  const CompiledDevice& device, std::uint32_t point,
+                  LineLevel& found) noexcept {
+    TestLines::Line& line = line_of(lines, binding);
+    if (line.requested) {
+        return false;
+    }
+    line.requested = true;
+    line.output = binding.output;
+    for (const CompiledOutput& output : device.outputs) {
+        if (output.point != point) {
+            continue;
+        }
+        if (const std::optional<bool> level =
+                level_at_open(output, OpenKind::START)) {
+            line.level = *level;
+        } else {
+            found = line.level ? LineLevel::HIGH : LineLevel::LOW;
+        }
+    }
+    return true;
 }
 
 // A line's `level` as a raw of `kind`, not the bool its point takes
@@ -373,13 +420,14 @@ HalStatus TestHal::open_channel(
     try {
         made = std::make_unique<TestHalChannel>();
         made->found.assign(points, LineLevel::NOT_KNOWN);
+        made->held.reserve(points);
     } catch (const std::bad_alloc&) {
         return HalStatus::FAILED;
     }
     std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
         if (device.enabled) {  // nothing is sent to a disabled one (3.5)
-            request_lines(*lines_, device);
+            request_lines(*lines_, device, made->held);
             place_outputs(*lines_, device, kind, first, made->found);
         }
         first += device.points.size();
@@ -398,16 +446,85 @@ void TestHal::close_channel(const CompiledChannel& channel,
     if (lines_->gone.exchange(false)) {
         lines_->absent_left = lines_->absent_reopens;
     }
+    lines_->handover_calls.push_back("close " + channel.name);
+    // What the state holds, of whichever configuration (13.5).
     if (auto* lines = dynamic_cast<TestHalChannel*>(&state)) {
         lines->closed = true;
+        for (const std::uint32_t line : lines->held) {
+            release_line(*lines_, line);
+        }
+        lines->held.clear();
     }
-    for (const CompiledDevice& device : channel.devices) {
-        for (const CompiledPoint& point : device.points) {
-            if (const TestHalPoint* binding = binding_of(point)) {
-                line_of(*lines_, *binding).requested = false;
-            }
+}
+
+HalStatus TestHal::release_lines(const CompiledChannel& old,
+                                 const CompiledChannel& next,
+                                 std::span<const LineChange> changes,
+                                 HalChannelState& state) const noexcept {
+    lines_->handover_calls.push_back("release " + old.name);
+    auto* const lines = dynamic_cast<TestHalChannel*>(&state);
+    std::vector<const TestHalPoint*> before;
+    std::vector<const TestHalPoint*> after;
+    points_of(old, before);
+    points_of(next, after);
+    if (lines == nullptr || lines_->failing_release_of == old.name ||
+        changes.size() != after.size()) {
+        return HalStatus::FAILED;  // nothing was released
+    }
+    std::vector<std::uint32_t> kept;
+    kept.reserve(lines->held.size() + after.size());
+    for (const LineChange& change : changes) {
+        if (change.kind != LineChangeKind::REPLACE &&
+            change.old_point < before.size() &&
+            before[change.old_point] != nullptr) {
+            kept.push_back(before[change.old_point]->line);
         }
     }
+    for (const std::uint32_t line : lines->held) {
+        if (std::ranges::find(kept, line) == kept.end()) {
+            release_line(*lines_, line);
+        }
+    }
+    lines->held = std::move(kept);
+    lines->released = true;
+    return HalStatus::OK;
+}
+
+HalStatus TestHal::reconfigure_channel(const CompiledChannel& old,
+                                       const CompiledChannel& next,
+                                       std::span<const LineChange> changes,
+                                       HalChannelState& state) const noexcept {
+    ++lines_->reconfigures;
+    lines_->handover_calls.push_back("request " + old.name);
+    auto* const lines = dynamic_cast<TestHalChannel*>(&state);
+    if (lines == nullptr || !std::exchange(lines->released, false) ||
+        lines_->failing_reconfigure) {
+        return HalStatus::FAILED;
+    }
+    lines->found.assign(changes.size(), LineLevel::NOT_KNOWN);
+    std::size_t first = 0;
+    for (const CompiledDevice& device : next.devices) {
+        for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+            const std::size_t index = first + point;
+            const TestHalPoint* const binding =
+                binding_of(device.points[point]);
+            if (!device.enabled || binding == nullptr ||
+                index >= changes.size() ||
+                changes[index].kind != LineChangeKind::REPLACE) {
+                continue;
+            }
+            if (!request_line(*lines_, *binding, device, point,
+                              lines->found[index])) {
+                return HalStatus::FAILED;  // still held elsewhere: EBUSY
+            }
+            lines->held.push_back(binding->line);
+            if (lines_->failing_reconfigure_of == old.name) {
+                return HalStatus::FAILED;  // part way
+            }
+        }
+        first += device.points.size();
+    }
+    return HalStatus::OK;
 }
 
 HalPlacement TestHal::placement(
@@ -486,6 +603,9 @@ SCADA_RT HalStatus
 TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
                        std::span<const HalWrite> writes,
                        std::span<HalWriteResult> results) const noexcept {
+    if (lines_->before_write) {
+        lines_->before_write();
+    }
     ++lines_->write_calls;
     lines_->last_write_call = ++lines_->calls;
     note_closed(*lines_, state);
@@ -505,6 +625,9 @@ SCADA_RT HalStatus
 TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
                         std::span<const HalWrite> writes,
                         std::span<HalWriteResult> results) const noexcept {
+    if (lines_->before_safe) {
+        lines_->before_safe();
+    }
     lines_->last_safe_call = ++lines_->calls;
     note_closed(*lines_, state);
     if (lines_->gone.load()) {

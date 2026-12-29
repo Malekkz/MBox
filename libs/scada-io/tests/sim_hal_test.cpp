@@ -294,6 +294,9 @@ TEST_F(IoSimHal, AReplacedOutputIsPlacedInTheSharedState) {
     std::array<driver::LineChange, 4> changes{};
     hal().classify_change(channel(), after, changes);
     ASSERT_EQ(changes.at(LAMP).kind, driver::LineChangeKind::REPLACE);
+    ASSERT_EQ(hal().release_lines(channel(), after, changes, *state()),
+              HalStatus::OK);
+    EXPECT_EQ(tool().levels(0).at(LAMP).level, std::nullopt);  // not yet
     ASSERT_EQ(hal().reconfigure_channel(channel(), after, changes, *state()),
               HalStatus::OK);
     const std::vector<sim::SimLevel> levels = tool().levels(0);

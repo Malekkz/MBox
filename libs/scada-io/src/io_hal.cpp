@@ -81,6 +81,10 @@ struct SimulatorChannel final : HalChannelState {
     // no kernel, so every `debounce` is done in the decode (DI 13.1; the
     // committee's Q5 on #524, D-350). Sized at the open.
     std::vector<LineDebounce> debounce;
+    // What `release_lines` made ready for `reconfigure_channel`: the channel
+    // as `next` has it, its REPLACE outputs not placed yet. Null but between
+    // the two.
+    std::unique_ptr<SimulatorChannel> prepared;
     // By the point's index: the level the open or the last hand-over found
     // on each output line it holds (DI 13.5; D-411).
     std::vector<driver::LineLevel> found;
@@ -436,6 +440,42 @@ void note_found(const CompiledDevice& device, const CompiledOutput& output,
     return true;
 }
 
+// The state of a channel for `next`, into `fresh`, from `lines`, opened for
+// the configuration `changes` compares it with: each line kept has its level
+// and its debounce. False if a line of `next` is not in the shared state.
+// May throw std::bad_alloc.
+[[nodiscard]] bool carry_over(const CompiledChannel& next,
+                              std::span<const driver::LineChange> changes,
+                              const SimulatorChannel& lines,
+                              SimulatorChannel& fresh) {
+    fresh.shared = lines.shared;
+    fresh.shared_channel = lines.shared_channel;
+    fresh.writer = lines.writer;
+    if (fresh.shared != nullptr && !shared_lines(next, fresh)) {
+        return false;
+    }
+    fresh.levels.assign(changes.size(), 0);
+    debounce_inputs(next, fresh);
+    for (std::size_t index = 0; index < changes.size(); ++index) {
+        const driver::LineChange& change = changes[index];
+        if (change.kind == driver::LineChangeKind::REPLACE ||
+            change.old_point >= lines.levels.size()) {
+            continue;
+        }
+        fresh.levels[index] = lines.levels[change.old_point];
+        if (change.old_point < lines.debounce.size()) {
+            // SAME: as it was; RECONFIGURE: its state, the stable level and
+            // a change pending, with the new duration.
+            const LineDebounce& was = lines.debounce[change.old_point];
+            fresh.debounce[index] =
+                change.kind == driver::LineChangeKind::SAME
+                    ? was
+                    : was.with_period(fresh.debounce[index].period_ns());
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 std::optional<bool> detail::simulator_level(const HalChannelState& state,
@@ -733,64 +773,62 @@ void IoHal::classify_change(const CompiledChannel& old,
     detail::classify_lines(old, next, out);
 }
 
-bool IoHal::reconfigures(const CompiledChannel& channel) const noexcept {
-    return simulated(channel);
+bool IoHal::reconfigures(const CompiledChannel& old,
+                         const CompiledChannel& next) const noexcept {
+    return simulated(old) && simulated(next);
+}
+
+HalStatus IoHal::release_lines(const CompiledChannel& old,
+                               const CompiledChannel& next,
+                               std::span<const driver::LineChange> changes,
+                               HalChannelState& state) const noexcept {
+    // Never called for `gpio` and `iio` (`reconfigures`) before 107-g3.
+    auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
+    if (lines == nullptr || !simulated(old) || !simulated(next) ||
+        changes.size() != detail::points_of(next)) {
+        return HalStatus::FAILED;
+    }
+    try {
+        // Built aside, and kept for `reconfigure_channel`: a FAILED leaves
+        // `state` as it was. A simulated line has no holder, so nothing is
+        // released.
+        auto fresh = std::make_unique<SimulatorChannel>();
+        if (!carry_over(next, changes, *lines, *fresh)) {
+            return HalStatus::FAILED;
+        }
+        lines->prepared = std::move(fresh);
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;
+    }
+    return HalStatus::OK;
 }
 
 HalStatus IoHal::reconfigure_channel(
     const CompiledChannel& old, const CompiledChannel& next,
     std::span<const driver::LineChange> changes,
     HalChannelState& state) const noexcept {
-    // The `gpio` backend reconfigures with its write path (107-g3, D-404):
-    // until then a FAILED here takes the framework's fallback.
-    if (!simulated(old) || !simulated(next)) {
-        return HalStatus::FAILED;
-    }
     auto* const lines = dynamic_cast<SimulatorChannel*>(&state);
-    const std::size_t points = detail::points_of(next);
-    if (lines == nullptr || changes.size() != points) {
+    if (lines == nullptr || !simulated(old) || !simulated(next)) {
         return HalStatus::FAILED;
     }
-    try {
-        // Built aside: a FAILED before the placements leaves `state` as it
-        // was. A placement the shared state refuses may follow others it
-        // took, so on that FAILED the levels are not known (DI 13.5).
-        SimulatorChannel fresh;
-        fresh.shared = lines->shared;
-        fresh.shared_channel = lines->shared_channel;
-        fresh.writer = lines->writer;
-        if (fresh.shared != nullptr && !shared_lines(next, fresh)) {
-            return HalStatus::FAILED;
-        }
-        fresh.levels.assign(points, 0);
-        debounce_inputs(next, fresh);
-        for (std::size_t index = 0; index < points; ++index) {
-            const driver::LineChange& change = changes[index];
-            if (change.kind == driver::LineChangeKind::REPLACE ||
-                change.old_point >= lines->levels.size()) {
-                continue;
-            }
-            fresh.levels[index] = lines->levels[change.old_point];
-            if (change.old_point < lines->debounce.size()) {
-                // SAME: as it was; RECONFIGURE: its state, the stable level
-                // and a change pending, with the new duration.
-                const LineDebounce& was = lines->debounce[change.old_point];
-                fresh.debounce[index] =
-                    change.kind == driver::LineChangeKind::SAME
-                        ? was
-                        : was.with_period(fresh.debounce[index].period_ns());
-            }
-        }
-        if (!place_replaced(next, changes, fresh, *clock_)) {
-            return HalStatus::FAILED;
-        }
-        lines->levels = std::move(fresh.levels);
-        lines->line_of_point = std::move(fresh.line_of_point);
-        lines->debounce = std::move(fresh.debounce);
-        lines->found = std::move(fresh.found);
-    } catch (const std::bad_alloc&) {
-        return HalStatus::FAILED;  // nothing was changed
+    // Taken, so that a second call finds none.
+    const std::unique_ptr<SimulatorChannel> fresh = std::move(lines->prepared);
+    if (fresh == nullptr || changes.size() != fresh->levels.size()) {
+        return HalStatus::FAILED;
     }
+    // A placement the shared state refuses may follow others it took, so on
+    // that FAILED the levels are not known (DI 13.5).
+    try {
+        if (!place_replaced(next, changes, *fresh, *clock_)) {
+            return HalStatus::FAILED;
+        }
+    } catch (const std::bad_alloc&) {
+        return HalStatus::FAILED;  // the levels found are read first
+    }
+    lines->levels = std::move(fresh->levels);
+    lines->line_of_point = std::move(fresh->line_of_point);
+    lines->debounce = std::move(fresh->debounce);
+    lines->found = std::move(fresh->found);
     return HalStatus::OK;
 }
 

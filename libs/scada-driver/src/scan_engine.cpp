@@ -25,6 +25,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,16 @@ namespace {
 
 // No companion inputs: a local point has none (CS annex B).
 constexpr std::span<const CompanionInput> NO_COMPANIONS{};
+
+// `slowest` = max(`slowest`, `value`), lock-free: the scan thread raises it
+// and the main thread takes it (D-410). No system call.
+SCADA_RT void keep_max(std::atomic<std::int64_t>& slowest,
+                       std::int64_t value) noexcept {
+    std::int64_t seen = slowest.load(std::memory_order_relaxed);
+    while (value > seen && !slowest.compare_exchange_weak(
+                               seen, value, std::memory_order_relaxed)) {
+    }
+}
 
 // Whether the scan serves `device`: neither it nor its channel is disabled
 // (3.5; #517).
@@ -295,6 +306,9 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
 
 SCADA_RT void ScanEngine::scan() noexcept {
     OrderLink* posted = nullptr;
+    // This cycle's number (13.1's window, D-410); one writer, this thread.
+    cycles_.store(cycles_.load(std::memory_order_relaxed) + 1,
+                  std::memory_order_relaxed);
     take_fail_safe_requests(clock_->monotonic_ns());
     for (Channel& channel : channels_) {
         adopt(channel);
@@ -341,6 +355,8 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .reads = counters.reads.load(std::memory_order_relaxed),
         .read_failures = counters.read_failures.load(std::memory_order_relaxed),
         .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
+        .scan_slow_calls =
+            counters.scan_slow_calls.load(std::memory_order_relaxed),
         .stray_samples = counters.stray_samples.load(std::memory_order_relaxed),
         .missing_samples =
             counters.missing_samples.load(std::memory_order_relaxed),
@@ -353,7 +369,54 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .gone = counters.gone.load(std::memory_order_relaxed),
         .helper_stalls = counters.helper_stalls.load(std::memory_order_relaxed),
         .helper_stalled =
-            counters.helper_stalled.load(std::memory_order_relaxed)};
+            counters.helper_stalled.load(std::memory_order_relaxed),
+        .cycles = cycles_.load(std::memory_order_relaxed),
+        .move_wanted = counters.move_wanted.load(std::memory_order_relaxed),
+        .slow_rule_armed =
+            counters.slow_rule_armed.load(std::memory_order_relaxed)};
+}
+
+SCADA_RT void ScanEngine::note_call(Channel& channel,
+                                    std::int64_t duration_ns) noexcept {
+    if (duration_ns <= SLOW_HAL_CALL_NS) {
+        return;
+    }
+    channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
+    // A helper's calls may sleep on a bus: the rule and the record are the
+    // scan thread's (D-410).
+    if (channel.on_helper) {
+        return;
+    }
+    channel.counters->scan_slow_calls.fetch_add(1, std::memory_order_relaxed);
+    keep_max(channel.counters->slow_max_ns, duration_ns);
+    if (!slow_rule_armed_ || !channel.movable) {
+        return;
+    }
+    // The window holds the last SLOW_CALLS_TO_MOVE slow calls, oldest
+    // first; each call counts, two in one cycle as two (13.1: "calls").
+    const std::uint64_t cycle = cycles_.load(std::memory_order_relaxed);
+    std::array<std::uint64_t, SLOW_CALLS_TO_MOVE>& window = channel.slow_at;
+    std::shift_left(window.begin(), window.end(), 1);
+    window.back() = cycle;
+    channel.slow_seen = std::min(channel.slow_seen + 1, window.size());
+    if (channel.slow_seen == window.size() &&
+        cycle - window.front() < SLOW_WINDOW_CYCLES) {
+        channel.counters->move_wanted.store(true, std::memory_order_relaxed);
+    }
+}
+
+std::int64_t ScanEngine::take_slow_max_ns(std::size_t index) noexcept {
+    return index < channels_.size()
+               ? channels_[index].counters->slow_max_ns.exchange(
+                     0, std::memory_order_relaxed)
+               : 0;
+}
+
+void ScanEngine::keep_slow_max_ns(std::size_t index,
+                                  std::int64_t slowest) noexcept {
+    if (index < channels_.size()) {
+        keep_max(channels_[index].counters->slow_max_ns, slowest);
+    }
 }
 
 Demotions ScanEngine::demotions(std::size_t index,
@@ -446,6 +509,12 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // and the opener's placement guarantees one (D-359).
     channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
     channel.stall_after_ns = slot->call_bound_ns() + HELPER_STALL_MARGIN_NS;
+    // 13.1's slow-call rule (D-410): for a scan-thread channel not placed
+    // there explicitly, while the scan's rule is armed.
+    channel.movable = slot->movable();
+    channel.counters->slow_rule_armed.store(
+        slow_rule_armed_ && channel.movable && !channel.on_helper,
+        std::memory_order_relaxed);
     channel.stalled = false;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
@@ -754,9 +823,7 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
     }
     channel.hal_ok = status == HalStatus::OK;
     note_read(channel, status, duration_ns, times);
-    if (duration_ns > SLOW_HAL_CALL_NS) {
-        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    note_call(channel, duration_ns);
     ++channel.scans;
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
