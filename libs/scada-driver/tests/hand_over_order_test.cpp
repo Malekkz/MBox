@@ -113,8 +113,12 @@ protected:
             ASSERT_EQ(hal_.open_channel(left->channels[index], OpenKind::START,
                                         state),
                       HalStatus::OK);
-            if (kept_->plans(index)) {
-                kept_->hold(index, std::move(state));
+            if (kept_->plans(index) && index == given_back_) {
+                // As the old generation's opener does before the hand-over.
+                hal_.close_channel(left->channels[index], *state);
+                kept_->hold(index, nullptr, true);
+            } else if (kept_->plans(index)) {
+                kept_->hold(index, std::move(state), index == gone_);
             } else {
                 hal_.close_channel(left->channels[index], *state);
             }
@@ -176,6 +180,9 @@ protected:
     std::unique_ptr<KeptLines> kept_;
     std::vector<KeptLines::Handed> handed_;
     std::vector<std::size_t> reopens_;
+    // The channel `hold` holds gone (D-406): with its state, or given back.
+    std::optional<std::size_t> gone_;
+    std::optional<std::size_t> given_back_;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
@@ -244,6 +251,41 @@ TEST_F(HandOverOrderTest, ALineOfAChannelGoneWhileHeldIsFree) {
     EXPECT_EQ(reopens_, std::vector<std::size_t>{1});
     EXPECT_EQ(lines_.handover_calls,
               (Calls{"release c1", "close c2", "request c1"}));
+    expect_held({5}, 0);
+    expect_held({7}, 1);
+}
+
+// A channel held gone, a GONE that the scan never took (D-406): no call but
+// its close, which comes before any request, so its line is free for the
+// channel that takes it. A reopen, not a fallback.
+TEST_F(HandOverOrderTest, AChannelHeldGoneIsClosedBeforeAnyRequest) {
+    gone_ = 1;
+    hold({{"c1", {5}}, {"c2", {6, 7}}}, {{"c1", {5, 7}}, {"c2", {6}}});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(hand_over(), 0U);
+    EXPECT_EQ(handed(), std::vector<std::string>{"c1"});
+    EXPECT_EQ(reopens_, std::vector<std::size_t>{1});
+    EXPECT_EQ(lines_.handover_calls,
+              (Calls{"release c1", "close c2", "request c1"}));
+    EXPECT_EQ(lines_.last_safe_call, 0U);
+    expect_held({5}, 0);
+    expect_held({7}, 1);
+}
+
+// One held gone with no state, given back before the join and closed by the
+// old generation's opener: no call at all, and a reopen all the same. The
+// others are handed over, one of them to its line.
+TEST_F(HandOverOrderTest, AChannelGivenBackGetsNoCallAndIsReopened) {
+    given_back_ = 1;
+    hold({{"c1", {5}}, {"c2", {6, 7}}}, {{"c1", {5, 7}}, {"c2", {6}}});
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(hand_over(), 0U);
+    EXPECT_EQ(handed(), std::vector<std::string>{"c1"});
+    EXPECT_EQ(reopens_, std::vector<std::size_t>{1});
+    EXPECT_EQ(lines_.handover_calls, (Calls{"release c1", "request c1"}));
+    EXPECT_EQ(lines_.closes, 1U);  // the opener's
+    EXPECT_EQ(lines_.last_safe_call, 0U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
     expect_held({5}, 0);
     expect_held({7}, 1);
 }

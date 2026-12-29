@@ -227,6 +227,10 @@ void KeptLines::reconfigure(const CompiledConfig& next,
     // Every release before the first request, over all the channels (13.5;
     // D-404): a line that moves between two of them is then free when its
     // new channel requests it. A channel closed here frees its lines too.
+    // One with no state was given back before it was held (D-406): the old
+    // generation's opener has closed it already, before this one began
+    // (`Driver::Impl::release`), so it holds no line and gets no call; its
+    // reopen is noted by `hand_over`.
     for (Held& held : channels_) {
         if (held.state != nullptr) {
             release_channel(held, next, failures);
@@ -234,7 +238,7 @@ void KeptLines::reconfigure(const CompiledConfig& next,
     }
     for (Held& held : channels_) {
         if (held.state == nullptr) {
-            continue;  // closed above
+            continue;  // closed above, or before it was held
         }
         const LineHandOver& handover = *held.handover;
         const CompiledChannel& old = config_->channels[held.index];
@@ -262,7 +266,8 @@ void KeptLines::release_channel(Held& held, const CompiledConfig& next,
     const CompiledChannel& old = config_->channels[held.index];
     if (held.handover == nullptr) {
         // No channel of `next` takes it over, or its device went away while
-        // it was held (`hand_over`): ended and closed, as `close` would.
+        // it was held or just before (`hand_over`; D-406): ended and closed,
+        // as `close` would. A gone one gets no call but the close.
         end_gone(held.index);
         close_held(held);
         return;

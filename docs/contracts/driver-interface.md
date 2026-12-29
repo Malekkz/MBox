@@ -3862,7 +3862,8 @@ public:
        all that the second step needs and then releases the lines that the
        new channel does not keep in place. A channel that is not handed over
        is closed in this step: one with no channel in the new
-       configuration, one whose device went away while it was held, one
+       configuration, one whose device went away while it was held or just
+       before (0.60; a state given back by then was closed already), one
        whose backend does not reconfigure, and one whose `release_lines`
        answered FAILED, which takes the fallback.
     2. Each channel whose `release_lines` answered OK:
