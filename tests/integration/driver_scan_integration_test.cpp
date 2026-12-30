@@ -4535,6 +4535,56 @@ TEST_F(IoControlLost, AKilledControlSendsAnAutoOutputSafeAndManualTakesOver) {
     EXPECT_TRUE(stops());
 }
 
+// A reload in place carries the row (DI 12; D-404, SCADA): control is
+// lost and the output APPLIED at its safe value; a reload that changes a
+// fail-safe key but not the action (its retry) keeps the row APPLIED, its
+// condition still control lost, and writes nothing.
+TEST_F(IoControlLost, AReloadCarriesAnAppliedRowAndWritesNothing) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    add_active(2, ID_B, lost_goes_safe(", failsafe_retry: 6s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    EXPECT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_EQ(records_with(driver().err(), R"(TO="applied")"), 1U)
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// The same with the safe value changed (on to off): the row goes back to
+// PENDING, journalled, and the new value is written once, under the
+// condition still in force.
+TEST_F(IoControlLost, AReloadThatChangesTheSafeValueWritesItOnce) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    std::string off = lost_goes_safe();
+    constexpr std::string_view SAFE_ON = "safe_state: on";
+    off.replace(off.find(SAFE_ON), SAFE_ON.size(), "safe_state: off");
+    add_active(2, ID_B, off);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(reads_now("d1.button"));  // the write's cycle is over
+    EXPECT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(),
+              (std::vector<std::string>{"safe 1 scada-io", "safe 0 scada-io"}));
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(err, R"(TO="applied")"), 2U) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(OUTPUT="other_cmd")", R"(CONDITION="control_lost")",
+                         R"(FROM="applied")", R"(TO="pending")"}))
+        << err;
+    EXPECT_TRUE(stops());
+}
+
 // The same with scada-cmd gone too: the mode reads OWNER_DOWN with a stored
 // AUTO (rule 1, O-2).
 TEST_F(IoControlLost, AStoredAutoWithItsOwnerDownGoesSafeToo) {
