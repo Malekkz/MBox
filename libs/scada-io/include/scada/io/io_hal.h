@@ -8,7 +8,7 @@
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
-// CF-670, CF-671 (in the check mode only), CF-672, and the framework's CF-641
+// CF-671 (in the check mode only), CF-672, and the framework's CF-641
 // and CF-642 for a key's value and a missing key (DI 17.1). The calls of the
 // cycle serve `backend: simulator` channels: from the shared state that
 // `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
@@ -61,10 +61,8 @@ inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
 inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
-// `filter` and `clamp` of an analog input are compiled and not yet applied
-// by either backend, so a tree that sets one is refused (D-405) until the
-// decode applies them.
-inline constexpr std::uint16_t CF_NOT_APPLIED = 670;
+// CF-670 (D-405) is withdrawn: `filter` and `clamp` are applied (D-412),
+// and the number is not used again.
 // An output on a `gpio` or `iio` channel, or on a simulator channel with
 // `scan: helper`, which no build serves yet: refused by the check mode only, so
 // that such a tree is not committed; a run-time compile marks the channel not
@@ -316,6 +314,16 @@ private:
     void note_open(const driver::CompiledChannel& channel,
                    driver::HalStatus status, std::string_view backend,
                    const std::string& reason, const std::string& points) const;
+    // Whether `now` is another reason than that of the channel's last refused
+    // open or hand-over, and keeps it. May throw std::bad_alloc.
+    [[nodiscard]] bool new_reason(const driver::CompiledChannel& channel,
+                                  std::string now) const;
+    // A `gpio` channel refused because of its outputs: the ERROR
+    // `io-outputs-not-served`, once per change of the reason, whether the
+    // open or a hand-over's first half met it (D-411). May throw
+    // std::bad_alloc.
+    void note_unserved(const driver::CompiledChannel& channel,
+                       const detail::GpioOpened& refused) const;
     // After a `gpio` open that succeeded: the NOTICE of its lines debounced
     // in the decode, once per change (D-350). May throw std::bad_alloc.
     void note_decode(const driver::CompiledChannel& channel,

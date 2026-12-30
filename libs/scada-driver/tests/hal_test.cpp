@@ -35,6 +35,28 @@ const TestHalPoint* binding(const CompiledConfig& config, std::size_t point) {
         config.channels.at(0).devices.at(0).points.at(point).protocol.get());
 }
 
+// The one predicate for the outputs served (D-411): each condition false in
+// turn.
+TEST(HalCompile, OutputsAreServedOnARunChannelsEnabledDevicesOnly) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, io_tree("safe"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    CompiledChannel& channel = compiled.config.channels.at(0);
+    EXPECT_TRUE(serves_outputs(channel));
+    channel.enabled = false;
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.enabled = true;
+    channel.not_run = "not in this build";
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.not_run.clear();
+    channel.devices.at(0).enabled = false;
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.devices.at(0).enabled = true;
+    channel.devices.at(0).outputs.clear();
+    EXPECT_FALSE(serves_outputs(channel));
+}
+
 TEST(HalCompile, TheLineBindingAndAtStartAreCompiled) {
     TestLines lines;
     const TestHal hal(lines);

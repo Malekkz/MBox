@@ -25,9 +25,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
     kernel's field cannot hold (D-387). The backend still refuses one at
     open, for a tree validated before this code (D-345).
-  - CF-670: an analog input's `filter` other than `0ms`, or its `clamp`,
-    which neither backend applies yet (D-405); lifted when the decode
-    applies them (#107, 107-h3).
+  - CF-670 is withdrawn (D-412): an analog input's `filter` and `clamp`
+    are compiled to the framework's analog rule, which clamps the scaled
+    value and then filters it (DI 5.1 step 4).
   - CF-671, in the check mode only: an output on a `gpio` or `iio`
     channel, or on a simulator channel with `scan: helper`, which no build
     serves yet (D-355); `scada-io`'s start runs such a channel as not run
@@ -122,6 +122,10 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
     and POINTS, each time the reason changes. The simulator backend's
     refusal is `io-sim-channel-not-opened`.
+  - A channel with outputs that needs a helper thread is refused for them,
+    before any line is requested: a helper serves no output (DI 13.1,
+    D-411). The record is `io-outputs-not-served` at ERROR, with CHANNEL,
+    OUTPUT and REASON, once per reason.
   - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
     A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
     line gives the kernel no interrupt) is made again with a debounce of 0

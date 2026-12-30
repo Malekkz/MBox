@@ -233,7 +233,8 @@ TEST_F(StopStepTest, ADisabledDeviceOfAnEnabledChannelIsSkipped) {
     config_.channels.at(0).devices.at(0).enabled = false;
     lines_high();
     const StopStepReport report = run(clock_);
-    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.channels, 1U);
+    EXPECT_EQ(report.opened, 0U);  // nothing to write (D-411)
     EXPECT_EQ(report.written + report.not_written + report.held, 0U);
     EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
@@ -258,8 +259,59 @@ TEST_F(StopStepTest, TheLineOfAnOutputNotCarriedOutIsNotRequested) {
     compile("");
     const StopStepReport report = run(clock_);
     EXPECT_EQ(report.held, 1U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].output);
     EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+}
+
+// A channel whose outputs are all `on_shutdown: hold` is not opened, so one
+// whose open would be FAILED at every try, as of a channel refused on this
+// unit, costs none of the bound and is no failure (13.4; D-411).
+TEST_F(StopStepTest, AChannelWithNothingToWriteIsNotOpened) {
+    lamp_cmd().fail_safe.on_shutdown = FailSafeAction::HOLD;
+    lines_hal_.failing_open = true;
+    const std::int64_t began = clock_.monotonic_ns();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 1U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    EXPECT_EQ(waits_, 0);
+    EXPECT_EQ(clock_.monotonic_ns(), began);
+    EXPECT_FALSE(fails(report));
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "io-safe-channel"), 0U);
+    EXPECT_EQ(count_with(lines, "io-safe-not-carried-out"), 0U);
+    EXPECT_EQ(count_with(lines,
+                         "io-safe-done|WRITTEN=0|NOT_CARRIED_OUT=0|"
+                         "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=0"),
+              1U);
+}
+
+// Nor is one with inputs only, absent or not; the other channel is written
+// as without it.
+TEST_F(StopStepTest, AnInputsOnlyChannelIsNotOpened) {
+    HalCompiled inputs = compile_with(hal_, tree("", "c2"));
+    ASSERT_TRUE(inputs.status.ok()) << inputs.errors;
+    inputs.config.channels.at(0).devices.at(0).outputs.clear();
+    config_.channels.insert(config_.channels.begin(),
+                            std::move(inputs.config.channels.at(0)));
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 2U);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_FALSE(fails(report));
+}
+
+// Nor is one a failure when the bound has passed.
+TEST_F(StopStepTest, NothingToWriteAfterTheBoundIsNoFailure) {
+    lamp_cmd().fail_safe.on_shutdown = FailSafeAction::HOLD;
+    const MovingClock slow(STOP_STEP_BOUND_NS * 2);
+    const StopStepReport report = run(slow);
+    EXPECT_EQ(report.not_begun, 0U);
+    EXPECT_FALSE(fails(report));
 }
 
 // No output's `at_start` is applied: the horn's `at_start: safe` would

@@ -643,6 +643,10 @@ HalStatus IoHal::open_gpio(
     const detail::GpioOpened opened =
         detail::gpio_open(*gpio_, channel, kind, state);
     try {
+        if (!opened.unserved_output.empty()) {
+            note_unserved(channel, opened);
+            return opened.status;
+        }
         note_open(channel, opened.status, "gpio", opened.reason, opened.points);
         if (opened.status == HalStatus::OK) {
             note_decode(channel, opened);
@@ -660,6 +664,31 @@ HalStatus IoHal::open_gpio(
 #endif
 }
 
+#if SCADA_IO_GPIO_V2
+void IoHal::note_unserved(const CompiledChannel& channel,
+                          const detail::GpioOpened& refused) const {
+    if (!new_reason(channel, refused.reason) || logger_ == nullptr) {
+        return;
+    }
+    logger_->log(LogLevel::ERROR,
+                 "an output of this channel is not served: its lines are not "
+                 "driven",
+                 {{"MESSAGE_ID", "io-outputs-not-served"},
+                  {"OUTPUT", refused.unserved_output},
+                  {"CHANNEL", channel.name},
+                  {"REASON", refused.reason}});
+}
+#endif
+
+bool IoHal::new_reason(const CompiledChannel& channel, std::string now) const {
+    std::string& last = open_reasons_[channel.name];
+    if (last == now) {
+        return false;
+    }
+    last = std::move(now);
+    return true;
+}
+
 void IoHal::note_open(const CompiledChannel& channel, HalStatus status,
                       std::string_view backend, const std::string& reason,
                       const std::string& points) const {
@@ -668,13 +697,7 @@ void IoHal::note_open(const CompiledChannel& channel, HalStatus status,
         return;
     }
     // Once per change of the reason, not at every retry (13.5).
-    std::string& last = open_reasons_[channel.name];
-    std::string now = reason + "|" + points;
-    if (last == now) {
-        return;
-    }
-    last = std::move(now);
-    if (logger_ == nullptr) {
+    if (!new_reason(channel, reason + "|" + points) || logger_ == nullptr) {
         return;
     }
     const std::string message = std::string(backend) + " channel not opened";
@@ -796,6 +819,16 @@ HalStatus IoHal::note_hand_over(
             return HalStatus::OK;  // the record is lost; the outcome stands
         }
         return HalStatus::OK;
+    }
+    if (!outcome.unserved_output.empty()) {
+        try {
+            // The fallback's open is refused for the same reason, and then
+            // adds no record.
+            note_unserved(next, outcome);
+        } catch (const std::bad_alloc&) {
+            return HalStatus::FAILED;  // the record is lost
+        }
+        return HalStatus::FAILED;
     }
     if (logger_ != nullptr) {
         const std::string_view message = "gpio channel not handed over";

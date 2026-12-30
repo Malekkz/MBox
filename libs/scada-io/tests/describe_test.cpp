@@ -5,6 +5,7 @@
 #include "io_fixture.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
 #include "scada/io/io_hal.h"
@@ -14,11 +15,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <utility>
 
 namespace scada::io {
 namespace {
@@ -300,7 +301,7 @@ TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
         << compiled.errors;
 }
 
-// The channels of CF-670's tests: both kinds that take `channel`.
+// The channels of the analog tests: both kinds that take `channel`.
 constexpr std::array<const char*, 2> ANALOG_CHANNELS = {
     SIM, "backend: iio, device: adc0"};
 
@@ -327,42 +328,81 @@ IoCompiled compile_analog(const char* channel, const std::string& keys) {
     return ::testing::AssertionSuccess();
 }
 
-// CF-670 (B.2, D-405): `filter` and `clamp` of an analog input are applied
-// by neither backend yet, so a tree that sets one is refused rather than run
-// without it, on both channel kinds that take `channel`.
-TEST(IoDescribe, AFilterOrClampIsNotAppliedAndGivesCf670) {
-    constexpr std::string_view FILTER =
-        "v: filter is not applied in this version";
-    constexpr std::string_view CLAMP =
-        "v: clamp is not applied in this version";
-    // Each address's keys, and a text its errors hold.
-    const std::array<std::pair<const char*, std::string_view>, 6> cases = {{
-        {", filter: 1ms", FILTER},
-        {", filter: 60s", FILTER},
-        {", clamp: [0, 5]", CLAMP},
-        {", clamp: [-1, -1]", CLAMP},
-        {", filter: 1s, clamp: [0, 5]", FILTER},
-        {", filter: 1s, clamp: [0, 5]", CLAMP},
+// The analog rule `v` compiled to, if any.
+std::optional<driver::AnalogRule> analog_of(const IoCompiled& compiled) {
+    if (!compiled.status.ok() || compiled.config.channels.empty() ||
+        compiled.config.channels[0].devices.empty() ||
+        compiled.config.channels[0].devices[0].points.empty()) {
+        return std::nullopt;
+    }
+    return compiled.config.channels[0].devices[0].points[0].rules.analog;
+}
+
+// `filter` and `clamp` of an analog input are accepted on both channel
+// kinds that take `channel`, and compiled to the framework's analog rule,
+// which clamps the scaled value and then filters it (B.2; DI 5.1, D-412).
+// CF-670 (D-405) is withdrawn.
+// One address's keys and the analog rule they compile to.
+struct AnalogCase {
+    const char* keys;
+    std::int64_t filter_ns;
+    bool clamp;
+    double min;
+    double max;
+};
+
+// `v` on `channel` with `each.keys` compiles, with no CF-670, to the rule
+// `each` gives.
+::testing::AssertionResult compiles_to(const char* channel,
+                                       const AnalogCase& each) {
+    const IoCompiled compiled = compile_analog(channel, each.keys);
+    if (!compiled.status.ok() ||
+        compiled.errors.find("CF-670") != std::string::npos) {
+        return ::testing::AssertionFailure() << compiled.errors;
+    }
+    const std::optional<driver::AnalogRule> rule = analog_of(compiled);
+    if (!rule.has_value()) {
+        return ::testing::AssertionFailure() << "no analog rule";
+    }
+    if (rule->filter_ns != each.filter_ns || rule->clamp != each.clamp ||
+        rule->min != each.min || rule->max != each.max) {
+        return ::testing::AssertionFailure()
+               << "filter_ns " << rule->filter_ns << " clamp " << rule->clamp
+               << " [" << rule->min << ", " << rule->max << "]";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(IoDescribe, AFilterAndAClampCompileToTheAnalogRule) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    const std::array<AnalogCase, 5> cases = {{
+        {", filter: 1ms", NS_PER_MS, false, 0, 0},
+        {", filter: 60s", 60'000 * NS_PER_MS, false, 0, 0},
+        {", clamp: [0, 5]", 0, true, 0, 5},
+        {", clamp: [-1, -1]", 0, true, -1, -1},
+        {", filter: 1s, clamp: [0, 5]", 1'000 * NS_PER_MS, true, 0, 5},
     }};
     for (const char* channel : ANALOG_CHANNELS) {
-        for (const auto& [keys, text] : cases) {
-            EXPECT_TRUE(
-                refused_with(compile_analog(channel, keys), "CF-670", text))
-                << channel << keys;
+        for (const AnalogCase& each : cases) {
+            EXPECT_TRUE(compiles_to(channel, each)) << channel << each.keys;
         }
     }
 }
 
-// `filter: 0ms`, the default, changes nothing and is accepted (D-405).
-TEST(IoDescribe, AFilterOfZeroIsAccepted) {
+// Neither key, or `filter: 0ms`, the default: no analog rule, so the point
+// is processed as before.
+TEST(IoDescribe, AFilterOfZeroIsNoAnalogRule) {
     for (const char* channel : ANALOG_CHANNELS) {
         SCOPED_TRACE(channel);
-        EXPECT_TRUE(compile_analog(channel, "").status.ok());
-        EXPECT_TRUE(compile_analog(channel, ", filter: 0ms").status.ok());
+        for (const char* keys : {"", ", filter: 0ms"}) {
+            const IoCompiled compiled = compile_analog(channel, keys);
+            ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+            EXPECT_FALSE(analog_of(compiled).has_value()) << keys;
+        }
     }
 }
 
-// A bad `filter` or `clamp` is CF-641 alone, without CF-670 (D-405).
+// A bad `filter` or `clamp` is CF-641 (B.2), and no other code.
 TEST(IoDescribe, ABadFilterOrClampIsCf641Alone) {
     for (const char* channel : ANALOG_CHANNELS) {
         for (const char* bad : {", filter: 61s", ", clamp: [5, 0]",
