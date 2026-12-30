@@ -160,6 +160,15 @@ struct FailSafeSettings {
     FailSafeBudgets* budgets = nullptr;
 };
 
+// What a channel of a rebuilt engine takes over from the old engine's
+// (d2d-1; D-404): the old channel, and for each new point, by its index in
+// the channel, the old point on the same line; NO_CARRY for new ones.
+inline constexpr std::uint32_t NO_CARRY = 0xFFFF'FFFFU;
+struct EngineCarry {
+    std::uint32_t old_channel = NO_CARRY;
+    std::vector<std::uint32_t> old_points;
+};
+
 // No fail-safe row: an output with no safe or release order.
 inline constexpr std::uint32_t NO_FAIL_SAFE_ROW = 0xFFFF'FFFFU;
 
@@ -261,8 +270,18 @@ public:
         bool publish = true) noexcept;
     // On the scan thread, outside the cycle, once, after a `create` with
     // `publish` false: each device's state, as `create` would have written
-    // it (D-265).
+    // it (D-265), but for a device `carry_from` took over, whose state the
+    // old engine published already.
     void publish_first() noexcept;
+    // On the scan thread, after a `create` with `publish` false and before
+    // `publish_first`, the old engine's thread being this one (a rebuild in
+    // place, d2d-1; D-404): each channel of `carry` (by the new index) takes
+    // over its old channel's link and counters, each device of the same
+    // name its state and counts, and each point its state and the value
+    // last written to its line, so that the rebuild shows nothing on any
+    // display. A channel, device or point with none starts as at a start.
+    void carry_from(const ScanEngine& old,
+                    std::span<const EngineCarry> carry) noexcept;
 
     // One scan of every channel, on the scan thread. A stop or generation
     // limit requested since the last cycle is applied first. Then per

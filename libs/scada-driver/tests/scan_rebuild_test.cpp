@@ -8,10 +8,13 @@
 #include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/diagnostics.h"
+#include "scada/driver/failure.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "scan_runner.h"
+#include "system_tags.h"
 #include "tag_writer.h"
 #include "test_hal.h"
 
@@ -241,6 +244,64 @@ TEST_F(ScanThreadRebuild, ACallOutOfPhaseIsRefused) {
     EXPECT_TRUE(thread_->release_retired());
     EXPECT_TRUE(thread_->pause_for_rebuild());
     EXPECT_TRUE(eventually([&] { return thread_->paused(); }));
+}
+
+// What the rebuilt engine holds of channel 0 before its first cycle, read
+// on the scan thread (set_rebuilt_hold).
+struct Seen {
+    ScanThread* thread = nullptr;
+    ChannelLink link = ChannelLink::DISCONNECTED;
+    std::uint64_t connects = 0;
+    DeviceStatus state = DeviceStatus::CONNECTING;
+    bool published = false;
+    std::uint64_t requests = 0;
+};
+
+void look(void* context) {
+    auto* const seen = static_cast<Seen*>(context);
+    const detail::LocalChannel* const local = seen->thread->engine()->local(0);
+    if (local == nullptr || local->devices.empty()) {
+        return;
+    }
+    seen->link = local->link;
+    seen->connects = local->connects;
+    seen->state = local->devices.front().state;
+    seen->published = local->devices.front().published;
+    seen->requests = local->devices.front().counts.requests;
+}
+
+// The carry (D-404's rebuild in place): the rebuilt engine takes over the
+// channel's link and counts and the device's state, so that nothing is
+// published again: the device stays RUNNING, never CONNECTING, before the
+// new opener has even opened its channel; its requests go on from the old
+// count. Without the carry (the mutant), the device reads CONNECTING and
+// the counts start at 0.
+TEST_F(ScanThreadRebuild, ARebuildWritesNoNotInitAndCarriesEveryKeptPoint) {
+    pause();
+    const detail::LocalChannel* const old = thread_->engine()->local(0);
+    ASSERT_NE(old, nullptr);
+    ASSERT_FALSE(old->devices.empty());
+    // The old engine's loop has ended: read here with no race.
+    const std::uint64_t old_connects = old->connects;
+    const std::uint64_t old_requests = old->devices.front().counts.requests;
+    ASSERT_EQ(old->devices.front().state, DeviceStatus::RUNNING);
+    ASSERT_GT(old_requests, 0U);
+    Seen seen{.thread = thread_.get()};
+    thread_->set_rebuilt_hold(&look, &seen);
+    std::vector<detail::EngineCarry> carry(1);
+    carry.front().old_channel = 0;
+    carry.front().old_points = {0, 1, 2};
+    next_opener_ =
+        std::make_unique<ChannelOpener>(hal_, next_.config.channels, clock_);
+    ASSERT_TRUE(thread_->rebuild(next_.config.channels, *next_opener_, 0,
+                                 nullptr, one_channel_begin(),
+                                 std::move(carry)));
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    EXPECT_EQ(seen.state, DeviceStatus::RUNNING);
+    EXPECT_TRUE(seen.published);
+    EXPECT_EQ(seen.link, old->link);
+    EXPECT_EQ(seen.connects, old_connects);
+    EXPECT_EQ(seen.requests, old_requests);
 }
 
 }  // namespace

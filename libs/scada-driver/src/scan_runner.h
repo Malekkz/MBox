@@ -160,6 +160,13 @@ public:
         built_hold_ = hold;
         built_hold_context_ = context;
     }
+    // For tests only, main thread, before `rebuild`: called on the scan
+    // thread once a rebuild has published its set, before its worker runs;
+    // none by default.
+    void set_rebuilt_hold(void (*hold)(void*), void* context) noexcept {
+        rebuilt_hold_ = hold;
+        rebuilt_hold_context_ = context;
+    }
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -195,10 +202,13 @@ public:
     // `begin` is. The thread builds them aside, writing nothing, checks for
     // a stop, then retires the old set and runs the new. False, and nothing
     // changes, when not paused or already given.
+    // `carry`, by the new channel's index: what each takes over of the old
+    // engine (ScanEngine::carry_from), so that the rebuild shows nothing on
+    // any display; empty, nothing.
     [[nodiscard]] bool rebuild(
         std::span<const CompiledChannel> channels, ChannelOpener& opener,
         int priority, std::shared_ptr<LogQueue> log,
-        std::vector<ScanBegin> begins,
+        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry = {},
         std::int64_t control_attach_grace_ns = 0) noexcept;
     // Any thread: the rebuilds run so far; the main thread swaps what it
     // keeps by channel when it sees this move (C++ (c)).
@@ -272,11 +282,12 @@ private:
     };
     // Builds `out` for `channels` from `begins`, writing nothing (the
     // engine made with `publish` false), so that a stop may still drop it.
-    [[nodiscard]] Status build_aside(Built& out,
-                                     std::span<const CompiledChannel> channels,
-                                     ChannelOpener& opener,
-                                     std::vector<ScanBegin>& begins,
-                                     std::int64_t grace_ns) noexcept;
+    // `carry` is taken over from `old`, when given.
+    [[nodiscard]] Status build_aside(
+        Built& out, std::span<const CompiledChannel> channels,
+        ChannelOpener& opener, std::vector<ScanBegin>& begins,
+        std::int64_t grace_ns, const ScanEngine* old = nullptr,
+        std::span<const EngineCarry> carry = {}) noexcept;
     // Past the point of no return: the set built becomes the current one,
     // and its first states are written.
     void publish_built(Built& built) noexcept;
@@ -303,6 +314,8 @@ private:
     int priority_ = 0;
     void (*built_hold_)(void*) = nullptr;
     void* built_hold_context_ = nullptr;
+    void (*rebuilt_hold_)(void*) = nullptr;
+    void* rebuilt_hold_context_ = nullptr;
     bool assume_realtime_ = false;
 
     std::span<const CompiledChannel> channels_;
@@ -344,6 +357,7 @@ private:
     int given_priority_ = 0;
     std::shared_ptr<LogQueue> given_log_;
     std::vector<ScanBegin> given_begins_;
+    std::vector<EngineCarry> given_carry_;
     std::int64_t given_grace_ns_ = 0;
     // The channels the current sinks serve: the scan thread's, apart from
     // `channels_`, which the main thread replaces while paused (C++ (d)).

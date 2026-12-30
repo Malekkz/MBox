@@ -387,7 +387,8 @@ Status ScanThread::build_aside(Built& out,
                                std::span<const CompiledChannel> channels,
                                ChannelOpener& opener,
                                std::vector<ScanBegin>& begins,
-                               std::int64_t grace_ns) noexcept {
+                               std::int64_t grace_ns, const ScanEngine* old,
+                               std::span<const EngineCarry> carry) noexcept {
     // On this thread: the sinks write the tags of its owner (scada_tag.h:
     // one thread writes an owner's tags). Nothing is written here: the
     // engine is made with `publish` false, and `publish_built` writes the
@@ -435,6 +436,11 @@ Status ScanThread::build_aside(Built& out,
             return made.status();
         }
         out.engine = std::move(made).value();
+        if (old != nullptr && !carry.empty()) {
+            // Before anything is published: a carried device is not
+            // published again (publish_first).
+            out.engine->carry_from(*old, carry);
+        }
         out.worker =
             std::make_unique<ScanWorker>(*out.engine, period_, priority_);
     } catch (const std::bad_alloc&) {
@@ -619,8 +625,9 @@ bool ScanThread::await_rebuild() noexcept {
 
 bool ScanThread::rebuild_now() noexcept {
     Built built;
-    const Status made = build_aside(built, given_channels_, *given_opener_,
-                                    given_begins_, given_grace_ns_);
+    const Status made =
+        build_aside(built, given_channels_, *given_opener_, given_begins_,
+                    given_grace_ns_, engine_.get(), given_carry_);
     if (!made.ok()) {
         // As a start's failed build (C++ (f)): the old sinks, which still
         // serve, publish the states after it, and the thread ends with the
@@ -649,6 +656,9 @@ bool ScanThread::rebuild_now() noexcept {
     priority_ = given_priority_;
     log_ = std::move(given_log_);
     publish_built(built);
+    if (rebuilt_hold_ != nullptr) {
+        rebuilt_hold_(rebuilt_hold_context_);
+    }
     rebuild_given_.store(false, std::memory_order_release);
     rebuild_.store(Rebuild::NONE, std::memory_order_release);
     rebuilds_.fetch_add(1, std::memory_order_acq_rel);
@@ -681,6 +691,7 @@ bool ScanThread::rebuild(std::span<const CompiledChannel> channels,
                          ChannelOpener& opener, int priority,
                          std::shared_ptr<LogQueue> log,
                          std::vector<ScanBegin> begins,
+                         std::vector<EngineCarry> carry,
                          std::int64_t control_attach_grace_ns) noexcept {
     if (!paused() || rebuild_given_.load(std::memory_order_acquire) ||
         channels.empty()) {
@@ -693,6 +704,7 @@ bool ScanThread::rebuild(std::span<const CompiledChannel> channels,
     given_priority_ = priority;
     given_log_ = std::move(log);
     given_begins_ = std::move(begins);
+    given_carry_ = std::move(carry);
     given_grace_ns_ = control_attach_grace_ns;
     channels_ = channels;
     opener_ = &opener;
