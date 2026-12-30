@@ -4878,6 +4878,17 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
                 }
                 return local_rebuilt(now);
             }
+            if (scan != nullptr && scan->returned()) {
+                // The rebuild failed on the scan thread (C++ (f)): the old
+                // sinks published the stop, and no cycle carries the ends.
+                // The run ends at once as the stall rule ends it; the stop
+                // step drives every output of the record (D-404).
+                log(LogLevel::ERROR,
+                    "the scan cannot be rebuilt for the reload",
+                    {{"MESSAGE_ID", "io-reload-rebuild-failed"},
+                     {"REASON", scan->failure().message()}});
+                return reload_stalled(scan, "the scan's rebuild");
+            }
             break;
         default:
             return std::nullopt;

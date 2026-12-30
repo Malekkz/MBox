@@ -4026,6 +4026,9 @@ TEST_F(ScanOutputChange,
     EXPECT_NE(ending->number, EXIT_OK) << driver().err();
     const std::string& err = driver().err();
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-reload-rebuild-failed")", "ERROR"}))
+        << err;
     EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
         << err;
 }
