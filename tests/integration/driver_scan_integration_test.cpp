@@ -713,19 +713,19 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 }
 
 // b2t. A channel MOVING when a reload in place pauses the scan (d2d-2;
-// C++'s ruling on PR 683): the move is cancelled. The test holds the main
-// thread's end of the move (`--hold-moves`), so the channel is MOVING, its
-// HAL calls stopped (its request count stands still), when the reload
-// comes. After it the channel is on the scan thread, no `io-channel-moved`
-// is logged, and its state was handed over once (one open, one close at the
-// stop, no call after it); the slow-call rule can move it again: three
-// slow reads more, the hold lifted, and it is moved once.
-TEST_F(ScanProcess, AChannelMovingAtALocalReloadStaysOnTheScanThread) {
+// C++'s revised ruling on PR 683): the move is made, as at a generation's
+// end (D-410). The test holds the main thread's end of the move
+// (`--hold-moves`), so the channel is MOVING, its HAL calls stopped (its
+// request count stands still), when the reload comes. The reload remembers
+// it as moved, `io-channel-moved` THREAD `none` once, and the rebuilt scan's
+// opener puts it on a helper, WHY `moved`, which starts. Its state was
+// handed over once: one open, one close at the stop, no call after it.
+TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same",
                               "--assume-realtime", "--slow-read-after", "2",
-                              "--slow-read-ms", "5", "--slow-read-count", "6",
+                              "--slow-read-ms", "5", "--slow-read-count", "3",
                               "--hold-moves", hold.string()}));
     ASSERT_TRUE(reads("d1.button", 1));
     // MOVING: the requests stand still, so their tag, written only when it
@@ -737,28 +737,30 @@ TEST_F(ScanProcess, AChannelMovingAtALocalReloadStaysOnTheScanThread) {
                                       value.age_ns > STILL_NS;
                            }))
         << "the channel never went MOVING";
-    constexpr std::string_view ON_SCAN = R"(CHANNEL="c1" PLACEMENT="scan")";
-    const std::size_t placed = count_of(driver().err(), ON_SCAN);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 0U)
+        << driver().err();
     add_active(2, ID_B, INPUTS_SLOWER_RETRY);
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
         << driver().err();
-    EXPECT_TRUE(driver().wait_for_error(
-        [&](std::string_view err) { return count_of(err, ON_SCAN) > placed; },
-        WAIT_LIMIT))
+    constexpr std::string_view MOVED = R"(PLACEMENT="helper" WHY="moved")";
+    ASSERT_TRUE(logs(driver(), MOVED)) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-helper-started")"))
         << driver().err();
-    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 0U)
-        << driver().err();
+    {
+        const std::string& err = driver().err();
+        EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-channel-moved")"), 1U) << err;
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-channel-moved")",
+                                     R"(CHANNEL="c1")", R"(THREAD="none")"}))
+            << err;
+        EXPECT_LT(err.find(R"(MESSAGE_ID="io-channel-moved")"), err.find(MOVED))
+            << err;
+    }
     EXPECT_TRUE(reads("d1.button", 1));
-    // Moved again by the rule, once the hold is lifted.
     fs::remove(hold);
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-moved")"))
-        << driver().err();
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);
-    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 1U)
-        << driver().err();
 }
 
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload

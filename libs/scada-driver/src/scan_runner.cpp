@@ -1458,13 +1458,14 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
                 kept.hold(index, nullptr, true);
                 continue;
             }
-            // MOVING at a reload's pause (D-410; C++ on PR 683): a move not
-            // finished is cancelled, the state taken here as any open one's,
-            // and the next opener places the channel by its placement. Had
-            // its state reached a helper, the move was made: remembered.
-            if (opener_->slot(index).status() == OpenStatus::MOVING &&
-                opener_->slot(index).on_helper()) {
-                (void)remember_moved(channels_[index].name);
+            // MOVING at a reload's pause (D-410; C++'s revised ruling on PR
+            // 683): the slow-call verdict stands, as at a generation's end.
+            // No helper holds the state (the poll that would give it one
+            // did not run): it is taken here as any open one's, the channel
+            // remembered as moved, and the new opener's hand-over places it
+            // on a helper.
+            if (opener_->slot(index).status() == OpenStatus::MOVING) {
+                note_moved(index, "none");
             }
             // A GONE answered after the scan's last cycle (D-406): before
             // the state is held as live, its helper's result is taken.
