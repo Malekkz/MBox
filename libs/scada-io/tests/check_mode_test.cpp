@@ -269,6 +269,36 @@ TEST_F(IoCheckMode, AChipLabelTooLongIsCf669) {
         << ran.out;
 }
 
+// `filter` and `clamp` are accepted at stage 7: CF-670 (D-405) is
+// withdrawn, since the framework applies both (D-412).
+TEST_F(IoCheckMode, AFilterAndAClampAreAccepted) {
+    for (const char* keys : {"filter: 500ms", "clamp: [0, 5]"}) {
+        SCOPED_TRACE(keys);
+        const Ran ran = check(io_tree(
+            SIM, std::string("          - { name: level, address: { channel: "
+                             "in_voltage0, ") +
+                     keys + " } }\n"));
+        EXPECT_EQ(ran.status, driver::CHECK_ACCEPTED) << ran.err << ran.out;
+        EXPECT_EQ(ran.out.find("CF-670"), std::string::npos) << ran.out;
+    }
+}
+
+// CF-672 (#664) reaches stage 7 the same way: `invert` on a scada-io line,
+// placed at the key.
+TEST_F(IoCheckMode, AnInvertedLineIsCf672) {
+    const Ran ran = check(
+        io_tree(SIM,
+                "          - { name: button, invert: true, address: { line: 3, "
+                "direction: input } }\n"));
+    EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-672\tdrivers/modbus/c1.yaml\t"))
+        << ran.out;
+    EXPECT_NE(ran.out.find("button: invert is not used on scada-io lines; "
+                           "use active_low"),
+              std::string::npos)
+        << ran.out;
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(

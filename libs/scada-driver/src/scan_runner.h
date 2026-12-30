@@ -150,6 +150,12 @@ public:
     // For tests only: called on the scan thread once its worker is built,
     // before the worker is published and runs; none by default. Main
     // thread, before `begin`.
+    // For tests only (D-410), main thread, before `begin`: the worker arms
+    // 13.1's slow-call rule whatever the scheduling
+    // (ScanWorker::assume_realtime_for_tests).
+    void assume_realtime_for_tests(bool assumed) noexcept {
+        assume_realtime_ = assumed;
+    }
     void set_built_hold(void (*hold)(void*), void* context) noexcept {
         built_hold_ = hold;
         built_hold_context_ = context;
@@ -238,6 +244,7 @@ private:
     int priority_ = 0;
     void (*built_hold_)(void*) = nullptr;
     void* built_hold_context_ = nullptr;
+    bool assume_realtime_ = false;
 
     std::span<const CompiledChannel> channels_;
     ChannelOpener* opener_ = nullptr;
@@ -354,6 +361,12 @@ public:
                TagWakeFn wake = &scada_tag_notify_wake) noexcept
         : hal_(&hal), period_ns_(period_ns), wake_(wake) {}
 
+    // For tests only (D-410), before `make_writer`: each scan thread made
+    // from now on arms 13.1's slow-call rule whatever its scheduling
+    // (DriverSettings::assume_realtime_for_tests).
+    void assume_realtime_for_tests(bool assumed) noexcept {
+        assume_realtime_ = assumed;
+    }
     // A ScanThread. May throw std::bad_alloc.
     [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
         scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
@@ -381,6 +394,21 @@ public:
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
     std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // Main thread, before channel `place.channel` takes a state handed over:
+    // output `place` shows `seed` at its take-over (D-404).
+    void seed(const OutputAt& place, const OutputSeed& seed) noexcept;
+    // Main thread, after `assign` and before the first `poll`: channel
+    // `index` takes `state`, handed over from the previous generation
+    // (D-404), with no open.
+    // A state not taken (no opener, or `index` out of range) is given
+    // back, for its close (13.5): never dropped.
+    [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
+        std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
+        if (!opener_) {
+            return state;
+        }
+        return opener_->adopt_handed(index, std::move(state));
+    }
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device
     // answered GONE while its lines were held (KeptLines::reopens).
@@ -421,6 +449,9 @@ public:
     // Main thread, after the scan thread is joined and before `close_all`:
     // the open channels with an output `kept` plans, moved to it, which then
     // holds their lines (13.5, D-355). Allocates nothing.
+    // A channel whose state was given back (GONE), or whose helper answered
+    // GONE after the scan's last cycle (taken here, D-406), is held gone:
+    // closed with no call, and reopened as a REOPEN, never at LEVEL.
     void keep(KeptLines& kept) noexcept;
     // Main thread, after the scan thread is joined (D-305 step 5): logs
     // what is left of the fail-safe journal, then closes every channel
@@ -441,6 +472,12 @@ private:
     void log_demotions(std::int64_t now) noexcept;
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
+    // Logs `io-slow-calls` (DI 11.3, 13.1; D-410) for each channel's slow
+    // calls on the scan thread, its rule armed or not, limited as
+    // `io-helper-stalled` is, with the slowest of them (MAX_US). A helper's
+    // calls are not the scan thread's, and have no such record.
+    void log_slow_calls(std::int64_t now) noexcept;
+    bool log_slow_call(const StallLog::Record& record) noexcept;
     // Logs `io-sample-kind` once for each device whose scan has seen a
     // sample of another kind than its point's raw type (DI 5.1, 11.3;
     // D-376); one the queue refuses goes at a later poll.
@@ -448,8 +485,14 @@ private:
     bool log_stall(const StallLog::Record& record) noexcept;
     // Makes `ending_` and gives it; null when there is nothing to end.
     LocalStop* make_ending() noexcept;
-    // The journal's records, if any output has a fail-safe action.
-    void drain_journal() noexcept;
+    // The journal's records, if any output has a fail-safe action: as many
+    // as the log queue has room for, or, with `last`, all of them.
+    void drain_journal(bool last = false) noexcept;
+    // Main thread, the scan and the helpers joined (keep): takes the result
+    // channel `index`'s helper published and the scan never took, and says
+    // whether a call of it answered GONE (D-406). False for a channel not
+    // open or not on a helper.
+    [[nodiscard]] bool untaken_gone(std::size_t index) noexcept;
     // HelperHost: channel `index` runs on its helper with `state` (D-359),
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,
@@ -485,6 +528,7 @@ private:
     const Hal* hal_;
     std::int64_t period_ns_;
     TagWakeFn wake_;
+    bool assume_realtime_ = false;
     std::unique_ptr<ChannelOpener> opener_;
     // Set at the assign.
     ScanThread* scan_ = nullptr;
@@ -500,6 +544,11 @@ private:
     std::vector<bool> kinds_logged_;
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
+    // `io-slow-calls`' limit, the same as the stalls' (D-410); per channel,
+    // the scan's cycles at the channel's last record (its CYCLES).
+    std::optional<StallLog> slow_;
+    std::vector<StallLog::Record> slow_records_;
+    std::vector<std::uint64_t> slow_logged_cycles_;
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;

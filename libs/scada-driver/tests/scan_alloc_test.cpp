@@ -29,6 +29,7 @@
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
+#include "scada/test/compaction.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
 #include "system_tags.h"
@@ -36,6 +37,7 @@
 
 #include <gtest/gtest.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 
 #include <array>
@@ -49,6 +51,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // The C library's allocator under the linker's --wrap: every call of this
 // program and of the static libraries linked into it reaches the
@@ -147,6 +150,9 @@ using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
 using detail::ScanWorker;
+using detail::TakeOver;
+using scada::test::unevictable_compaction_note;
+using scada::test::unevictable_compaction_refusal;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
@@ -217,6 +223,33 @@ std::string scanned_tree() {
            "target: d1.lamp, no_feedback: true }\n";
 }
 
+// The analog point of `analog_tree`: its line, and the values its line
+// takes, from -50 to 199 against a clamp of [0, 100].
+constexpr std::size_t ANALOG_LINE = 9;
+constexpr std::uint64_t ANALOG_SPAN = 250;
+constexpr double ANALOG_BELOW = 50.0;
+
+// Whether d2's point compiled with its analog rule.
+bool has_analog_rule(const HalCompiled& compiled) {
+    return compiled.config.channels.at(0)
+        .devices.at(1)
+        .points.at(0)
+        .rules.analog.has_value();
+}
+
+// `scanned_tree` with an analog input on d2, filtered and clamped (D-412).
+std::string analog_tree() {
+    return one_device(
+               "          - { name: button, max_age: 10ms, address: { line: 3, "
+               "direction: input } }\n") +
+           "      - name: d2\n"
+           "        unit_id: 2\n"
+           "        points:\n"
+           "          - { name: level, max_age: 10ms, address: { line: 9, "
+           "direction: input, analog: true, filter_ms: 50, clamp_min: 0, "
+           "clamp_max: 100 } }\n";
+}
+
 // What each read of the 10,000 cycles does: it moves the clock; every
 // `fail_every`th read fails (7 by default: the devices are DEMOTED at the
 // first and never get the RECOVERY_CYCLES OK reads they need to return),
@@ -237,6 +270,9 @@ public:
         ++reads_;
         lines_->lines[3].level = (reads_ % 2) == 0;
         lines_->lines[7].level = (reads_ % 3) == 0;
+        // An analog point's value, below, inside and above its clamp.
+        lines_->lines[ANALOG_LINE].value =
+            static_cast<double>(reads_ % ANALOG_SPAN) - ANALOG_BELOW;
         if (reads_ % fail_every_ == 0 || (reads_ >= 3'000 && reads_ < 3'100)) {
             lines_->failing_reads = 1;
         }
@@ -472,6 +508,40 @@ TEST(ScanAllocation, TenThousandCyclesWithTheirErrorsAllocateNothing) {
     EXPECT_GT(engine->counts(0).read_failures, 1'000U);
 }
 
+// The same with an analog point, filtered and clamped (D-412): its value
+// moves each read, below, inside and above the clamp, and every 13th read
+// fails, so the filter is seeded, taken, unseeded by the BAD sample and
+// seeded again inside the count.
+TEST(ScanAllocation, TenThousandCyclesOfAFilteredPointAllocateNothing) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, analog_tree());
+    ASSERT_TRUE(compiled.status.ok() && has_analog_rule(compiled))
+        << compiled.errors;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
+              HalStatus::OK);
+    ReadClock clock;
+    NullTags tags;
+    const std::array<ScanChannel, 1> channels{
+        ScanChannel{.compiled = &compiled.config.channels.at(0),
+                    .state = state.get(),
+                    .tags = &tags,
+                    .host = &test::no_control()}};
+    auto made = ScanEngine::create(hal, channels, clock);
+    ASSERT_TRUE(made.ok());
+    const std::unique_ptr<ScanEngine> engine = std::move(made).value();
+    ScanWorker worker(*engine, 1, 0);
+    constexpr std::uint64_t FAIL_EVERY = 13;
+    lines.before_read = ReadPattern(lines, clock, worker, FAIL_EVERY);
+    const std::uint64_t counted =
+        allocations_on_a_thread([&worker] { worker.run(); });
+    EXPECT_EQ(counted, 0U);
+    EXPECT_EQ(worker.progress(), CYCLES);
+    EXPECT_GT(engine->counts(0).read_failures, 700U);
+}
+
 // The allocations of `worker`'s run on a counted thread, with the system
 // tags of `channel` published after each scan by count_system_write.
 std::uint64_t counted_with_system_tags(ScanWorker& worker, ScanEngine& engine,
@@ -603,7 +673,8 @@ void run_gone(ReadClock& clock, TestLines& lines, detail::ChannelSlot& slot,
         if (cycle == run.hand_at && run.reopened != nullptr) {
             // A try after a GONE is a REOPEN, as the opener hands it over
             // (D-351).
-            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS, true);
+            slot.hand_over(run.reopened, false, MAX_CALL_BOUND_NS,
+                           TakeOver::REOPEN);
         }
         engine.scan();
     }
@@ -767,6 +838,86 @@ TEST_F(GoneOutputAllocation, AnOutputsEndAndItsReopenAllocateNothing) {
     // second set_safe_state.
     EXPECT_EQ(engine_->counts(0).safe_writes, 1U);
     EXPECT_EQ(engine_->fail_safe_state(0), detail::FailSafeState::APPLIED);
+}
+
+// The records waiting in the journal of `engine`, taken.
+std::vector<detail::FailSafeRecord> take_records(ScanEngine& engine) {
+    std::vector<detail::FailSafeRecord> records;
+    detail::FailSafeRecord record{};
+    while (engine.take_fail_safe_record(record)) {
+        records.push_back(record);
+    }
+    return records;
+}
+
+// The same with control up throughout: the reopen's record of a row in
+// normal control (#640, D-399), on the counted thread.
+class NormalReopenAllocation : public GoneOutputAllocation {
+protected:
+    [[nodiscard]] detail::ScanOrderHost& host() override {
+        return test::no_control();
+    }
+};
+
+TEST_F(NormalReopenAllocation, AReopenInNormalControlAllocatesNothing) {
+    EXPECT_EQ(counted(GoneCycles{.from = 0, .to = 5'000, .gone_at = 2'000}),
+              0U);
+    HalChannelState* const reopened = take_back_and_reopen();
+    ASSERT_NE(reopened, nullptr);
+    (void)take_records(*engine_);
+    EXPECT_EQ(counted(GoneCycles{.from = 5'000,
+                                 .to = CYCLES,
+                                 .hand_at = 7'000,
+                                 .reopened = reopened}),
+              0U);
+    const std::vector<detail::FailSafeRecord> records = take_records(*engine_);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, detail::FailSafeEvent::REOPEN);
+    EXPECT_EQ(records.front().to, detail::FailSafeState::NONE);
+}
+
+// The calling thread's minor faults so far, or -1.
+long minor_faults() noexcept {
+    rusage usage{};
+    if (::getrusage(RUSAGE_THREAD, &usage) != 0) {
+        return -1;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the C library declares these fields of rusage inside unions
+    return usage.ru_minflt;
+}
+
+// The journal of the largest simulator's outputs filled whole by a thread
+// that never touched it: no page of the ring is touched for the first time
+// there, since the constructor wrote every slot (#640, D-399). A page that
+// was not would fault, and under MCL_ONFAULT be locked, in the scan's cycle
+// (D-312, #557). Its pages are not locked here, so this holds without
+// privileges.
+TEST(FailSafeJournalFaults, FillingTheRingFaultsNothingIn) {
+    ASSERT_EQ(unevictable_compaction_refusal(), "");
+    constexpr std::size_t ROWS = 4096;
+    constexpr std::size_t CAPACITY = detail::fail_safe_journal_capacity(ROWS);
+    CompiledOutput output;
+    output.fail_safe.safe = OrderChoice{};
+    const std::vector<const CompiledOutput*> outputs(ROWS, &output);
+    detail::FailSafeTable table(outputs, 0, 0, CAPACITY);
+    long before = -1;
+    long after = -1;
+    std::thread producer([&] {
+        // The first call and the first reading touch what they need.
+        table.reopened(0, 1, true);
+        before = minor_faults();
+        before = minor_faults();
+        for (std::size_t made = 1; made < CAPACITY; ++made) {
+            table.reopened(static_cast<std::uint32_t>(made % ROWS), 1, true);
+        }
+        after = minor_faults();
+    });
+    producer.join();
+    ASSERT_GE(before, 0);
+    EXPECT_EQ(after - before, 0) << unevictable_compaction_note();
+    EXPECT_EQ(table.unjournalled(), 0U);
+    table.reopened(0, 2, true);  // the ring was full
+    EXPECT_EQ(table.unjournalled(), 1U);
 }
 
 // The command thread's part, inside the counted thread: before each read

@@ -1,9 +1,12 @@
 #include "channel_opener.h"
 
+#include "channel_end.h"
+
 #include "scada/common/log.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/transport.h"
 
 #include "helper_mailbox.h"
@@ -55,13 +58,13 @@ ChannelOpener::ChannelOpener(const Hal& hal,
     mailboxes_.reserve(channels.size());
     entries_.resize(channels.size());
     for (std::size_t index = 0; index < channels.size(); ++index) {
-        slots_.push_back(std::make_unique<ChannelSlot>());
         // A write per point at most (one per line in a call, 13.5), and a
         // sample per point (D-359).
         std::size_t points = 0;
         for (const CompiledDevice& device : channels[index].devices) {
             points += device.points.size();
         }
+        slots_.push_back(std::make_unique<ChannelSlot>(points));
         mailboxes_.push_back(std::make_unique<HelperMailbox>(points, points));
         entries_[index].backoff_ns = std::max<std::int64_t>(
             channels[index].connection.reconnect_min_ns, 1);
@@ -128,7 +131,8 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
         channel, reopen ? OpenKind::REOPEN : OpenKind::START, state);
     bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
-        placed = place(index, *state, reopen);
+        placed =
+            place(index, *state, reopen ? TakeOver::REOPEN : TakeOver::START);
         if (!placed) {
             // Refused by its placement (D-359): the lines are released, and
             // the open counts as FAILED below, retried at the back-off.
@@ -185,6 +189,58 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     slots_[index]->failed(OpenStatus::FAILED);
     note(index, OpenStatus::FAILED);
     return false;
+}
+
+void ChannelOpener::seed(const OutputAt& place,
+                         const OutputSeed& seed) noexcept {
+    if (place.channel >= channels_.size()) {
+        return;
+    }
+    const CompiledChannel& channel = channels_[place.channel];
+    if (place.device >= channel.devices.size() ||
+        place.output >= channel.devices[place.device].outputs.size()) {
+        return;
+    }
+    std::size_t point =
+        channel.devices[place.device].outputs[place.output].point;
+    for (std::uint32_t device = 0; device < place.device; ++device) {
+        point += channel.devices[device].points.size();
+    }
+    slots_[place.channel]->seed(point, seed);
+}
+
+LineLevel ChannelOpener::found_level(std::size_t index,
+                                     std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return LineLevel::NOT_KNOWN;
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        if (output < device.outputs.size()) {
+            return slots_[index]->found(first + device.outputs[output].point);
+        }
+        output -= device.outputs.size();
+        first += device.points.size();
+    }
+    return LineLevel::NOT_KNOWN;
+}
+
+std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
+    std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
+    if (index >= entries_.size() || state == nullptr) {
+        return state;
+    }
+    Entry& entry = entries_[index];
+    if (place(index, *state, TakeOver::HANDED)) {
+        entry.state = std::move(state);
+        note(index, OpenStatus::OPEN);
+        return nullptr;
+    }
+    // Refused by its placement (D-359): its lines are released, and the
+    // open that follows is a reopen's, as after the fallback (D-404).
+    hal_->close_channel(channels_[index], *state);
+    entry.reopen_due = true;
+    return nullptr;
 }
 
 void ChannelOpener::note_limited(std::size_t type, std::size_t channel,
@@ -310,7 +366,7 @@ std::string_view reason_name(PlacementReason reason) noexcept {
     return "unknown";
 }
 
-// BUS of `io-channel-placement` (11.3; DI 0.xx, D-407).
+// BUS of `io-channel-placement` (11.3; DI 0.68, D-407).
 std::string_view bus_name(PlacementBus bus) noexcept {
     switch (bus) {
         case PlacementBus::NONE:
@@ -334,7 +390,7 @@ std::string_view bus_name(PlacementBus bus) noexcept {
 }  // namespace
 
 bool ChannelOpener::place(std::size_t index, HalChannelState& state,
-                          bool reopen) noexcept {
+                          TakeOver take_over) noexcept {
     const HalPlacement placed = hal_->placement(channels_[index], state);
     if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
         // 13.1: a call bound above the cap fails the open, so that the stop
@@ -349,8 +405,13 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
             return false;
         }
     }
+    hal_->found_levels(channels_[index], state, slots_[index]->found_to_set());
+    if (take_over == TakeOver::HANDED) {
+        slots_[index]->forget_found_of_seeded();
+    }
     slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
-                             reopen);
+                             take_over,
+                             placed.reason != PlacementReason::SCAN_EXPLICIT);
     log_placement(index, placed, {});
     return true;
 }

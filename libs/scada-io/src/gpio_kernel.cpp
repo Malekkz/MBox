@@ -60,7 +60,9 @@ Bus bus_named(const std::filesystem::path& name) {
 constexpr unsigned long CHIP_INFO = GPIO_GET_CHIPINFO_IOCTL;
 constexpr unsigned long LINE_INFO = GPIO_V2_GET_LINEINFO_IOCTL;
 constexpr unsigned long GET_LINE = GPIO_V2_GET_LINE_IOCTL;
+constexpr unsigned long SET_CONFIG = GPIO_V2_LINE_SET_CONFIG_IOCTL;
 constexpr unsigned long GET_VALUES = GPIO_V2_LINE_GET_VALUES_IOCTL;
+constexpr unsigned long SET_VALUES = GPIO_V2_LINE_SET_VALUES_IOCTL;
 // NOLINTEND(misc-include-cleaner,hicpp-signed-bitwise)
 
 // A chip's name names one file of the device directory, never a path.
@@ -154,6 +156,12 @@ public:
         return ::ioctl(chip, GET_LINE, &request) == 0 ? 0 : errno;
     }
 
+    [[nodiscard]] int set_config(
+        int held_lines, gpio_v2_line_config& config) const noexcept override {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
+        return ::ioctl(held_lines, SET_CONFIG, &config) == 0 ? 0 : errno;
+    }
+
     [[nodiscard]] Bus bus(std::string_view name) const noexcept override {
         return chip_bus(SYSTEM_FILE_SYSTEM, name);
     }
@@ -168,6 +176,12 @@ public:
         int held_lines, gpio_v2_line_values& values) const noexcept override {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
         return ::ioctl(held_lines, GET_VALUES, &values) == 0 ? 0 : errno;
+    }
+
+    SCADA_RT [[nodiscard]] int set_values(
+        int held_lines, gpio_v2_line_values& values) const noexcept override {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ioctl has no other form
+        return ::ioctl(held_lines, SET_VALUES, &values) == 0 ? 0 : errno;
     }
 };
 

@@ -8,6 +8,7 @@
 
 #include "compile_fixture.h"
 #include "driver_fixture.h"
+#include "iio_dummy.h"
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
@@ -28,12 +29,14 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
+#include <sys/utsname.h>
+
+#include <charconv>
 
 #if SCADA_IT_GPIO_SIM
 #include <fcntl.h>
 #include <linux/gpio.h>
 #include <sys/ioctl.h>
-#include <sys/utsname.h>
 #endif
 #include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
@@ -41,6 +44,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -174,6 +178,7 @@ struct HalCounts {
     std::uint64_t start = 0;
     std::uint64_t reopen = 0;
     std::uint64_t level = 0;
+    std::uint64_t reconfigures = 0;  // reconfigure_channel's calls (D-404)
 };
 
 // The line `scan-test: opens=A closes=B calls_after_close=C attempts=D
@@ -215,12 +220,14 @@ std::optional<HalCounts> hal_counts(std::string_view err) {
             counts.reopen = value;
         } else if (key == "level") {
             counts.level = value;
+        } else if (key == "reconfigures") {
+            counts.reconfigures = value;
         } else {
             return std::nullopt;
         }
         ++seen;
     }
-    constexpr int KEYS = 7;
+    constexpr int KEYS = 8;
     if (seen != KEYS) {
         return std::nullopt;
     }
@@ -247,6 +254,19 @@ bool has_record(std::string_view err,
         start = end + 1;
     }
     return false;
+}
+
+// Waits until one line of `process`'s standard error holds every one of
+// `parts`: a record logged while the process runs reaches the captured
+// error some time after the effect the test saw (#666).
+::testing::AssertionResult logs_record(
+    ChildProcess& process, const std::vector<std::string_view>& parts) {
+    if (process.wait_for_error(
+            [&](std::string_view err) { return has_record(err, parts); },
+            WAIT_LIMIT)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << "no record in: " << process.err();
 }
 
 bool good(const scada_value& value, std::int64_t expected) {
@@ -599,6 +619,49 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
         << driver().err();
 }
 
+// b2h. The same on a helper thread (13.1, 13.5; D-406): the helper's read
+// answers GONE, the helper lets the state go before its answer, the scan
+// ends the channel and hands it back, and the reopened state is handed to
+// the same helper. Nothing is called on a state after its close.
+TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--gone-after-reads", "20",
+                              "--absent-reopens", "1", "--helper"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 1));  // CONNECTING
+    EXPECT_TRUE(reads("sys.drv.c1.state", 0));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, 2U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(counts.attempts, 3U);
+    // One helper, started once, served both opens.
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-helper-started")"), 1U)
+        << driver().err();
+}
+
+// b2r. The tests' assumption of realtime (D-410): scada-drv-scan-test's
+// --assume-realtime reaches the scan, which logs it once at its start, and
+// the run is otherwise a plain one. Its thresholds are the unit tests'.
+TEST_F(ScanProcess, TheTestsRealtimeAssumptionIsLoggedOnce) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--assume-realtime"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-realtime-assumed")"))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-realtime-assumed")"),
+              1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
@@ -721,15 +784,13 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    EXPECT_TRUE(has_record(
-        driver().err(),
-        {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-         R"(PLACEMENT="helper")", R"(WHY="helper_explicit")", R"(BUS="none")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                   R"(PLACEMENT="helper")", R"(WHY="helper_explicit")",
+                   R"(BUS="none")"}));
     EXPECT_TRUE(
-        has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",
-                                    R"(CHANNEL="c1")", R"(THREAD="io.h0")"}))
-        << driver().err();
+        logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
+                               R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
@@ -848,6 +909,11 @@ TEST_F(ScanProcess, AHelperStuckAtAGenerationChangeEndsTheProcessAsAStall) {
         << driver().err();
     EXPECT_FALSE(
         has(driver().err(), R"(MESSAGE_ID="driver-generation-changed")"))
+        << driver().err();
+    // Hazard 4 of D-404: no hand-over. The scripted HAL answers every
+    // `reconfigure_channel` FAILED, which logs this: none was called.
+    EXPECT_FALSE(
+        has(driver().err(), R"(MESSAGE_ID="io-channel-handover-failed")"))
         << driver().err();
 }
 
@@ -1317,6 +1383,14 @@ protected:
     // scada-io-sim on the state with `words`, exit 0.
     ::testing::AssertionResult sim(
         std::initializer_list<std::string_view> words) {
+        return sim(
+            std::span<const std::string_view>(words.begin(), words.size()));
+    }
+    ::testing::AssertionResult sim(const std::vector<std::string>& words) {
+        const std::vector<std::string_view> views(words.begin(), words.end());
+        return sim(std::span<const std::string_view>(views));
+    }
+    ::testing::AssertionResult sim(std::span<const std::string_view> words) {
         std::vector<std::string> command =
             command_words("SCADA_IO_SIM_COMMAND", {"--state", state_});
         command.insert(command.end(), words.begin(), words.end());
@@ -1397,10 +1471,9 @@ protected:
         EXPECT_EQ(value.value, 0U) << tag;
     }
 
-    // c1 with `channel` in its keys, beside c2, enabled.
+    // c1 with `channel` in its keys, beside c2, enabled, started.
     // `analog`: the points as IIO channels, for a channel of `iio`.
-    void expect_channel_left_alone(std::string_view channel,
-                                   bool analog = false) {
+    void start_c1_beside_c2(std::string_view channel, bool analog) {
         std::string yaml(SIM_INPUTS);
         constexpr std::string_view BACKEND = "backend: simulator";
         yaml.replace(yaml.find(BACKEND), BACKEND.size(), channel);
@@ -1433,6 +1506,12 @@ protected:
                                          .tags = {"d2.sensor"},
                                          .owner = "io.scan"}},
                      yaml, "d2.sensor");
+    }
+
+    // c1 with `channel` in its keys is never opened, beside c2.
+    void expect_channel_left_alone(std::string_view channel,
+                                   bool analog = false) {
+        start_c1_beside_c2(channel, analog);
         ASSERT_FALSE(HasFatalFailure());
         expect_not_init("d1.button");
         expect_not_init("d1.other");
@@ -1453,12 +1532,23 @@ TEST_F(IoDisabledProcess, ADisabledChannelIsNeverOpened) {
     expect_channel_left_alone("backend: simulator, enabled: false");
 }
 
-// A channel whose backend this build does not have (11.3, "channel not
-// run") is compiled as a disabled one: `iio` until 107-h.
-TEST_F(IoDisabledProcess, AChannelNotRunIsNeverOpened) {
-    expect_channel_left_alone("backend: iio, device: adc0", true);
-    EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="driver-channel-not-run")"))
-        << driver().err();
+// An `iio` channel is run (107-h1, D-403; it was not run before): one whose
+// device is not on the unit opens ABSENT, with the backend's record, and the
+// channel beside it is scanned. No unit has an IIO device of this name. The
+// framework's "channel not run" (11.3), a disabled channel's path, is
+// driver_integration_test's; scada-io gives it only where its build lacks
+// the `gpio` backend.
+TEST_F(IoDisabledProcess, AnIioChannelWithoutItsDeviceIsAbsent) {
+    start_c1_beside_c2("backend: iio, device: scada-test-no-such-adc", true);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(logs(driver(), R"(MESSAGE_ID="io-iio-channel-not-opened")"));
+    EXPECT_TRUE(stops());
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-channel-not-run")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
+        << err;
 }
 
 TEST_F(IoDisabledProcess, ADisabledDeviceOfAnOpenChannelIsNotRead) {
@@ -2009,10 +2099,8 @@ TEST_F(IoProcess, ThePeriodComesFromTheFileAndIsRetimedLive) {
     ASSERT_TRUE(reads("d1.button", 1));
     add_active(2, ID_B, SIM_INPUTS, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
-    EXPECT_TRUE(
-        has_record(driver().err(), {RETIMED, R"(OLD_PERIOD_NS="50000000")",
-                                    R"(NEW_PERIOD_NS="20000000")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(driver(), {RETIMED, R"(OLD_PERIOD_NS="50000000")",
+                                       R"(NEW_PERIOD_NS="20000000")"}));
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_TRUE(stops());
@@ -2059,6 +2147,56 @@ TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
     EXPECT_EQ(records_with(err, R"(CHANNEL="c1" STATE="open")"), 1U) << err;
 }
 
+// An analog input's `clamp` and `filter` (CS B.2; DI 5.1 step 4, D-412),
+// on the simulator's line 3: 150 is clamped to 100, UNCERTAIN with
+// OUT_OF_RANGE, and is the filter's first value; at 0 the tag is GOOD
+// again and falls through the values strictly between the bounds, which
+// no unfiltered sample takes, until it is below 50.
+constexpr std::string_view SIM_LEVEL =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: level, value_type: float64, address: { channel: 3, "
+    "clamp: [0, 100], filter: 500ms } }\n";
+
+// A GOOD or UNCERTAIN float64 tag whose value `holds`, with OUT_OF_RANGE
+// set exactly when `clamped`.
+std::function<bool(const scada_value&)> level_so(
+    bool clamped, std::function<bool(double)> holds) {
+    return [clamped, holds = std::move(holds)](const scada_value& value) {
+        const bool flagged =
+            (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0;
+        const auto quality =
+            clamped ? SCADA_QUALITY_UNCERTAIN : SCADA_QUALITY_GOOD;
+        return value.quality == quality && flagged == clamped &&
+               holds(std::bit_cast<double>(value.value));
+    };
+}
+
+TEST_F(IoProcess, AnAnalogInputIsClampedThenFiltered) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "150"}));
+    ChannelTags level{.name = "c1", .tags = {}, .owner = "io.scan"};
+    level.typed_tags = {{"d1.level", "float64"}};
+    start_tagd({level});
+    add_active(1, ID_A, SIM_LEVEL, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    EXPECT_TRUE(reads_so(
+        "d1.level", level_so(true, [](double read) { return read == 100.0; })));
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads_so("d1.level", level_so(false, [](double read) {
+                             return read > 0.0 && read < 100.0;
+                         })));
+    EXPECT_TRUE(reads_so(
+        "d1.level", level_so(false, [](double read) { return read < 50.0; })));
+    EXPECT_TRUE(stops());
+}
+
 // j5. A digital input with `debounce` in scada-io, debounced in the decode
 // (the simulator has no kernel; D-350): a change set at t is never seen
 // before t + 1 s, also when a live re-time (50 ms to 20 ms) comes while it
@@ -2082,7 +2220,7 @@ TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
     ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
     add_active(2, ID_B, yaml, "20ms");
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
-    EXPECT_TRUE(has_record(driver().err(), {RETIMED}));
+    EXPECT_TRUE(logs_record(driver(), {RETIMED}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_GE(scada::monotonic_ns() - set_ns, DEBOUNCE_NS);
     EXPECT_TRUE(stops());
@@ -2356,10 +2494,18 @@ protected:
     // A READ_NOW of `tag` is answered OK once its channel is open: until
     // then the driver, which takes requests before the first open ends,
     // answers REJECTED COMM_FAIL (DI 8.2 check 11, D-335), and nothing else.
-    ::testing::AssertionResult reads_now_once_open(const std::string& tag) {
+    // `sent`, if given, is set to how many READ_NOWs were answered, the OK
+    // one included: a rejection of a device still CONNECTING is answered by
+    // the worker at check 11, the scan thread for `io`, so each is a cycle
+    // that answered (#658).
+    ::testing::AssertionResult reads_now_once_open(
+        const std::string& tag, std::size_t* sent = nullptr) {
         const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
         while (std::chrono::steady_clock::now() < end) {
             const ::testing::AssertionResult read = reads_now(tag);
+            if (sent != nullptr) {
+                ++*sent;
+            }
             if (read || last_code_ != COMM_FAIL ||
                 last_status_ != SCADA_RESULT_REJECTED) {
                 return read;
@@ -2823,6 +2969,10 @@ class IoOutputs : public WithCommands<IoStopStep> {
 protected:
     static constexpr std::int64_t MANUAL = 2;
     static constexpr std::uint32_t CONTROL_TIMEOUT_MS = 500;
+    // The outputs beside `other_cmd` whose `mode` and `req_auto` the tag set
+    // has too.
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a fixture's setting for the fixtures built on it
+    std::vector<std::string> more_names;
 
     static ChannelTags output_tags() {
         return ChannelTags{.name = "c1",
@@ -2838,11 +2988,18 @@ protected:
                          const std::vector<ChannelTags>& tags = {
                              output_tags()}) {
         sources = {"cmd"};
-        with_requester(
-            {.sources = {"cmd"},
-             .tags = {{"other_cmd.mode", "int64"}, {"area.panel", "bool"}},
-             .control_tags = {{"other_cmd.req_auto", "bool"}},
-             .control_timeout_ms = CONTROL_TIMEOUT_MS});
+        std::vector<std::pair<std::string, std::string>> tags_of_cmd{
+            {"other_cmd.mode", "int64"}, {"area.panel", "bool"}};
+        std::vector<std::pair<std::string, std::string>> tags_of_control{
+            {"other_cmd.req_auto", "bool"}};
+        for (const std::string& name : more_names) {
+            tags_of_cmd.emplace_back(name + ".mode", "int64");
+            tags_of_control.emplace_back(name + ".req_auto", "bool");
+        }
+        with_requester({.sources = {"cmd"},
+                        .tags = std::move(tags_of_cmd),
+                        .control_tags = std::move(tags_of_control),
+                        .control_timeout_ms = CONTROL_TIMEOUT_MS});
         start_tagd(tags);
         add_active(1, ID_A, yaml);
         attach_again();
@@ -2862,8 +3019,14 @@ protected:
         ASSERT_TRUE(launch());
         observe();
         ASSERT_TRUE(logs(driver(), COMMANDS_RUNNING)) << driver().err();
-        ASSERT_TRUE(reads_now_once_open("d1.button"));
+        read_nows_to_open = 0;
+        ASSERT_TRUE(reads_now_once_open("d1.button", &read_nows_to_open));
     }
+
+    // How many READ_NOWs the last launch_serving sent until one was answered
+    // OK, each answered by the scan thread (#658).
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): read by a test
+    std::size_t read_nows_to_open = 0;
 
     // A DIRECT of `value` to the output's target is answered OK.
     ::testing::AssertionResult writes_line(std::uint64_t value) {
@@ -3176,15 +3339,13 @@ TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
     ASSERT_FALSE(HasFatalFailure());
     launch_serving();
     ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(logs_record(driver(), {R"(MESSAGE_ID="driver-channel-not-run")",
+                                       R"(CHANNEL="c2")"}));
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-outputs-not-served")",
+                   "ERROR scada-io: an output of this channel is not served",
+                   R"(CHANNEL="c2")", R"(OUTPUT="lamp_cmd")"}));
     const std::string& err = driver().err();
-    EXPECT_TRUE(has_record(
-        err, {R"(MESSAGE_ID="driver-channel-not-run")", R"(CHANNEL="c2")"}))
-        << err;
-    EXPECT_TRUE(has_record(
-        err, {R"(MESSAGE_ID="io-outputs-not-served")",
-              "ERROR scada-io: an output of this channel is not served",
-              R"(CHANNEL="c2")", R"(OUTPUT="lamp_cmd")"}))
-        << err;
     EXPECT_FALSE(
         has_record(err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c2")"}))
         << err;
@@ -3269,7 +3430,8 @@ protected:
 };
 
 // p1. A kept output is not moved, although its `at_start` is `safe`: its
-// line is held through the change and opened again at the level written.
+// line is held through the change and handed over (D-404): no open, and
+// nothing written.
 TEST_F(IoOutputChange, AKeptOutputIsNotMovedWhateverItsAtStart) {
     start_outputs(at_start_safe());
     ASSERT_FALSE(HasFatalFailure());
@@ -3282,8 +3444,28 @@ TEST_F(IoOutputChange, AKeptOutputIsNotMovedWhateverItsAtStart) {
     ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
     attach_again();
     ASSERT_TRUE(reads_now_once_open("d1.button"));
-    // The open at the level is the simulator's one report of it.
-    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 0 scada-io"});
+    // Handed over: the simulator reports no write of the line.
+    EXPECT_TRUE(taken_since().empty());
+    // HANDED, not a REOPEN: no `reopen` record, since nothing set the line
+    // (#640's rule is a REOPEN's; D-404).
+    EXPECT_FALSE(has(driver().err(), R"(EVENT="reopen")")) << driver().err();
+    // The placement of the state handed over is asked again (D-404): one
+    // record per generation.
+    EXPECT_EQ(
+        records_with(driver().err(), R"(MESSAGE_ID="io-channel-placement")"),
+        2U)
+        << driver().err();
+    // Its target keeps what it showed (D-404): the 0 written OK, UNCERTAIN
+    // with LOCAL_TIME as a local output's OK write shows it, not BAD with
+    // NOT_INIT as a target never written; as the new generation reads it.
+    close_observer();
+    observe();
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN &&
+               (value.quality_flags & SCADA_FLAG_LOCAL_TIME) != 0 &&
+               (value.quality_flags & SCADA_FLAG_NOT_INIT) == 0 &&
+               value.value == 0;
+    }));
     EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-generation-read")"))
         << driver().err();
     EXPECT_FALSE(has(driver().err(), R"(CONDITION="shutdown")"))
@@ -3311,6 +3493,138 @@ TEST_F(IoOutputChange, ARemovedOutputEndsOnce) {
     // thread's hold.
     EXPECT_FALSE(has(driver().err(), "while its line was held"))
         << driver().err();
+}
+
+// SIM_OUTPUT with the output's line address `address` instead.
+std::string output_address(std::string_view address) {
+    constexpr std::string_view LINE =
+        "line: 4, direction: output, at_start: hold";
+    std::string yaml(SIM_OUTPUT);
+    yaml.replace(yaml.find(LINE), LINE.size(), address);
+    return yaml;
+}
+
+// p6. A setting of the kept output's own line that does not change what its
+// level means (D-404's RECONFIGURE; an output's `bias` is REPLACE since the
+// review of PR 655, so its `debounce`, which a digital line takes): it is
+// changed in place at its level, never released or written, and logged.
+TEST_F(IoOutputChange, AReconfiguredOutputIsNotMovedAndIsLogged) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B,
+               output_address("line: 4, direction: output, at_start: hold, "
+                              "debounce: 20ms"));
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(taken_since().empty());
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-output-reconfigured")",
+                                 R"(CHANNEL="c1")", R"(OUTPUT="other_cmd")"}))
+        << err;
+    EXPECT_FALSE(has(err, R"(CONDITION="shutdown")")) << err;
+    EXPECT_TRUE(stops());
+}
+
+// p7. What the kept output's level means changes (`active_low`; D-404's
+// REPLACE): a new output. The old line takes its `on_shutdown` once, under
+// the old record and before the joins, by the scan; the new line is
+// requested by its `at_start` (hold: as found).
+TEST_F(IoOutputChange, AReplacedOutputEndsOnceUnderTheOldRecord) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B,
+               output_address("line: 4, direction: output, at_start: hold, "
+                              "active_low: true"));
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(err, R"(TO="applied")"), 1U) << err;
+    EXPECT_FALSE(has(err, "while its line was held")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="io-output-reconfigured")")) << err;
+    EXPECT_TRUE(stops());
+}
+
+// p7b. The same with the new line's `at_start: safe`: the hand-over sets it
+// to its safe value (on), so it is journalled by one `replaced` record at
+// the take-over (DI 0.59; the SCADA review of PR 663), and its target shows
+// that value as an OK write.
+TEST_F(IoOutputChange, AReplacedOutputSetBySafeAtStartIsJournalled) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    add_active(2, ID_B,
+               output_address("line: 4, direction: output, at_start: safe, "
+                              "active_low: true"));
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    ASSERT_TRUE(logs(driver(), R"(EVENT="replaced")")) << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(err, R"(EVENT="replaced")"), 1U) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(EVENT="replaced")", R"(OUTPUT="other_cmd")"}))
+        << err;
+    EXPECT_EQ(records_with(err, R"(TO="applied")"), 1U) << err;  // the end
+    EXPECT_FALSE(has(err, R"(EVENT="reopen")")) << err;
+    close_observer();
+    observe();
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN && value.value == 1;
+    }));
+    EXPECT_TRUE(stops());
+}
+
+// p8. Hazard 2 of D-404, the framework's half: the kept output's point
+// moves from index 1 to 0 (the points swapped). It is the same line, so it
+// is handed over, not written, and its target and level last written follow
+// it through the correspondence to its new index.
+TEST_F(IoOutputChange, AKeptOutputThatMovesIndexKeepsItsTarget) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    prepare_tag_set({more_tags()});
+    std::string swapped(SIM_OUTPUT);
+    constexpr std::string_view BUTTON =
+        "          - { name: button, value_type: int64, address: { line: 3, "
+        "direction: input } }\n";
+    swapped.erase(swapped.find(BUTTON), BUTTON.size());
+    swapped.insert(swapped.find("outputs:\n"), BUTTON);
+    ASSERT_NE(swapped, SIM_OUTPUT);
+    add_active(2, ID_B, swapped);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
+    attach_again();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(taken_since().empty());
+    EXPECT_FALSE(has(driver().err(), R"(CONDITION="shutdown")"))
+        << driver().err();
+    close_observer();
+    observe();
+    EXPECT_TRUE(reads_so("d1.other", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN &&
+               (value.quality_flags & SCADA_FLAG_NOT_INIT) == 0 &&
+               value.value == 0;
+    }));
+    EXPECT_TRUE(stops());
 }
 
 // The same for an output whose device the new version disables (the owner's
@@ -3382,9 +3696,8 @@ TEST_F(IoOutputChange, PastTheLimitAKeptOutputGoesSafeAndStaysSafe) {
     ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
     attach_again();
     ASSERT_TRUE(reads_now_once_open("d1.button"));
-    // The second is the reopen, at the level the first wrote.
-    EXPECT_EQ(taken_since(),
-              (std::vector<std::string>{"safe 1 scada-io", "safe 1 scada-io"}));
+    // Handed over at the level the limit wrote (D-404): nothing more.
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_EQ(records_with(driver().err(), R"(CONDITION="generation")"), 1U)
         << driver().err();
     EXPECT_TRUE(stops());
@@ -3496,11 +3809,8 @@ protected:
         prepare_tag_set({output_tags(true)});
         ASSERT_FALSE(HasFatalFailure());
         restart_tagd();
-        ASSERT_TRUE(logs(driver(), R"(CONDITION="generation")"))
-            << driver().err();
-        ASSERT_TRUE(has_record(driver().err(),
-                               {FAILSAFE, LAMP, R"(CONDITION="generation")"}))
-            << driver().err();
+        ASSERT_TRUE(logs_record(driver(),
+                                {FAILSAFE, LAMP, R"(CONDITION="generation")"}));
         add_active(3, ID_C, OUTPUTS);
         changed_and_open();
     }
@@ -3529,27 +3839,38 @@ protected:
 
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
-    // BAD with NOT_INIT and logged uncertain once. No row is pending in a new
-    // generation, so no `reopen` record is written as D-351 stands: that
-    // needs a row PENDING at the safe value (FailSafeTable::reopened). #640
-    // gives every output a REOPEN sets to its safe value a `reopen` record,
-    // whatever its row's state; when it lands, these tests expect one record
-    // for the lamp and none for the horn: they are changed, not deleted.
+    // at the level found, high (D-411), and logged uncertain once with it.
+    // The rows of a new
+    // generation have no condition, and the lamp has its one `reopen` record
+    // all the same, since the open set its level (#640, D-399).
     void expect_taken_over_as_a_reopen() {
         ASSERT_TRUE(logs(driver(), UNCERTAIN)) << driver().err();
+        ASSERT_TRUE(logs(driver(), REOPEN)) << driver().err();
         const std::string& err = driver().err();
-        EXPECT_FALSE(has(err, REOPEN)) << err;
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
-        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
+        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN, R"(LEVEL="high")"}))
+            << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
+        expect_one_reopen_record(err);
         expect_targets_after_a_reopen();
     }
 
-    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    // One `reopen` record in `err`, the lamp's, from none to none.
+    static void expect_one_reopen_record(const std::string& err) {
+        EXPECT_EQ(records_with(err, REOPEN), 1U) << err;
+        EXPECT_TRUE(
+            has_record(err, {FAILSAFE, LAMP, REOPEN, R"(CONDITION="none")",
+                             R"(FROM="none")", R"(TO="none")"}))
+            << err;
+    }
+
+    // The horn at the level found, UNCERTAIN; the lamp its safe value, not
+    // BAD.
     void expect_targets_after_a_reopen() {
         EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_BAD &&
-                   (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+            return value.quality == SCADA_QUALITY_UNCERTAIN &&
+                   value.quality_flags == SCADA_FLAG_LOCAL_TIME &&
+                   value.value == 1;
         }));
         EXPECT_TRUE(reads_so("d1.lamp", [](const scada_value& value) {
             return value.quality != SCADA_QUALITY_BAD && value.value == 1;
@@ -3560,18 +3881,16 @@ protected:
 // t1. A channel whose device answers GONE while its lines are held (the
 // lamp's write at the limit) is opened as a REOPEN after the change, never
 // at the level written last, and the scan takes it over as one: the
-// driver's marking through the runner and the opener (D-351). Until #640,
-// no `reopen` record (expect_taken_over_as_a_reopen); with it, one for the
-// lamp.
+// driver's marking through the runner and the opener (D-351), with
+// the lamp's `reopen` record (D-399).
 TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
     start_written({"--gone-at-held-write"});
     ASSERT_FALSE(HasFatalFailure());
     change_past_the_limit();
     ASSERT_FALSE(HasFatalFailure());
-    EXPECT_TRUE(has_record(
-        driver().err(),
-        {FAILSAFE, LAMP, R"(CONDITION="generation")", R"(TO="failed")"}))
-        << driver().err();
+    EXPECT_TRUE(logs_record(
+        driver(),
+        {FAILSAFE, LAMP, R"(CONDITION="generation")", R"(TO="failed")"}));
     expect_taken_over_as_a_reopen();
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.start, 1U);  // the first open
@@ -3579,35 +3898,25 @@ TEST_F(ScanOutputChange, AChannelGoneWhileHeldOpensAsAReopen) {
     EXPECT_EQ(counts.level, 0U);
 }
 
-// t2. D-355's path: a kept output with no GONE is opened after the change
-// at the level written last (START), and nothing is taken over as a reopen.
-TEST_F(ScanOutputChange, AKeptOutputOpensAtTheLevelWrittenLast) {
+// t2. The fallback (D-404): the scripted HAL cannot hand its lines over
+// (`reconfigure_channel` answers FAILED), so the kept channel is closed
+// once and opened as a REOPEN, never at the level written last; the scan
+// takes it over as one, and the fallback is counted and logged.
+TEST_F(ScanOutputChange, AFailedHandOverOpensAsAReopen) {
     start_written({});
     ASSERT_FALSE(HasFatalFailure());
     change_within_the_limit();
     ASSERT_FALSE(HasFatalFailure());
-    const HalCounts counts = stop_cleanly();
-    EXPECT_EQ(counts.start, 2U);
-    EXPECT_EQ(counts.reopen, 0U);
-    EXPECT_EQ(counts.level, 1U);
-    const std::string& err = driver().err();
-    EXPECT_FALSE(has(err, REOPEN)) << err;
-    EXPECT_FALSE(has(err, UNCERTAIN)) << err;
-}
-
-// t3. An open at the level written last that fails is retried as a REOPEN,
-// since the device may have gone and come back meanwhile (D-351), and the
-// scan takes it over as one.
-TEST_F(ScanOutputChange, AFailedOpenAtTheLevelIsRetriedAsAReopen) {
-    start_written({"--fail-level-opens", "1"});
-    ASSERT_FALSE(HasFatalFailure());
-    change_within_the_limit();
-    ASSERT_FALSE(HasFatalFailure());
     expect_taken_over_as_a_reopen();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-channel-handover-failed")",
+                                 R"(CHANNEL="c1")", R"(COUNT="1")"}))
+        << err;
     const HalCounts counts = stop_cleanly();
-    EXPECT_EQ(counts.start, 2U);  // the first open, and the failed one
+    EXPECT_EQ(counts.start, 1U);  // the first open
     EXPECT_EQ(counts.reopen, 1U);
-    EXPECT_EQ(counts.level, 1U);
+    EXPECT_EQ(counts.level, 0U);
+    EXPECT_EQ(counts.reconfigures, 1U);
 }
 
 // SIM_OUTPUT with `key` replaced by `with`.
@@ -4210,6 +4519,89 @@ TEST_F(IoStopStep, AChangedOnShutdownThenACrashAppliesTheNewValue) {
     EXPECT_TRUE(has(writes(), "safe 4 1 applied scada-io-safe")) << writes();
 }
 
+// D-404's order, D-354's condition at a generation change: the output's
+// line is handed over to version 2, whose safe value differs; then a crash.
+// The running record names version 2 before the hand-over, so the step
+// applies version 2's safe value to the line handed over.
+TEST_F(IoStopStep, AHandedOverOutputThenACrashAppliesTheNewSafeValue) {
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    const std::vector<ChannelTags> tags{
+        ChannelTags{.name = "c1",
+                    .tags = {"d1.button"},
+                    .owner = "io.scan",
+                    .bool_tags = {"d1.other"},
+                    .typed_tags = {{"other_cmd.failsafe", "int64"}}}};
+    start_tagd(tags);
+    add_active(1, ID_A, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    std::string off(SIM_OUTPUT);
+    constexpr std::string_view SAFE_ON = "safe_state: on";
+    off.replace(off.find(SAFE_ON), SAFE_ON.size(), "safe_state: off");
+    // A tag more: a new generation, not a reload of this one.
+    std::vector<ChannelTags> more = tags;
+    more.front().tags.emplace_back("d1.extra");
+    prepare_tag_set(more);
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, off);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"))
+        << driver().err();
+    ASSERT_TRUE(until([this] { return has(record(), ID_B); })) << record();
+    EXPECT_FALSE(has(driver().err(), R"(CONDITION="shutdown")"))
+        << driver().err();
+    kill_driver();
+    const Step step = stop_step();
+    EXPECT_EQ(step.status, EXIT_OK) << step.err;
+    EXPECT_TRUE(step_wrote()) << writes();
+    EXPECT_TRUE(has(writes(), "safe 4 0 applied scada-io-safe")) << writes();
+}
+
+// D-404's order (step 5 after step 4): while the new version cannot be
+// recorded, no line is handed over to it; the placement of the state handed
+// over, asked only at the hand-over, comes once the record is written.
+TEST_F(IoStopStep, NoLineIsHandedOverUntilTheNewVersionIsRecorded) {
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    const std::vector<ChannelTags> tags{
+        ChannelTags{.name = "c1",
+                    .tags = {"d1.button"},
+                    .owner = "io.scan",
+                    .bool_tags = {"d1.other"},
+                    .typed_tags = {{"other_cmd.failsafe", "int64"}}}};
+    start_tagd(tags);
+    add_active(1, ID_A, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    constexpr std::string_view PLACED = R"(MESSAGE_ID="io-channel-placement")";
+    ASSERT_EQ(records_with(driver().err(), PLACED), 1U) << driver().err();
+    fs::remove_all(runtime_dir());
+    std::vector<ChannelTags> more = tags;
+    more.front().tags.emplace_back("d1.extra");
+    prepare_tag_set(more);
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-running-not-recorded")"))
+        << driver().err();
+    EXPECT_EQ(records_with(driver().err(), PLACED), 1U) << driver().err();
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    EXPECT_TRUE(until([this, PLACED] {
+        return records_with(driver().err(), PLACED) == 2;
+    })) << driver().err();
+    EXPECT_TRUE(has(record(), ID_B)) << record();
+    EXPECT_FALSE(has(driver().err(), R"(CONDITION="shutdown")"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
 // The number that follows the first `word` in `text`; 0 without one.
 std::int64_t number_after(const std::string& text, std::string_view word) {
     const std::size_t found = text.find(word);
@@ -4397,12 +4789,13 @@ TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
     ASSERT_TRUE(logs(driver(), CHANGED)) << driver().err();
     attach_again();
     ASSERT_TRUE(reads_now_once_open("d1.button"));
-    EXPECT_EQ(taken_since(),
-              (std::vector<std::string>{"safe 1 scada-io", "safe 1 scada-io"}));
+    // Handed over at the level the limit wrote (D-404): nothing more.
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_TRUE(stops());
 }
 #endif
 
+#ifdef SCADA_IT_MEMORY_PERF
 // The memory of scada-io across a generation change at the size limit of
 // B.5 (CF-667; D-355): the old configuration is held beside the new one while
 // an output's line is held, amending D-213. Measured only: printed for
@@ -4483,42 +4876,201 @@ protected:
                 << driver().err();
         }
     }
+
+    static constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
+    static constexpr std::size_t MAPPINGS_SHOWN = 6;
+
+    // The MAPPINGS_SHOWN mappings of the driver with the most locked KiB,
+    // one line each: KiB locked, KiB in all, and the mapping's name (empty
+    // for an anonymous one, such as a block malloc mapped on its own).
+    [[nodiscard]] std::string largest_locked_mappings() {
+        std::ifstream smaps("/proc/" + std::to_string(driver().pid()) +
+                            "/smaps");
+        struct Mapping {
+            std::uint64_t locked = 0;
+            std::uint64_t size = 0;
+            std::string name;
+        };
+        std::vector<Mapping> all;
+        for (std::string line; std::getline(smaps, line);) {
+            std::istringstream words(line);
+            std::string first;
+            words >> first;
+            if (!first.empty() && first.find('-') != std::string::npos &&
+                first.find(':') == std::string::npos) {
+                // A mapping's header: range, perms, offset, dev, inode, path.
+                std::string skip;
+                for (int field = 0; field < 4; ++field) {
+                    words >> skip;
+                }
+                std::string name;
+                std::getline(words >> std::ws, name);
+                all.push_back(Mapping{.name = name});
+            } else if (!all.empty() && first == "Size:") {
+                words >> all.back().size;
+            } else if (!all.empty() && first == "Locked:") {
+                words >> all.back().locked;
+            }
+        }
+        std::ranges::sort(all, [](const Mapping& one, const Mapping& other) {
+            return one.locked > other.locked;
+        });
+        std::ostringstream out;
+        for (std::size_t index = 0;
+             index < std::min(all.size(), MAPPINGS_SHOWN); ++index) {
+            out << "  " << all[index].locked << " KiB locked of "
+                << all[index].size << " KiB "
+                << (all[index].name.empty() ? "[anonymous]" : all[index].name)
+                << "\n";
+        }
+        return out.str();
+    }
+    // Outputs beside `other`, on channels of their own: a channel has the
+    // lines 0 to 1,023, the simulator's state 4,096 in all.
+    static constexpr std::size_t MORE_CHANNELS = 4;
+    static constexpr std::size_t OUTPUTS_PER_CHANNEL = 1'000;
+    static constexpr std::size_t MORE_OUTPUTS =
+        MORE_CHANNELS * OUTPUTS_PER_CHANNEL;
+
+    // OUTPUTS_PER_CHANNEL outputs on each of `count` channels (at most
+    // MORE_CHANNELS) added to `yaml`, their tags to `tags`, and a simulator
+    // state with their lines.
+    void more_outputs(std::string& yaml, std::vector<ChannelTags>& tags,
+                      std::size_t count = MORE_CHANNELS) {
+        ASSERT_LE(count, MORE_CHANNELS);
+        std::vector<std::string> lines(count);
+        std::string channels;
+        std::string outputs;
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::string name = "m" + std::to_string(index);
+            channels.append("  - protocol: io\n    file: drivers/io/")
+                .append(name)
+                .append(".yaml\n    channel: { name: ")
+                .append(name)
+                .append(", backend: simulator }\n    devices:\n      - name: ")
+                .append(name)
+                .append("d\n        points:\n");
+            tags.push_back(
+                ChannelTags{.name = name, .tags = {}, .owner = "io.scan"});
+            lines.at(index) = name + "=";
+            for (std::size_t line = 0; line < OUTPUTS_PER_CHANNEL; ++line) {
+                const std::string number = std::to_string(line);
+                lines.at(index).append(line == 0 ? "" : ",").append(number);
+                channels.append("          - { name: p")
+                    .append(number)
+                    .append(", access: rw, storage: volatile, address: { ")
+                    .append("line: ")
+                    .append(number)
+                    .append(", direction: output, at_start: hold } }\n");
+                std::string target = name;
+                target.append("d.p").append(number);
+                std::string output = name;
+                output.append("p").append(number).append("_cmd");
+                outputs.append("  - { name: ")
+                    .append(output)
+                    .append(", area: a, safe_state: on, kind: single, target: ")
+                    .append(target)
+                    .append(", no_feedback: true, on_shutdown: safe }\n");
+                tags.back().bool_tags.push_back(target);
+                more_names.push_back(output);
+                tags.back().typed_tags.emplace_back(output + ".failsafe",
+                                                    "int64");
+            }
+        }
+        yaml.insert(yaml.find("outputs:\n"), channels);
+        yaml.append(outputs);
+        fs::remove(sim_state());
+        std::vector<std::string> create{"create", "c1=3,4", "c2=7"};
+        create.insert(create.end(), lines.begin(), lines.end());
+        ASSERT_TRUE(sim(create));
+    }
+
+    // scada-io on `yaml` and `tags`, and its memory across a generation
+    // change with an output's line held.
+    void measure_a_change(const std::string& yaml,
+                          std::vector<ChannelTags> tags) {
+        start_outputs(yaml, tags);
+        ASSERT_FALSE(HasFatalFailure());
+        write_low();
+        ASSERT_FALSE(HasFatalFailure());
+        print_memory("at the size limit, started:");
+        tags.front().tags.emplace_back("d1.extra");
+        prepare_tag_set(tags);
+        add_active(2, ID_B, yaml);
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        // The most locked at once: the kernel keeps no peak of VmLck. The
+        // largest locked mappings are read at that peak, to show what
+        // holds it (the systems review's question of 2026-12-27).
+        std::uint64_t locked = 0;
+        std::string mappings_at_peak;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), CHANGED) &&
+               std::chrono::steady_clock::now() < end) {
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
+        }
+        ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
+        print_memory("after the change:");
+        print_locked(locked);
+        std::cout << "scada-io largest locked mappings at the peak:\n"
+                  << mappings_at_peak;
+        // At the limit the file may not be read within the 500 ms, and then no
+        // line is held and the old configuration is freed first: the figure of
+        // both at once is the one of a run that held it.
+        std::cout << "scada-io held both configurations: "
+                  << (has(driver().err(),
+                          R"(MESSAGE_ID="io-generation-unread")")
+                          ? "no"
+                          : "yes")
+                  << "\n";
+        EXPECT_TRUE(stops());
+    }
 };
 
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
-    constexpr std::size_t POINTS = 18'000;  // MAX_POINTS_WITH_OUTPUTS
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
-    start_outputs(yaml, tags);
-    ASSERT_FALSE(HasFatalFailure());
-    write_low();
-    ASSERT_FALSE(HasFatalFailure());
-    print_memory("at the size limit, started:");
-    tags.front().tags.emplace_back("d1.extra");
-    prepare_tag_set(tags);
-    add_active(2, ID_B, yaml);
-    ASSERT_FALSE(HasFatalFailure());
-    restart_tagd();
-    // The most locked at once: the kernel keeps no peak of VmLck.
-    std::uint64_t locked = 0;
-    const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
-    while (!has(driver().err(), CHANGED) &&
-           std::chrono::steady_clock::now() < end) {
-        locked = std::max(locked, memory_kib("VmLck:"));
-    }
-    ASSERT_TRUE(has(driver().err(), CHANGED)) << driver().err();
-    print_memory("after the change:");
-    print_locked(locked);
-    // At the limit the file may not be read within the 500 ms, and then no
-    // line is held and the old configuration is freed first: the figure of
-    // both at once is the one of a run that held it.
-    std::cout << "scada-io held both configurations: "
-              << (has(driver().err(), R"(MESSAGE_ID="io-generation-unread")")
-                      ? "no"
-                      : "yes")
-              << "\n";
-    EXPECT_TRUE(stops());
+    measure_a_change(yaml, tags);
 }
+
+// The slope of the most locked in the number of outputs (the systems review
+// of 2026-12-27, for 107-e2's LimitMEMLOCK; D-312): the same 18,000 points
+// with 1,001 and 2,001 outputs, between the 1 and the 4,001 of the tests
+// around these.
+TEST_F(IoMemoryPerf, AGenerationChangeWith1001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 1);
+    ASSERT_FALSE(HasFatalFailure());
+    measure_a_change(yaml, tags);
+}
+
+TEST_F(IoMemoryPerf, AGenerationChangeWith2001OutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - 2 * OUTPUTS_PER_CHANNEL, tags);
+    more_outputs(yaml, tags, 2);
+    ASSERT_FALSE(HasFatalFailure());
+    measure_a_change(yaml, tags);
+}
+
+// The same with 4,001 outputs, near the most the simulator's state has lines
+// for: the fail-safe journal holds four records for each (#640, D-399), and
+// each output has its row, its tags and its record.
+TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - MORE_OUTPUTS, tags);
+    more_outputs(yaml, tags);
+    ASSERT_FALSE(HasFatalFailure());
+    measure_a_change(yaml, tags);
+}
+// Compiled only where scada-io-memory-perf-test runs it (outside the
+// sanitizer builds), so that every test case of this executable runs in
+// one CTest test (D-413).
+#endif  // SCADA_IT_MEMORY_PERF
 
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread
@@ -4853,13 +5405,27 @@ CycleCalls cycle_calls(std::span<const long> calls) {
     return counted;
 }
 
+// `writes` from `low` to `high`, both included.
+::testing::AssertionResult writes_within(std::size_t writes, std::size_t low,
+                                         std::size_t high) {
+    if (writes >= low && writes <= high) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << writes << " writes, not " << low
+           << (high > low ? " to " + std::to_string(high) : std::string());
+}
+
 // One generation's scan thread: between its first and its last sleep only
 // the calls of 13.3, with a futex wake between any two sleeps; and, where
 // `answered` requests were answered one after the other, one `write` for
 // each, its cycle's one wake of the command thread: no more, so a cycle
-// without an outcome made none (13.3).
+// without an outcome made none (13.3). With `answered_up_to` above
+// `answered`, from `answered` to that many: answers the thread may have
+// given before its first sleep, outside the cycles counted (#658).
 void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
-                                   std::size_t answered = 0) {
+                                   std::size_t answered = 0,
+                                   std::size_t answered_up_to = 0) {
     const auto first =
         std::find(calls.begin(), calls.end(), SYS_clock_nanosleep);
     const auto last =
@@ -4873,7 +5439,8 @@ void expect_only_the_calls_of_13_3(const std::vector<long>& calls,
     EXPECT_EQ(counted.sleeps_unwoken, 0U)
         << "sleeps with no wake before them, of " << sleeps;
     EXPECT_GE(counted.wakes + 1, sleeps);
-    EXPECT_EQ(counted.writes, answered);
+    EXPECT_TRUE(writes_within(counted.writes, answered,
+                              std::max(answered, answered_up_to)));
     // The floor rests on the levels the test sets, not on the time the run
     // took: it sets each one only after it has read the one before, so
     // LEVEL_CHANGES + 1 cycles read a different level each, with a sleep
@@ -5040,8 +5607,15 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
         traced_threads(driver().out());
     ASSERT_EQ(threads.size(), 1U) << driver().err();
     std::cout << "io.scan: outputs written while traced: " << WRITES << "\n";
-    // One more: the READ_NOW that showed the channel open.
-    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1);
+    // And the READ_NOWs that waited for the channel to open, the last of them
+    // the one that showed it open: each was answered by the scan thread, a
+    // rejection of a device still CONNECTING too (check 11; #658). The OK
+    // one comes after the open, so within the cycles counted; a rejection
+    // may come in the thread's first cycle, before its first sleep, which is
+    // not counted.
+    std::cout << "io.scan: READ_NOWs until open: " << read_nows_to_open << "\n";
+    expect_only_the_calls_of_13_3(threads.front(), WRITES + 1,
+                                  WRITES + read_nows_to_open);
 }
 #endif
 
@@ -5643,20 +6217,272 @@ TEST_F(IoGpioBoard, AnAutoChipOffThePlatformBusRunsOnAHelper) {
     const std::string bound =
         "CALL_BOUND_NS=\"" +
         std::to_string(io::GPIO_OFF_PLATFORM_CALL_BOUND_NS) + "\"";
+    const std::string bus = "BUS=\"" + board_bus() + "\"";
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                   R"(PLACEMENT="helper")", R"(WHY="auto_off_platform")",
+                   bound, bus}));
     EXPECT_TRUE(
-        has_record(driver().err(),
-                   {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-                    R"(PLACEMENT="helper")", R"(WHY="auto_off_platform")",
-                    bound, "BUS=\"" + board_bus() + "\""}))
-        << driver().err();
-    EXPECT_TRUE(
-        has_record(driver().err(), {R"(MESSAGE_ID="io-helper-started")",
-                                    R"(CHANNEL="c1")", R"(THREAD="io.h0")"}))
-        << driver().err();
+        logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
+                               R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
     EXPECT_TRUE(has_thread_named(driver().pid(), "io.h0"));
     EXPECT_TRUE(stops());
 }
 #endif  // SCADA_IT_GPIO_SIM
+
+// scada-io against the kernel's IIO dummy driver (#107 slice 107-h2, D-403):
+// a device of iio_dummy, made through configfs for each test. Its own CTest
+// test, labelled `root` and `board`: where iio_dummy or configfs is missing,
+// or not root, the program ends with status 77 before any test runs
+// (D-294), and is reported as not run; with SCADA_REQUIRE_IIO_DUMMY=1 (the
+// pipeline, which loads the module, D-403) that fails instead. It never
+// loads a module or mounts anything. The dummy's inputs are fixed values
+// the driver sets, so a value is checked against the device's own `_raw`.
+// Whether `text` is one decimal integer and nothing else, into `integer`.
+bool from_chars_whole(const std::string& text, std::int64_t& integer) {
+    const std::span<const char> chars(text);
+    const char* const end = std::to_address(chars.end());
+    const std::from_chars_result read =
+        std::from_chars(chars.data(), end, integer);
+    return read.ec == std::errc{} && read.ptr == end;
+}
+
+class IoIioDummy : public ScanProcess {
+protected:
+    IoIioDummy() {
+        driver_command = "SCADA_IO_COMMAND";
+        driver_heartbeat_ms = false;
+    }
+
+    static void SetUpTestSuite() {
+        utsname about{};
+        if (::uname(&about) == 0) {
+            std::cout << "iio_dummy test kernel: " << std::data(about.release)
+                      << " " << std::data(about.machine) << "\n";
+        }
+        const std::string why = IioDummy::unavailable();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no thread runs yet
+        const char* const required = std::getenv("SCADA_REQUIRE_IIO_DUMMY");
+        if (required != nullptr && std::string_view(required) == "1") {
+            if (!why.empty()) {
+                ADD_FAILURE() << why << " (SCADA_REQUIRE_IIO_DUMMY=1)";
+            }
+            return;
+        }
+        skip_program_if(!why.empty(), why);
+    }
+
+    void SetUp() override {
+        ScanProcess::SetUp();
+        set_runtime_dir(temp_dir() / "run");
+        ASSERT_TRUE(fs::create_directory(runtime_dir()));
+        std::string why;
+        std::optional<IioDummy> made = IioDummy::create(why);
+        if (!made.has_value()) {
+            FAIL() << why;
+        }
+        dummy_.emplace(std::move(*made));
+    }
+
+    void TearDown() override {
+        ScanProcess::TearDown();
+        // A device left behind fails the test (D-403): its directory stays
+        // in configfs.
+        if (dummy_.has_value()) {
+            EXPECT_TRUE(dummy_->remove()) << "the iio_dummy device was left";
+        }
+        dummy_.reset();
+    }
+
+    // The device; only after a SetUp that made it.
+    [[nodiscard]] IioDummy& dummy() {
+        if (!dummy_.has_value()) {
+            std::abort();
+        }
+        return *dummy_;
+    }
+
+    // scada-io on channel c1 of the dummy device, with `points` of device
+    // d1, each a FLOAT64 tag named in `tags`, against scada-tagd.
+    bool start_io(const std::vector<std::string>& tags,
+                  std::string_view points) {
+        std::vector<std::pair<std::string, std::string>> typed;
+        typed.reserve(tags.size());
+        for (const std::string& tag : tags) {
+            typed.emplace_back("d1." + tag, "float64");
+        }
+        start_tagd({ChannelTags{.name = "c1",
+                                .tags = {},
+                                .owner = "io.scan",
+                                .typed_tags = std::move(typed)}});
+        const std::string yaml =
+            "channels:\n"
+            "  - protocol: io\n"
+            "    file: drivers/io/c1.yaml\n"
+            "    channel: { name: c1, backend: iio, device: " +
+            dummy().name() +
+            ", reconnect: { min: 1s, max: 2s } }\n"
+            "    devices:\n"
+            "      - name: d1\n"
+            "        points:\n" +
+            std::string(points);
+        add_active(1, ID_A, yaml);
+        if (HasFatalFailure() || !launch()) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    // `tag` reads, GOOD, the value of the dummy's `channel`, as the device
+    // gives it now.
+    ::testing::AssertionResult reads_raw(const std::string& tag,
+                                         std::string_view channel) {
+        const std::optional<std::string> text = dummy().raw(channel);
+        std::int64_t integer = 0;
+        const bool parsed =
+            text.has_value() && from_chars_whole(*text, integer);
+        if (!parsed) {
+            return ::testing::AssertionFailure()
+                   << "the dummy gives no integer for " << channel << "_raw";
+        }
+        const auto want = static_cast<double>(integer);
+        return reads_so(tag, good_so([want](std::uint64_t value) {
+                            return std::bit_cast<double>(value) == want;
+                        }));
+    }
+
+    // SIGTERM ends scada-io with exit 0.
+    ::testing::AssertionResult stops() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The record of the channel's failed open, with `reason` in it.
+    ::testing::AssertionResult not_opened(const std::string& reason) {
+        if (driver().wait_for_error(
+                [&reason](std::string_view err) {
+                    return has_record(err,
+                                      {"io-iio-channel-not-opened", reason});
+                },
+                WAIT_LIMIT)) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << "no io-iio-channel-not-opened with " << reason << ": "
+               << driver().err();
+    }
+
+private:
+    std::optional<IioDummy> dummy_;
+};
+
+// A FLOAT64 input point `name` on IIO channel `channel`.
+std::string iio_input(std::string_view name, std::string_view channel) {
+    return "          - { name: " + std::string(name) +
+           ", value_type: float64, address: { channel: " +
+           std::string(channel) + " } }\n";
+}
+
+// A single-ended and a differential channel of the dummy reach their tags
+// GOOD, each the integer its `_raw` gives, through a helper thread with the
+// backend's fixed bound of 1 s (DI 13.1; D-403).
+TEST_F(IoIioDummy, TheInputsOfADummyDeviceReachTheirTags) {
+    ASSERT_TRUE(start_io({"single", "difference"},
+                         iio_input("single", "in_voltage0") +
+                             iio_input("difference", "in_voltage1-voltage2")));
+    EXPECT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    EXPECT_TRUE(reads_raw("d1.difference", "in_voltage1-voltage2"));
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+                   R"(PLACEMENT="helper")", R"(WHY="iio")",
+                   R"(CALL_BOUND_NS="1000000000")"}));
+    EXPECT_TRUE(stops());
+}
+
+// An analog input's clamp on the dummy (CS B.2; DI 5.1 step 4, D-412): an
+// upper bound 1 below the integer its `_raw` gives is the tag's value,
+// UNCERTAIN with OUT_OF_RANGE.
+TEST_F(IoIioDummy, AClampBelowTheDummysValueReadsTheBound) {
+    std::int64_t raw = 0;
+    const std::optional<std::string> text = dummy().raw("in_voltage0");
+    ASSERT_TRUE(text.has_value() && from_chars_whole(*text, raw))
+        << "the dummy gives no integer for in_voltage0_raw";
+    const std::int64_t high = raw - 1;
+    constexpr std::int64_t SPAN = 10;
+    ASSERT_TRUE(
+        start_io({"single"},
+                 "          - { name: single, value_type: float64, address: "
+                 "{ channel: in_voltage0, clamp: [" +
+                     std::to_string(high - SPAN) + ", " + std::to_string(high) +
+                     "] } }\n"));
+    const auto bound = static_cast<double>(high);
+    EXPECT_TRUE(reads_so("d1.single", [bound](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN &&
+               (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0 &&
+               std::bit_cast<double>(value.value) == bound;
+    }));
+    EXPECT_TRUE(stops());
+}
+
+// A device not on the unit at the start: the channel is ABSENT, with its
+// record, and is opened and read when the device appears, without a
+// restart (DI 13.5: an ABSENT open is retried at the maximum back-off).
+TEST_F(IoIioDummy, ADeviceThatAppearsLaterIsFoundWithoutARestart) {
+    ASSERT_TRUE(dummy().unplug());
+    ASSERT_TRUE(start_io({"single"}, iio_input("single", "in_voltage0")));
+    // The record's REASON escapes the quotes around the name (11.3).
+    ASSERT_TRUE(
+        not_opened(R"(no IIO device named \")" + dummy().name() + R"(\")"));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    ASSERT_TRUE(dummy().plug());
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open")"));
+    EXPECT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    EXPECT_TRUE(stops());
+}
+
+// A channel the device does not have is ABSENT, naming its point.
+TEST_F(IoIioDummy, AChannelNotOnTheDeviceIsAbsent) {
+    ASSERT_TRUE(start_io({"missing"}, iio_input("missing", "in_voltage9")));
+    EXPECT_TRUE(not_opened("no channel in_voltage9 on the IIO device"));
+    EXPECT_TRUE(has_record(
+        driver().err(), {"io-iio-channel-not-opened", R"(POINTS="missing")"}))
+        << driver().err();
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="absent")"));
+    EXPECT_TRUE(stops());
+}
+
+// A channel the device gives only processed (`in_steps_input`) is FAILED,
+// as the SCADA reviewer ruled (Q2 of the 107-h1 plan, D-403).
+TEST_F(IoIioDummy, AProcessedOnlyChannelIsFailed) {
+    ASSERT_TRUE(start_io({"steps"}, iio_input("steps", "in_steps")));
+    EXPECT_TRUE(not_opened(
+        "channel in_steps has no `_raw` (only `_input`); not supported"));
+    EXPECT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="failed")"));
+    EXPECT_TRUE(stops());
+}
+
+// The device removed under the running backend: the held descriptors answer
+// ENODEV, and the points go BAD within the wait, with scada-io neither
+// crashing nor wedged, so it stops cleanly. What follows (the channel ended,
+// ABSENT, and read again when the device is back, as IoGpioSim's unplug
+// test has it) is 107-f2's: on a helper GONE is a failed call until then
+// (DI 13.5), so this test asserts only what holds either way, and 107-f2
+// extends it (D-403).
+TEST_F(IoIioDummy, ADeviceRemovedMakesItsPointsBadAndTheProcessStops) {
+    ASSERT_TRUE(start_io({"single"}, iio_input("single", "in_voltage0")));
+    ASSERT_TRUE(reads_raw("d1.single", "in_voltage0"));
+    ASSERT_TRUE(dummy().unplug());
+    EXPECT_TRUE(reads_so("d1.single", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD;
+    }));
+    EXPECT_TRUE(stops());
+}
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 

@@ -202,6 +202,20 @@ with status 77 and is reported as not run, with the reason;
 `SCADA_REQUIRE_OFF_PLATFORM_GPIO=1` at configure makes that a failure. It
 prints the kernel and the chip's device path.
 
+`scada-io-iio-dummy-root-test` has the same labels and runs `scada-io`'s
+`iio` backend against a device of the kernel's IIO dummy driver, which it
+makes in `/sys/kernel/config/iio/devices/dummy` and removes afterwards,
+also when it is killed (decision D-403). It needs the `iio_dummy` module
+(which pulls in `industrialio`, `industrialio-sw-device` and
+`industrialio-configfs`) and configfs mounted; without them it ends with
+status 77 and is reported as not run. The dummy's inputs are fixed values,
+so each value is checked against the device's own `_raw`. It holds the
+CTest resource lock `iio-dummy`. On a machine of your own: `sudo modprobe
+iio_dummy`, then `sudo ctest --preset root -R iio-dummy`. The pipeline
+loads the module on its GitHub-hosted runners only and configures with
+`SCADA_REQUIRE_IIO_DUMMY=1` (the owner's approval on #107, D-403); a
+self-hosted runner must not load it.
+
 ### Performance gate
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A

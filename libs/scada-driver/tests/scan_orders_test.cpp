@@ -57,9 +57,11 @@ constexpr std::size_t CAPACITY = 4;
 // (wo, line 6).
 constexpr std::uint32_t LAMP = 1;
 constexpr std::uint32_t VALVE = 2;
+// d2's `fan`.
+constexpr std::uint32_t FAN = 1;
 
 // d1: input `button` (line 3), rw output `lamp` (line 5), wo output `valve`
-// (line 6); d2: input `sensor` (line 7).
+// (line 6); d2: input `sensor` (line 7), rw output `fan` (line 8).
 std::string tree() {
     return one_device(
                "          - { name: button, address: { line: 3, direction: "
@@ -74,11 +76,15 @@ std::string tree() {
            "        points:\n"
            "          - { name: sensor, address: { line: 7, direction: input "
            "} }\n"
+           "          - { name: fan, access: rw, storage: volatile, address: "
+           "{ line: 8, direction: output, at_start: hold } }\n"
            "outputs:\n"
            "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
            "target: d1.lamp, no_feedback: true }\n"
            "  - { name: valve_cmd, area: a, safe_state: off, kind: single, "
-           "target: d1.valve, no_feedback: true }\n";
+           "target: d1.valve, no_feedback: true }\n"
+           "  - { name: fan_cmd, area: a, safe_state: off, kind: single, "
+           "target: d2.fan, no_feedback: true }\n";
 }
 
 void expect_answer(const detail::Outcome& outcome, std::uint8_t status,
@@ -367,6 +373,35 @@ TEST_F(ScanOrdersTest, AFailedWriteOutputsAnswersEveryOrderNotWritten) {
     EXPECT_FALSE(lines().lines[5].level);
 }
 
+// A failed call whose lines have results of their own (D-411): the order
+// that moved its line is answered OK and shown, the one whose line is not
+// known NO_RESPONSE, never "nothing sent"; the device is DEMOTED all the
+// same (D-344), with one error (11.1).
+TEST_F(ScanOrdersTest, AFailedCallKeepsTheResultOfEachLine) {
+    lines().failed_at_write = 1;
+    Order lamp = order(LAMP, OrderList::ON);
+    Order valve = order(VALVE, OrderList::ON);
+    admit(lamp);
+    admit(valve);
+    engine().scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 2U);
+    EXPECT_EQ(taken.at(0).status, SCADA_RESULT_OK);
+    EXPECT_EQ(taken.at(1).status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(taken.at(1).reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(taken.at(0).sent && taken.at(1).sent);
+    EXPECT_EQ(tags().point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags().point(0, VALVE).quality, tag::Quality::BAD);
+    EXPECT_EQ(link().device(0).state(), DeviceStatus::DEMOTED);
+    EXPECT_EQ(engine().counts(0).write_failures, 1U);
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    const DeviceCounts& counts = local->devices.at(0).counts;
+    EXPECT_EQ(counts.errors, 1U);
+    EXPECT_EQ(counts.last_status, static_cast<std::int64_t>(HalStatus::FAILED));
+}
+
 // 8.10: written, not confirmed.
 TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
     Order valve_on = order(VALVE, OrderList::ON);
@@ -608,6 +643,32 @@ TEST_F(ScanOrdersTest, AFailedWriteDemotesTheDeviceUntilTenOkReads) {
     EXPECT_EQ(link().device(0).state(), DeviceStatus::RUNNING);
     EXPECT_EQ(outcome_of_one(order(LAMP, OrderList::ON)).status,
               SCADA_RESULT_OK);
+}
+
+// One line whose level is not known makes the call FAILED, and a FAILED call
+// demotes every device of the channel (D-344): the other device's orders are
+// refused too, until ten OK reads (D-411, the SCADA review of PR 662).
+TEST_F(ScanOrdersTest, OneUnknownLineRefusesTheOrdersOfTheOtherDevice) {
+    const auto fan_on = [this] {
+        Order made = order(LAMP, OrderList::ON);
+        made.device = 1;
+        made.point = FAN;
+        made.output = 0;  // d2's only output
+        made.epoch = link().device(1).epoch();
+        return made;
+    };
+    lines().failed_at_write = 0;
+    EXPECT_EQ(outcome_of_one(order(LAMP, OrderList::ON)).status,
+              SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(link().device(1).state(), DeviceStatus::DEMOTED);
+    expect_answer(outcome_of_one(fan_on()), SCADA_RESULT_REJECTED,
+                  Reason::DEVICE_UNAVAILABLE);
+    EXPECT_FALSE(lines().lines[8].level);
+    for (std::uint32_t read = 2; read < detail::RECOVERY_CYCLES; ++read) {
+        engine().scan();
+    }
+    EXPECT_EQ(outcome_of_one(fan_on()).status, SCADA_RESULT_OK);
+    EXPECT_TRUE(lines().lines[8].level);
 }
 
 // The refusal is posted after the device's state: whoever sees the answer

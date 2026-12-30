@@ -35,6 +35,28 @@ const TestHalPoint* binding(const CompiledConfig& config, std::size_t point) {
         config.channels.at(0).devices.at(0).points.at(point).protocol.get());
 }
 
+// The one predicate for the outputs served (D-411): each condition false in
+// turn.
+TEST(HalCompile, OutputsAreServedOnARunChannelsEnabledDevicesOnly) {
+    TestLines lines;
+    const TestHal hal(lines);
+    HalCompiled compiled = compile_with(hal, io_tree("safe"));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    CompiledChannel& channel = compiled.config.channels.at(0);
+    EXPECT_TRUE(serves_outputs(channel));
+    channel.enabled = false;
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.enabled = true;
+    channel.not_run = "not in this build";
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.not_run.clear();
+    channel.devices.at(0).enabled = false;
+    EXPECT_FALSE(serves_outputs(channel));
+    channel.devices.at(0).enabled = true;
+    channel.devices.at(0).outputs.clear();
+    EXPECT_FALSE(serves_outputs(channel));
+}
+
 TEST(HalCompile, TheLineBindingAndAtStartAreCompiled) {
     TestLines lines;
     const TestHal hal(lines);
@@ -323,6 +345,19 @@ TEST_F(TestHalChannelTest, FailuresAreScripted) {
         HalWrite{.point = 0, .value = raw_bool(true)}};
     (void)hal().write_outputs(channel(), *state(), to_input, results);
     EXPECT_EQ(results[0], HalWriteResult::NOT_WRITTEN);
+}
+
+// An output that is not requested (13.4; D-411) is opened at no level,
+// whatever its safe value and the open's kind.
+TEST(OpensAtSafe, NeverForAnOutputNotRequested) {
+    CompiledOutput output;
+    output.fail_safe.safe = OrderChoice{};
+    for (const OpenKind kind : {OpenKind::START, OpenKind::REOPEN}) {
+        output.fail_safe.at_start = AtStart::SAFE;
+        EXPECT_TRUE(opens_at_safe(output, kind));
+        output.fail_safe.at_start = AtStart::NOT_REQUESTED;
+        EXPECT_FALSE(opens_at_safe(output, kind));
+    }
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

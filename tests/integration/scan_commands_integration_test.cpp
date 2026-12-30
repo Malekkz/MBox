@@ -919,6 +919,29 @@ TEST_F(ScanCommands, AGoneOutputIsSafeAgainAfterTheReopen) {
     EXPECT_FALSE(level());
 }
 
+// The same in normal control (#640, D-399): the output is on, its device
+// goes and comes back, and the reopen puts it at its safe value. One record
+// says so for each reopen, with no condition and no change of state.
+TEST_F(ScanCommands, AReopenInNormalControlIsLoggedForEachOutput) {
+    Wiring wiring;
+    wiring.reconnect_ns = RECONNECT_NS;
+    ASSERT_TRUE(runs(wiring));
+    post(request(SCADA_OP_DIRECT, true));
+    ASSERT_TRUE(answers_ok());
+    const std::vector<std::string> record{
+        "MESSAGE_ID=io-failsafe", "OUTPUT=lamp_cmd", "EVENT=reopen",
+        "CONDITION=none",         "FROM=none",       "TO=none"};
+    ASSERT_TRUE(gone_and_back());
+    main_thread_looks(0);
+    EXPECT_EQ(records_with(record), 1U);
+    ASSERT_TRUE(gone_and_back());
+    main_thread_looks(0);
+    EXPECT_EQ(records_with(record), 2U);
+    EXPECT_EQ(fail_safe(), NONE);
+    EXPECT_EQ(safe_writes(), 0U);
+    EXPECT_FALSE(level());
+}
+
 // An output with no safe value is reopened as it was (the committee on
 // #525, Q2): one WARNING `io-output-level-uncertain` for it; a second
 // reopen within the limit's 10 s is held for its summary.
@@ -933,7 +956,7 @@ TEST_F(ScanCommands, AnOutputReopenedAsItWasIsLoggedUncertain) {
     ASSERT_TRUE(gone_and_back());
     main_thread_looks(0);
     EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
-                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+                        "OUTPUT=lamp_cmd", "LEVEL=high", "EPISODES=1"}));
     EXPECT_EQ(records_with({"MESSAGE_ID=io-output-level-uncertain"}), 1U);
     EXPECT_EQ(writes(), 1U);  // the DIRECT's: nothing written again
 }
@@ -949,7 +972,7 @@ TEST_F(ScanCommands, AChannelMarkedAReopenIsLoggedUncertain) {
     ASSERT_TRUE(runs(wiring));
     main_thread_looks(0);
     EXPECT_TRUE(logged({"MESSAGE_ID=io-output-level-uncertain",
-                        "OUTPUT=lamp_cmd", "EPISODES=1"}));
+                        "OUTPUT=lamp_cmd", "LEVEL=low", "EPISODES=1"}));
     EXPECT_EQ(writes(), 0U);
 }
 
