@@ -5102,10 +5102,13 @@ Status Driver::Impl::build_command_reload() noexcept {
                 const CompiledDevice& owner = compiled.devices[device];
                 for (std::uint32_t point = 0; point < owner.points.size();
                      ++point) {
-                    add_reload_target(owner,
-                                      detail::TargetRef{.channel = channel,
-                                                        .device = device,
-                                                        .point = point});
+                    // Local I/O's targets are scanned, as at the start:
+                    // an input is read by the next cycle (13.2).
+                    add_reload_target(
+                        owner, detail::TargetRef{.channel = channel,
+                                                 .device = device,
+                                                 .point = point,
+                                                 .scanned = scan_ != nullptr});
                 }
             }
         }
