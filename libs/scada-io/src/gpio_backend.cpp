@@ -983,17 +983,39 @@ SCADA_RT HalWriteResult failed_write(int error) noexcept {
                : HalWriteResult::UNKNOWN;
 }
 
+// A channel that needs a helper thread, refused with `why`. One that serves
+// outputs is refused for them (D-411), whatever a step has marked
+// NOT_REQUESTED: a helper serves no output, for want of the rules for a write
+// in flight and at the stop (D-355, D-359).
+GpioOpened needs_helper(const CompiledChannel& channel, std::string why,
+                        std::string_view why_outputs) {
+    if (!driver::serves_outputs(channel)) {
+        return failed(std::move(why));
+    }
+    GpioOpened out = failed(std::string(why_outputs));
+    const auto device =
+        std::find_if(channel.devices.begin(), channel.devices.end(),
+                     [](const driver::CompiledDevice& each) {
+                         return each.enabled && !each.outputs.empty();
+                     });
+    out.unserved_output = device->outputs.front().name;
+    return out;
+}
+
 // What the channel's binding and the kernel allow, before any chip is
 // opened.
 GpioOpened check_channel(const gpio::Kernel& kernel,
+                         const CompiledChannel& channel,
                          const ChannelBinding* binding) {
     if (binding == nullptr || binding->backend != Backend::GPIO) {
         return failed("not a gpio channel");
     }
     if (binding->scan == Scan::HELPER) {
-        return failed(
+        return needs_helper(
+            channel,
             "scan: helper needs a helper thread, not in this build yet (DI "
-            "13.1)");
+            "13.1)",
+            "scan: helper: a helper thread serves no outputs");
     }
     if (binding->chip.size() >= MAX_NAME) {
         return failed("the chip label has more than " +
@@ -1017,7 +1039,7 @@ GpioOpened find_lines(const gpio::Kernel& kernel,
                       const CompiledChannel& channel, driver::OpenKind kind,
                       Descriptor& chip, WantedLines& wanted) {
     const ChannelBinding* binding = channel_binding(channel);
-    if (GpioOpened checked = check_channel(kernel, binding);
+    if (GpioOpened checked = check_channel(kernel, channel, binding);
         checked.status != HalStatus::OK) {
         return checked;
     }
@@ -1029,9 +1051,12 @@ GpioOpened find_lines(const gpio::Kernel& kernel,
     }
     if (binding->scan == Scan::AUTO &&
         kernel.placement(name) != gpio::Placement::PLATFORM) {
-        return failed(name +
-                      " is not memory-mapped, or its bus is unknown: it "
-                      "needs a helper thread (DI 13.1)");
+        return needs_helper(channel,
+                            name +
+                                " is not memory-mapped, or its bus is unknown: "
+                                "it needs a helper thread (DI 13.1)",
+                            "channel not served on this unit: its chip needs a "
+                            "helper");
     }
     ChipLines lines{.kernel = &kernel,
                     .chip = chip.get(),

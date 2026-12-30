@@ -15,12 +15,8 @@
 #include "scada/io/io_hal.h"
 #include "scada/test/skip.h"
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <linux/gpio.h>
-#include <poll.h>
-#include <sys/ioctl.h>
-#include <unistd.h>
 
 #include <array>
 #include <cstdint>
@@ -42,6 +38,7 @@ using driver::HalWriteResult;
 using driver::OpenKind;
 using scada::test::GpioSim;
 using scada::test::GpioSimBank;
+using scada::test::LineWatch;
 
 constexpr unsigned LAMP = 1;  // the line of the output, point 0
 
@@ -223,57 +220,6 @@ TEST_F(IoGpioSimHal, AnUnpluggedChipIsGoneAndReopensAtTheSafeState) {
     ASSERT_EQ(open(OpenKind::REOPEN), HalStatus::OK);
     EXPECT_EQ(sim().level(0, LAMP), false);
 }
-
-// The kernel's own record of what is done to a line, through a chip opened
-// for it alone: each request, release and reconfiguration, by whomever.
-class LineWatch {
-public:
-    LineWatch(const std::string& device, std::uint32_t offset)
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the system call has no other form
-        : chip_(::open(device.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)) {
-        gpio_v2_line_info info{};
-        info.offset = offset;
-        const int answer =
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): the system call has no other form
-            ::ioctl(chip_, GPIO_V2_GET_LINEINFO_WATCH_IOCTL, &info);
-        watching_ = answer == 0;
-    }
-    ~LineWatch() { (void)::close(chip_); }
-    LineWatch(const LineWatch&) = delete;
-    LineWatch& operator=(const LineWatch&) = delete;
-    LineWatch(LineWatch&&) = delete;
-    LineWatch& operator=(LineWatch&&) = delete;
-
-    [[nodiscard]] bool watching() const { return watching_; }
-    // What was done, by the kernel's event type, in order, to the release
-    // numbered `releases`, or less when nothing more comes within 5 s. Since
-    // Linux 6.13 the kernel notes a change a little after it, in the order
-    // of the changes.
-    [[nodiscard]] std::vector<std::uint32_t> wait(int releases) const {
-        constexpr int WAIT_MS = 5000;
-        std::vector<std::uint32_t> out;
-        pollfd ready{.fd = chip_, .events = POLLIN, .revents = 0};
-        while (releases > 0 && ::poll(&ready, 1, WAIT_MS) == 1) {
-            gpio_v2_line_info_changed change{};
-            if (::read(chip_, &change, sizeof change) <= 0) {
-                break;
-            }
-            out.push_back(change.event_type);
-            releases -=
-                change.event_type == GPIO_V2_LINE_CHANGED_RELEASED ? 1 : 0;
-        }
-        return out;
-    }
-    // Whether nothing was noted so far.
-    [[nodiscard]] bool nothing() const {
-        pollfd ready{.fd = chip_, .events = POLLIN, .revents = 0};
-        return ::poll(&ready, 1, 0) == 0;
-    }
-
-private:
-    int chip_;
-    bool watching_ = false;
-};
 
 // A channel on the chip `label` whose outputs, each `at_start: hold` with no
 // feedback, are the lines `lines`.
