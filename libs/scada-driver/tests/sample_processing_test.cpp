@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -2063,6 +2064,57 @@ TEST(SampleProcessing, AResetOrABadSampleSeedsTheFilterAgain) {
         failed.feed(RawSample{.outcome = Outcome::COMM_FAIL}, 2 * SECOND);
     EXPECT_EQ(bad.tag.quality, Quality::BAD);
     EXPECT_EQ(analog(failed, 100, 3 * SECOND).tag.value.f, 100.0);
+}
+
+// A held value that turns BAD past `max_age` (5 s) unseeds the filter
+// (D-412), whether by the next answer or by the boundary check: after an
+// outage that long, the next valid sample is the filter's value, not
+// 0 + 100 * 7 / 10.
+TEST(SampleProcessing, AHeldValueTurnedBadUnseedsTheFilter) {
+    const RawSample invalid{.outcome = Outcome::DEVICE_INVALID,
+                            .mark = {.quality = Quality::UNCERTAIN}};
+    Point answered(analog_rules());
+    (void)analog(answered, 0, SECOND);
+    EXPECT_EQ(answered.feed(invalid, 2 * SECOND).tag.quality,
+              Quality::UNCERTAIN);
+    EXPECT_EQ(answered.feed(invalid, 7 * SECOND).tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(answered, 100, 8 * SECOND).tag.value.f, 100.0);
+
+    Point checked(analog_rules());
+    (void)analog(checked, 0, SECOND);
+    (void)checked.feed(invalid, 2 * SECOND);
+    ProcessedSample out;
+    ASSERT_TRUE(checked.stale(7 * SECOND, out));
+    EXPECT_EQ(out.tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(checked, 100, 8 * SECOND).tag.value.f, 100.0);
+}
+
+// A point withheld (`withhold_point`) is BAD and unseeds the filter
+// (D-412): the next valid sample is its own value, not 0 + 100 / 4.
+TEST(SampleProcessing, AWithheldPointUnseedsTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    EXPECT_EQ(
+        point.withhold(flags({QualityFlag::COMM_FAIL}), SECOND).tag.quality,
+        Quality::BAD);
+    EXPECT_EQ(analog(point, 100, 2 * SECOND).tag.value.f, 100.0);
+}
+
+// The filter's output is bounded again after the filter (D-412): with a
+// coefficient that rounds to exactly 1 (τ = 1 ns, dt = 2^54 ns), y' = -1
+// and the clamped x = 0.75 * 2^-52, x - y' rounds up to 1 + 2^-52, so the
+// output before the bound is 2^-52, one step above `max`. The tag is
+// `max`. The golden vectors cannot reach it: one second apart, dt / (τ +
+// dt) stays below 1 for every τ of at least 1 ns.
+TEST(SampleProcessing, TheFilterOutputIsBoundedAgainstRounding) {
+    const double max = 0.75 * std::ldexp(1.0, -52);
+    Point point(analog_rules(
+        AnalogRule{.filter_ns = 1, .clamp = true, .min = -1, .max = max}));
+    EXPECT_EQ(analog(point, -1, 0).tag.value.f, -1.0);
+    const ProcessedSample out =
+        analog(point, 1, std::int64_t{1} << 54);  // clamped to `max`
+    EXPECT_EQ(out.tag.value.f, max);
+    EXPECT_EQ(out.tag.quality, Quality::UNCERTAIN);
 }
 
 // A DEVICE_INVALID answer holds the last valid value (D-131): it neither

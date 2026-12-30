@@ -617,6 +617,49 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
         << driver().err();
 }
 
+// b2h. The same on a helper thread (13.1, 13.5; D-406): the helper's read
+// answers GONE, the helper lets the state go before its answer, the scan
+// ends the channel and hands it back, and the reopened state is handed to
+// the same helper. Nothing is called on a state after its close.
+TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--gone-after-reads", "20",
+                              "--absent-reopens", "1", "--helper"}));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"));
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_BAD &&
+               (value.quality_flags & SCADA_FLAG_COMM_FAIL) == 0;
+    }));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 1));  // CONNECTING
+    EXPECT_TRUE(reads("sys.drv.c1.state", 0));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
+    EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
+    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, 2U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(counts.attempts, 3U);
+    // One helper, started once, served both opens.
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-helper-started")"), 1U)
+        << driver().err();
+}
+
+// b2r. The tests' assumption of realtime (D-410): scada-drv-scan-test's
+// --assume-realtime reaches the scan, which logs it once at its start, and
+// the run is otherwise a plain one. Its thresholds are the unit tests'.
+TEST_F(ScanProcess, TheTestsRealtimeAssumptionIsLoggedOnce) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--assume-realtime"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-realtime-assumed")"))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-realtime-assumed")"),
+              1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
@@ -3793,7 +3836,8 @@ protected:
 
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
-    // BAD with NOT_INIT and logged uncertain once. The rows of a new
+    // at the level found, high (D-411), and logged uncertain once with it.
+    // The rows of a new
     // generation have no condition, and the lamp has its one `reopen` record
     // all the same, since the open set its level (#640, D-399).
     void expect_taken_over_as_a_reopen() {
@@ -3801,7 +3845,8 @@ protected:
         ASSERT_TRUE(logs(driver(), REOPEN)) << driver().err();
         const std::string& err = driver().err();
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
-        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
+        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN, R"(LEVEL="high")"}))
+            << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
         expect_one_reopen_record(err);
         expect_targets_after_a_reopen();
@@ -3816,11 +3861,13 @@ protected:
             << err;
     }
 
-    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    // The horn at the level found, UNCERTAIN; the lamp its safe value, not
+    // BAD.
     void expect_targets_after_a_reopen() {
         EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_BAD &&
-                   (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+            return value.quality == SCADA_QUALITY_UNCERTAIN &&
+                   value.quality_flags == SCADA_FLAG_LOCAL_TIME &&
+                   value.value == 1;
         }));
         EXPECT_TRUE(reads_so("d1.lamp", [](const scada_value& value) {
             return value.quality != SCADA_QUALITY_BAD && value.value == 1;
@@ -4745,6 +4792,7 @@ TEST_F(IoOutputHeldChange, ALoadShortOfLockedMemoryLeavesTheKeptOutputSafe) {
 }
 #endif
 
+#ifdef SCADA_IT_MEMORY_PERF
 // The memory of scada-io across a generation change at the size limit of
 // B.5 (CF-667; D-355): the old configuration is held beside the new one while
 // an output's line is held, amending D-213. Measured only: printed for
@@ -5016,6 +5064,10 @@ TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
     ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
 }
+// Compiled only where scada-io-memory-perf-test runs it (outside the
+// sanitizer builds), so that every test case of this executable runs in
+// one CTest test (D-413).
+#endif  // SCADA_IT_MEMORY_PERF
 
 #ifdef SCADA_IO_COUNTED
 // k. Conformance test 3's process row (DI 2.5, 15; D-312): the scan thread

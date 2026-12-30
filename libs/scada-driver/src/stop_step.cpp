@@ -178,15 +178,17 @@ struct Planned {
     HalWriteResult last = HalWriteResult::NOT_WRITTEN;
 };
 
-// The writes of `channel`, its skipped outputs logged and counted; every
-// output's at_start set to HOLD for the open.
+// The writes of `channel`, its skipped outputs logged and counted; each
+// output's `at_start` set for the open: HOLD for one to write; NOT_REQUESTED
+// for any other, whose line is not touched, so that an input that a reset
+// left is not made an output (13.4; CS B.4; D-411).
 void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                   StopStepReport& report, StepLog& log) {
     planned.clear();
     std::uint32_t first_point = 0;
     for (CompiledDevice& device : channel.devices) {
         for (CompiledOutput& output : device.outputs) {
-            output.fail_safe.at_start = AtStart::HOLD;
+            output.fail_safe.at_start = AtStart::NOT_REQUESTED;
             if (!device.enabled) {
                 continue;  // its lines are not in the open (D-334)
             }
@@ -206,6 +208,7 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                 log.skipped(output, why);
                 continue;
             }
+            output.fail_safe.at_start = AtStart::HOLD;
             planned.push_back(Planned{
                 .output = &output,
                 .write =

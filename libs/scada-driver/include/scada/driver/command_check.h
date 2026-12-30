@@ -364,6 +364,13 @@ inline constexpr std::int64_t DOUBLE_CLOSED = 2;
             output.off.size == 0);
 }
 
+// The value `output`'s target tag shows with its line at `high` (D-411): the
+// one whose order would set that level. A single's (BOOL) and a double's
+// (INT64); nothing for any other kind, whose orders set no lasting level.
+SCADA_RT [[nodiscard]] std::optional<TagValue> value_at_level(
+    const CompiledPoint& point, const CompiledOutput& output,
+    bool high) noexcept;
+
 [[nodiscard]] OrderChoice order_choice(const CompiledOutput& output,
                                        const TagValue& requested,
                                        const RawValue& converted) noexcept;

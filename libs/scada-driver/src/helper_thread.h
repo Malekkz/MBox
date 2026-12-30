@@ -97,7 +97,9 @@ public:
     // Main thread, outside the cycle: the channel's state, which the helper
     // owns from its next cycle (13.5: one release store, read with acquire).
     // Null: no state; the helper idles. The state must not be taken back
-    // while the thread runs (D-359: only its holder gives it back).
+    // while the thread runs (D-359: only its holder gives it back). After a
+    // call that answered GONE the helper lets it go itself (D-406), before
+    // its answer: the next state comes from a later hand_over.
     void hand_over(HalChannelState* state) noexcept {
         state_.store(state, std::memory_order_release);
     }

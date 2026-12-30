@@ -351,19 +351,13 @@ SCADA_RT void ScanEngine::apply_safe(Channel& channel, HalStatus status,
                                      std::int64_t duration_ns) noexcept {
     channel.counters->safe_writes.fetch_add(channel.safe_writes.size(),
                                             std::memory_order_relaxed);
-    if (duration_ns > SLOW_HAL_CALL_NS) {
-        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    note_call(channel, duration_ns);
     if (status != HalStatus::OK) {
         channel.counters->safe_failures.fetch_add(1, std::memory_order_relaxed);
         channel.hal_ok = false;
-        // As for the orders: a GONE call keeps the results of the writes
-        // before its failing line request (D-351); a helper channel's GONE
-        // is still a failed call (107-f2).
-        if (status != HalStatus::GONE || channel.on_helper) {
-            std::fill(channel.safe_results.begin(), channel.safe_results.end(),
-                      HalWriteResult::NOT_WRITTEN);
-        }
+        // As for the orders: each write keeps the result its line has, of a
+        // failed call too (D-411), and of the writes before a GONE (D-351),
+        // a helper's too (D-406).
     }
     count_writes(channel, status, channel.safe_writes, channel.safe_results,
                  last_sent);
