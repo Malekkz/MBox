@@ -1005,6 +1005,15 @@ private:
     // rebuilt scan took the lines over: the scan opens nothing and its
     // watch does not count (C++'s condition 5).
     [[nodiscard]] bool local_reloading() const noexcept;
+    // At a stop (`finish`), before its end: a local reload still ending its
+    // outputs that go is abandoned, the old engine running on, and the
+    // stop's end writes every output's `on_shutdown`, those already ended
+    // included, under the old record. One past its pause is driven to its
+    // rebuilt engine, by its own bounds, and adopted without the command
+    // thread: the record already names it, and the stop's end runs on it.
+    // The thread that did not get there in time, or null.
+    [[nodiscard]] ChannelThread* settle_local_reload(
+        std::int64_t until) noexcept;
     // C++'s condition 6: the record of the new version failed once its
     // outputs that go had ended. The command thread's side is withdrawn,
     // and the scan is rebuilt on the running configuration: each channel
@@ -3001,6 +3010,14 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     const bool began = !command_ || command_->begin_stop();
     withdraw_command_reload();
     const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
+    // A reload of local channels in progress is settled first, so that the
+    // stop's end below runs on an engine that cycles and writes every
+    // output's `on_shutdown` (the lead: a pause never skips a fail-safe
+    // path).
+    if (ChannelThread* const stuck = settle_local_reload(until);
+        stuck != nullptr) {
+        return overrun(*stuck, end);
+    }
     if (serves_local_outputs()) {
         // D-305: the command thread is joined first, so that no order is
         // admitted any more; then the scan writes each output's
@@ -4723,6 +4740,38 @@ void Driver::Impl::begin_local_reload(std::int64_t now) noexcept {
     reload.kept->correspond(std::move(reload.local_end.handovers));
     reload.step = LiveReload::Step::LOCAL_ENDING;
     reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+}
+
+ChannelThread* Driver::Impl::settle_local_reload(std::int64_t until) noexcept {
+    if (reload_ == nullptr || !scan_) {
+        return nullptr;
+    }
+    if (reload_->step == LiveReload::Step::LOCAL_ENDING) {
+        // The old engine still cycles: its end of the outputs that go gives
+        // way to the stop's, which ends every output.
+        scan_->abandon_end();
+        reload_.reset();
+        return nullptr;
+    }
+    while (local_reloading()) {
+        const std::int64_t now = scada::monotonic_ns();
+        (void)scan_->poll(now, false);
+        if (const std::optional<RunEnd> ended = reload_local(now);
+            ended.has_value() || now >= until) {
+            return workers_.empty() ? nullptr : workers_.front();
+        }
+        if (reload_ == nullptr) {
+            return nullptr;  // rolled back: the old configuration runs
+        }
+        if (ctx_ != nullptr) {
+            (void)beat();
+        }
+        pause_for(std::min(until - now, LOCAL_END_STEP_NS));
+    }
+    if (reload_ != nullptr && reload_->step == LiveReload::Step::HANDING) {
+        finish_reload(scada::monotonic_ns());
+    }
+    return nullptr;
 }
 
 bool Driver::Impl::local_reloading() const noexcept {

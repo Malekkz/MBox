@@ -1324,6 +1324,13 @@ bool ScanRunner::step_end(std::int64_t now) noexcept {
     return !ending_.has_value() || ending_->step(now);
 }
 
+void ScanRunner::abandon_end() noexcept {
+    if (ending_.has_value()) {
+        drain_journal(true);
+        ending_.reset();
+    }
+}
+
 std::size_t ScanRunner::finish_reload_end() noexcept {
     if (!ending_.has_value()) {
         return 0;

@@ -573,6 +573,10 @@ public:
     // may be begun at the next reload. The count of states closed that the
     // scan had not taken over.
     std::size_t finish_reload_end() noexcept;
+    // Main thread, at a stop while a reload's end runs (d2d-2): that end is
+    // dropped, its journal posted, so that `begin_stop` begins the stop's,
+    // which ends every output. Closes nothing.
+    void abandon_end() noexcept;
     // Main thread, while the scan runs: the limit of the generation change
     // passed before it was joined (CS 13.5, G6): every row that does not end
     // goes safe.
