@@ -757,13 +757,14 @@ detail::HelperStart no_thread(
 // this generation however often the rule holds.
 void expect_stayed(const std::vector<std::string>& lines,
                    std::string_view reason) {
-    EXPECT_EQ(
-        count_with(lines, std::string("MESSAGE_ID=io-channel-placement|"
-                                      "CHANNEL=c1|PLACEMENT=scan|WHY=moved|"
-                                      "REASON=")
-                              .append(reason)),
-        1U);
-    EXPECT_EQ(count_with(lines, "PLACEMENT=scan|WHY=moved"), 1U);
+    EXPECT_EQ(count_with(lines, std::string(
+                                    "MESSAGE_ID=io-channel-placement|"
+                                    "CHANNEL=c1|PLACEMENT=scan|WHY=move_failed|"
+                                    "REASON=")
+                                    .append(reason)),
+              1U);
+    EXPECT_EQ(count_with(lines, "WHY=move_failed"), 1U);
+    EXPECT_EQ(count_with(lines, "WHY=moved"), 0U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 0U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-helper-started"), 0U);
 }
@@ -774,7 +775,7 @@ TEST_F(SlowCallRunnerTest, AMoveWithNoMemoryForAHelperStaysAndSaysSo) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(slow_reads(3));
-    ASSERT_TRUE(polled_until_logged("WHY=moved|REASON=", 1));
+    ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
     EXPECT_FALSE(scan().counts(0).movable);
     ASSERT_TRUE(slow_reads(3));
     EXPECT_TRUE(polled_past_reads(3));
@@ -788,7 +789,7 @@ TEST_F(SlowCallRunnerTest, AMoveWhoseHelperThreadFailsStaysAndSaysSo) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(slow_reads(3));
-    ASSERT_TRUE(polled_until_logged("WHY=moved|REASON=", 1));
+    ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
     EXPECT_FALSE(scan().counts(0).movable);
     ASSERT_TRUE(slow_reads(3));
     EXPECT_TRUE(polled_past_reads(3));

@@ -1653,7 +1653,7 @@ void ScanRunner::finish_moves() noexcept {
                              {{"MESSAGE_ID", "io-channel-placement"},
                               {"CHANNEL", channels_[index].name},
                               {"PLACEMENT", "scan"},
-                              {"WHY", "moved"},
+                              {"WHY", "move_failed"},
                               {"REASON", started == HelperStart::NO_MEMORY
                                              ? "out of memory"
                                              : "thread creation failed"}});
