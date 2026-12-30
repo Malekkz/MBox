@@ -437,6 +437,33 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
 }
 
+// A stop begun on an engine whose earlier end already counted stop cycles
+// (d2d-2: a reload's end given up for the stop; C++ on PR 683): settled only
+// by a cycle that took the stop's own request, so not at once, and not by
+// the next cycle, which may have taken the requests before the stop asked;
+// two more. The lamp's `on_shutdown` (safe) is written once.
+TEST_F(LocalStopTest, AStopAfterAnEndIsSettledOnlyTwoCyclesLater) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
+    constexpr int END_CYCLES = 3;
+    for (int cycle = 0; cycle < END_CYCLES; ++cycle) {
+        engine_->scan();
+    }
+    ASSERT_GE(engine_->stop_cycles(), 2U);
+    ASSERT_TRUE(engine_->stop_settled());  // the end had nothing to wait for
+    LocalStop stop(*engine_, *opener_, clock_);
+    stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
+    engine_->scan();
+    EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
+    engine_->scan();
+    EXPECT_TRUE(stop.step(clock_.monotonic_ns()));
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);  // hold
+}
+
 // Of the outputs that are gone, the lamp is written and the horn, which
 // holds, is not: it is journalled and logged with its last level known, here
 // the one its open found, since nothing wrote it (Q3 on #528; D-411).
