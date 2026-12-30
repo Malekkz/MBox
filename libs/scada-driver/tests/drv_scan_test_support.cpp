@@ -599,6 +599,44 @@ SCADA_RT HalStatus ScriptedHal::set_safe_state(
     return inner_.set_safe_state(channel, inner_of(state), writes, results);
 }
 
+// The holds and faults of a local reload in place, from `options` (d2d-2):
+// each looks at its file while it exists.
+void wire_local_reload(ScanTestOptions& options) {
+    const auto exists = [](const std::string& path) {
+        std::error_code error;
+        return !path.empty() && std::filesystem::exists(path, error);
+    };
+    if (!options.hold_local_ending.empty() ||
+        !options.hold_local_paused.empty() ||
+        !options.hold_local_rebuilt.empty()) {
+        options.settings.local_reload_hold =
+            [exists, ending = options.hold_local_ending,
+             paused = options.hold_local_paused,
+             rebuilt =
+                 options.hold_local_rebuilt](DriverSettings::LocalHold place) {
+                switch (place) {
+                    case DriverSettings::LocalHold::ENDING:
+                        return exists(ending);
+                    case DriverSettings::LocalHold::PAUSED:
+                        return exists(paused);
+                    case DriverSettings::LocalHold::REBUILT:
+                        return exists(rebuilt);
+                }
+                return false;
+            };
+    }
+    if (!options.fail_local_rebuild.empty()) {
+        options.settings.local_rebuild_fault =
+            [exists, path = options.fail_local_rebuild] {
+                return exists(path);
+            };
+    }
+    if (!options.fail_local_record.empty()) {
+        options.settings.local_record_fault =
+            [exists, path = options.fail_local_record] { return exists(path); };
+    }
+}
+
 int scan_test_run(int argc, char** argv) {
     // First, before the logger's thread (driver.h).
     if (!block_stop_signals().ok()) {
@@ -649,36 +687,7 @@ int scan_test_run(int argc, char** argv) {
             return !std::filesystem::exists(path, error);
         };
     }
-    if (!options->hold_local_ending.empty() ||
-        !options->hold_local_paused.empty() ||
-        !options->hold_local_rebuilt.empty()) {
-        options->settings.local_reload_hold =
-            [ending = options->hold_local_ending,
-             paused = options->hold_local_paused,
-             rebuilt =
-                 options->hold_local_rebuilt](DriverSettings::LocalHold at) {
-                const std::string& path =
-                    at == DriverSettings::LocalHold::ENDING   ? ending
-                    : at == DriverSettings::LocalHold::PAUSED ? paused
-                                                              : rebuilt;
-                std::error_code error;
-                return !path.empty() && std::filesystem::exists(path, error);
-            };
-    }
-    if (!options->fail_local_rebuild.empty()) {
-        options->settings.local_rebuild_fault =
-            [path = options->fail_local_rebuild] {
-                std::error_code error;
-                return std::filesystem::exists(path, error);
-            };
-    }
-    if (!options->fail_local_record.empty()) {
-        options->settings.local_record_fault =
-            [path = options->fail_local_record] {
-                std::error_code error;
-                return std::filesystem::exists(path, error);
-            };
-    }
+    wire_local_reload(*options);
     if (!options->hold_loads.empty()) {
         options->settings.load_hold = [path = options->hold_loads] {
             // Looked at each millisecond until the test removes it.

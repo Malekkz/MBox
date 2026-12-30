@@ -4033,7 +4033,11 @@ TEST_F(ScanOutputChange,
     const std::optional<ChildEnding> ending =
         driver().wait_for_ending(WAIT_LIMIT);
     ASSERT_TRUE(ending.has_value()) << driver().err();
-    EXPECT_NE(ending->number, EXIT_OK) << driver().err();
+    EXPECT_NE(
+        ending.value_or(ChildEnding{.by_signal = false, .number = EXIT_OK})
+            .number,
+        EXIT_OK)
+        << driver().err();
     const std::string& err = driver().err();
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
     EXPECT_TRUE(

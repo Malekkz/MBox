@@ -1001,6 +1001,16 @@ private:
     [[nodiscard]] Status prepare_local_reload() noexcept;
     void begin_local_reload(std::int64_t now) noexcept;
     [[nodiscard]] std::optional<RunEnd> reload_local(std::int64_t now) noexcept;
+    // reload_local's parts: whether a test holds it at `place`; a sub-step's
+    // INFO record, once; the ends (true once paused, or held); the rebuild
+    // (true once it ran, with `ended` set, or failed).
+    [[nodiscard]] bool held_at(DriverSettings::LocalHold place) const noexcept;
+    void log_local_step(bool& logged, std::string_view message,
+                        std::string_view message_id) noexcept;
+    [[nodiscard]] bool local_ending(std::int64_t now,
+                                    const ChannelThread* scan) noexcept;
+    [[nodiscard]] bool local_rebuilding(std::int64_t now, ChannelThread* scan,
+                                        std::optional<RunEnd>& ended) noexcept;
     [[nodiscard]] std::optional<RunEnd> local_paused(std::int64_t now) noexcept;
     // In a rebuild, between its prepared opener and its start: the lines
     // kept handed over to `target`'s channels, and the channels `reopened`
@@ -4829,74 +4839,96 @@ bool Driver::Impl::local_reloading() const noexcept {
            step == LiveReload::Step::LOCAL_REBUILDING;
 }
 
+bool Driver::Impl::held_at(DriverSettings::LocalHold place) const noexcept {
+    return !settling_ && settings_.local_reload_hold &&
+           settings_.local_reload_hold(place);
+}
+
+void Driver::Impl::log_local_step(bool& logged, std::string_view message,
+                                  std::string_view message_id) noexcept {
+    if (std::exchange(logged, true)) {
+        return;
+    }
+    log(LogLevel::INFO, message,
+        {{"MESSAGE_ID", message_id}, {"CONFIG_ID", reload_->config_id}});
+}
+
 std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
     LiveReload& reload = *reload_;
     ChannelThread* const scan = workers_.empty() ? nullptr : workers_.front();
+    std::optional<RunEnd> ended;
+    bool moved = false;
     switch (reload.step) {
         case LiveReload::Step::LOCAL_ENDING:
-            if (!settling_ && settings_.local_reload_hold &&
-                settings_.local_reload_hold(
-                    DriverSettings::LocalHold::ENDING)) {
-                return std::nullopt;  // tests only
-            }
-            if (scan_->step_end(now) && scan_->pause()) {
-                reload.step = LiveReload::Step::LOCAL_JOINING;
-                reload.deadline_ns =
-                    add(now, (scan == nullptr ? 0 : scan->stall_limit_ns()) +
-                                 LOCAL_STEP_SLACK_NS);
-                return std::nullopt;
-            }
+            moved = local_ending(now, scan);
             break;
         case LiveReload::Step::LOCAL_JOINING:
             if (scan_->paused()) {
-                if (!reload.paused_logged) {
-                    reload.paused_logged = true;
-                    log(LogLevel::INFO, "the scan paused for the reload",
-                        {{"MESSAGE_ID", "io-reload-paused"},
-                         {"CONFIG_ID", reload.config_id}});
-                }
-                if (!settling_ && settings_.local_reload_hold &&
-                    settings_.local_reload_hold(
-                        DriverSettings::LocalHold::PAUSED)) {
+                log_local_step(reload.paused_logged,
+                               "the scan paused for the reload",
+                               "io-reload-paused");
+                if (held_at(DriverSettings::LocalHold::PAUSED)) {
                     return std::nullopt;  // tests only
                 }
                 return local_paused(now);
             }
             break;
         case LiveReload::Step::LOCAL_REBUILDING:
-            if (!scan_->rebuilding()) {
-                if (!reload.rebuilt_logged) {
-                    reload.rebuilt_logged = true;
-                    log(LogLevel::INFO, "the scan runs rebuilt for the reload",
-                        {{"MESSAGE_ID", "io-reload-rebuilt"},
-                         {"CONFIG_ID", reload.config_id}});
-                }
-                if (!settling_ && settings_.local_reload_hold &&
-                    settings_.local_reload_hold(
-                        DriverSettings::LocalHold::REBUILT)) {
-                    return std::nullopt;  // tests only
-                }
-                return local_rebuilt(now);
-            }
-            if (scan != nullptr && scan->returned()) {
-                // The rebuild failed on the scan thread (C++ (f)): the old
-                // sinks published the stop, and no cycle carries the ends.
-                // The run ends at once as the stall rule ends it; the stop
-                // step drives every output of the record (D-404).
-                log(LogLevel::ERROR,
-                    "the scan cannot be rebuilt for the reload",
-                    {{"MESSAGE_ID", "io-reload-rebuild-failed"},
-                     {"REASON", scan->failure().message()}});
-                return reload_stalled(scan, "the scan's rebuild");
+            if (local_rebuilding(now, scan, ended)) {
+                return ended;
             }
             break;
         default:
             return std::nullopt;
     }
-    if (now > reload.deadline_ns) {
+    if (!moved && now > reload.deadline_ns) {
         return reload_stalled(scan, "the scan thread");
     }
     return std::nullopt;
+}
+
+bool Driver::Impl::local_ending(std::int64_t now,
+                                const ChannelThread* scan) noexcept {
+    LiveReload& reload = *reload_;
+    if (held_at(DriverSettings::LocalHold::ENDING)) {
+        // Tests only: held, with no bound meanwhile.
+        reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+        return true;
+    }
+    if (scan_->step_end(now) && scan_->pause()) {
+        reload.step = LiveReload::Step::LOCAL_JOINING;
+        reload.deadline_ns =
+            add(now, (scan == nullptr ? 0 : scan->stall_limit_ns()) +
+                         LOCAL_STEP_SLACK_NS);
+        return true;
+    }
+    return false;
+}
+
+bool Driver::Impl::local_rebuilding(std::int64_t now, ChannelThread* scan,
+                                    std::optional<RunEnd>& ended) noexcept {
+    LiveReload& reload = *reload_;
+    if (!scan_->rebuilding()) {
+        log_local_step(reload.rebuilt_logged,
+                       "the scan runs rebuilt for the reload",
+                       "io-reload-rebuilt");
+        if (!held_at(DriverSettings::LocalHold::REBUILT)) {
+            ended = local_rebuilt(now);
+        }
+        return true;
+    }
+    if (scan != nullptr && scan->returned()) {
+        // The rebuild failed on the scan thread (C++ (f)): the old sinks
+        // published the stop, and no cycle carries the ends. The run ends
+        // at once as the stall rule ends it; the stop step drives every
+        // output of the record (D-404).
+        log(LogLevel::ERROR, "the scan cannot be rebuilt for the reload",
+            {{"MESSAGE_ID", "io-reload-rebuild-failed"},
+             {"REASON", scan->failure().message()}});
+        ended = reload_stalled(scan, "the scan's rebuild");
+        return true;
+    }
+    return false;
 }
 
 std::optional<RunEnd> Driver::Impl::local_paused(std::int64_t now) noexcept {

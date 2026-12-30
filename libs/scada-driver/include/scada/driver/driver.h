@@ -257,7 +257,7 @@ struct DriverSettings {
     // ends begun, its scan paused, or its rebuilt scan running before the
     // command thread is released. Never looked at by a stop, which settles
     // the reload whatever this says.
-    std::function<bool(LocalHold at)> local_reload_hold;
+    std::function<bool(LocalHold place)> local_reload_hold;
     // For tests only: true makes the rebuild of a local reload fail on the
     // scan thread, as a build without memory does (C++ (f); d2d-2).
     std::function<bool()> local_rebuild_fault;
