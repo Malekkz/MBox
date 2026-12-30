@@ -251,6 +251,10 @@ struct DriverSettings {
     // place count as failed, once its outputs that go have ended (C++'s
     // condition 6; d2d-2).
     std::function<bool()> local_record_fault;
+    // For tests only: true holds a local reload in place where it is, its
+    // ends begun (`paused` false) or its scan paused (`paused` true). Never
+    // looked at by a stop, which settles the reload whatever this says.
+    std::function<bool(bool paused)> local_reload_hold;
     // For tests only: how the hold of the running configuration's file for
     // a reload through the detach fails (D-223, D-292). NONE: as the store
     // gives it. STORE: the store's open fails with an I/O error (passes);

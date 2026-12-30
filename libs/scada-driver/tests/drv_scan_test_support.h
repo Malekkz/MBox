@@ -72,6 +72,11 @@ struct ScanTestOptions {
     // `--hold-loads PATH`: while the file PATH exists, a load that ended
     // waits on the loader thread before its result is taken.
     std::string hold_loads;
+    // `--hold-local-ending PATH`, `--hold-local-paused PATH`: a local
+    // reload in place held in its ends, or once its scan paused, while PATH
+    // exists (d2d-2).
+    std::string hold_local_ending;
+    std::string hold_local_paused;
     // `--gate-takes PATH`: the command thread takes no request while PATH
     // exists (D-335).
     std::string gate_takes;

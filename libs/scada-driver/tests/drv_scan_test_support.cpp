@@ -57,6 +57,7 @@ constexpr std::string_view USAGE =
     "           [--slow-read-ms N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
+    "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
@@ -79,6 +80,9 @@ constexpr std::string_view USAGE =
     "the process at once.\n"
     "--fault-loads makes a load end as one of files not readable now while\n"
     "PATH holds a count above 0, taking one each time.\n"
+    "--hold-local-ending and --hold-local-paused hold a reload in place of\n"
+    "the local channels in its ends, or once its scan paused, while the\n"
+    "file PATH exists; a stop never waits for them.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
     "exists.\n"
     "--gate-takes makes the command thread take no request while PATH\n"
@@ -289,6 +293,12 @@ private:
         }
         if (arg == "--fault-loads") {
             return text(options_.fault_loads);
+        }
+        if (arg == "--hold-local-ending") {
+            return text(options_.hold_local_ending);
+        }
+        if (arg == "--hold-local-paused") {
+            return text(options_.hold_local_paused);
         }
         if (arg == "--hold-loads") {
             return text(options_.hold_loads);
@@ -619,6 +629,16 @@ int scan_test_run(int argc, char** argv) {
             std::error_code error;
             return !std::filesystem::exists(path, error);
         };
+    }
+    if (!options->hold_local_ending.empty() ||
+        !options->hold_local_paused.empty()) {
+        options->settings.local_reload_hold =
+            [ending = options->hold_local_ending,
+             paused = options->hold_local_paused](bool at_pause) {
+                const std::string& path = at_pause ? paused : ending;
+                std::error_code error;
+                return !path.empty() && std::filesystem::exists(path, error);
+            };
     }
     if (!options->hold_loads.empty()) {
         options->settings.load_hold = [path = options->hold_loads] {

@@ -3746,6 +3746,13 @@ protected:
         "  - { name: horn_cmd, area: a, safe_state: hold, kind: single, "
         "target: d1.horn, no_feedback: true, on_shutdown: hold }\n";
 
+    // OUTPUTS with a slower reconnect: a reload in place (D-404).
+    static std::string slower_reconnect() {
+        std::string yaml(OUTPUTS);
+        constexpr std::string_view KEY = "max: 2s";
+        yaml.replace(yaml.find(KEY), KEY.size(), "max: 3s");
+        return yaml;
+    }
     // The tags of c1; `extra`, one input tag more: a new generation.
     static ChannelTags output_tags(bool extra = false) {
         ChannelTags tags{.name = "c1",
@@ -3884,6 +3891,53 @@ protected:
         }));
     }
 };
+
+// A stop during a local reload in place (d2d-2; D-404) skips no fail-safe
+// path (the lead's condition). The reload, a change of the channel's
+// reconnect bound, is held in its ends: the old engine still runs, the stop
+// takes the end over, and the lamp's `on_shutdown` (safe) is written and
+// journalled; the reload is never applied, and every open is closed.
+TEST_F(ScanOutputChange, AStopDuringALocalReloadsEndsWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-ending";
+    std::ofstream(gate) << "held\n";
+    start_written({"--reconfigure-same", "--hold-local-ending", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-ending")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// The same with the reload held once its scan paused: the stop drives it to
+// its rebuilt engine, which the record already names, and adopts it; the
+// stop's end then writes the lamp's `on_shutdown` from it.
+TEST_F(ScanOutputChange, AStopDuringALocalReloadsRebuildWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-paused";
+    std::ofstream(gate) << "held\n";
+    start_written({"--reconfigure-same", "--hold-local-paused", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-paused")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
 
 // t1. A channel whose device answers GONE while its lines are held (the
 // lamp's write at the limit) is opened as a REOPEN after the change, never

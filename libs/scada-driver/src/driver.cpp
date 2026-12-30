@@ -901,6 +901,7 @@ private:
         detail::ChannelEnd local_end;
         std::unique_ptr<detail::KeptLines> kept;
         std::vector<detail::EngineCarry> carry;
+        bool paused_logged = false;
         // The record failed after the ends (C++'s condition 6): the scan is
         // rebuilt on the running configuration, and the channels of the
         // outputs that ended (`reopens`) open again as reopens.
@@ -1426,6 +1427,8 @@ private:
     const Hal* hal_ = nullptr;
     // The fallbacks of a hand-over taken in this process (D-404; 11.3).
     std::uint64_t handover_failures_ = 0;
+    // A stop settles a local reload (`settle_local_reload`): no test hold.
+    bool settling_ = false;
     // The next of DriverSettings::scan_retimes to ask for (tests only).
     std::size_t next_retime_ = 0;
     TransportFactory transports_;
@@ -4771,6 +4774,10 @@ void Driver::Impl::begin_local_reload(std::int64_t now) noexcept {
     reload.kept->correspond(std::move(reload.local_end.handovers));
     reload.step = LiveReload::Step::LOCAL_ENDING;
     reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+    log(LogLevel::INFO, "the local outputs that go end before the rebuild",
+        {{"MESSAGE_ID", "io-reload-ending"},
+         {"CONFIG_ID", reload.config_id},
+         {"OUTPUTS_ENDING", std::to_string(reload.local_end.gone.size())}});
 }
 
 ChannelThread* Driver::Impl::settle_local_reload(std::int64_t until) noexcept {
@@ -4784,6 +4791,7 @@ ChannelThread* Driver::Impl::settle_local_reload(std::int64_t until) noexcept {
         reload_.reset();
         return nullptr;
     }
+    settling_ = true;
     while (local_reloading()) {
         const std::int64_t now = scada::monotonic_ns();
         (void)scan_->poll(now, false);
@@ -4819,6 +4827,10 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
     ChannelThread* const scan = workers_.empty() ? nullptr : workers_.front();
     switch (reload.step) {
         case LiveReload::Step::LOCAL_ENDING:
+            if (!settling_ && settings_.local_reload_hold &&
+                settings_.local_reload_hold(false)) {
+                return std::nullopt;  // tests only
+            }
             if (scan_->step_end(now) && scan_->pause()) {
                 reload.step = LiveReload::Step::LOCAL_JOINING;
                 reload.deadline_ns =
@@ -4829,6 +4841,16 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
             break;
         case LiveReload::Step::LOCAL_JOINING:
             if (scan_->paused()) {
+                if (!reload.paused_logged) {
+                    reload.paused_logged = true;
+                    log(LogLevel::INFO, "the scan paused for the reload",
+                        {{"MESSAGE_ID", "io-reload-paused"},
+                         {"CONFIG_ID", reload.config_id}});
+                }
+                if (!settling_ && settings_.local_reload_hold &&
+                    settings_.local_reload_hold(true)) {
+                    return std::nullopt;  // tests only
+                }
                 return local_paused(now);
             }
             break;
@@ -4995,6 +5017,11 @@ std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
     // released next, with no worker to wait for.
     reload.step = LiveReload::Step::HANDING;
     reload.deadline_ns = now;
+    if (settling_) {
+        // A stop: the command thread is stopped, its side withdrawn; the
+        // stop adopts the reload itself (`settle_local_reload`).
+        return std::nullopt;
+    }
     return reload_handing(now);
 }
 
