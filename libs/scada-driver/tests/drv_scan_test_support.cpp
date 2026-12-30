@@ -59,7 +59,7 @@ constexpr std::string_view USAGE =
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
     "           [--fail-local-record PATH] [--hold-local-rebuilt PATH]\n"
-    "           [--fail-local-rebuild PATH]\n"
+    "           [--fail-local-rebuild PATH] [--hold-moves PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
@@ -87,7 +87,8 @@ constexpr std::string_view USAGE =
     "the local channels in its ends, or once its scan paused, while the\n"
     "file PATH exists, and --hold-local-rebuilt once its rebuilt scan\n"
     "runs; a stop never waits for them. --fail-local-rebuild makes the\n"
-    "scan's rebuild fail while the file PATH exists.\n"
+    "scan's rebuild fail while the file PATH exists. --hold-moves keeps a\n"
+    "channel the scan set MOVING so, unmoved, while the file PATH exists.\n"
     "--fail-local-record makes the running record of such a reload fail\n"
     "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
@@ -259,7 +260,8 @@ private:
               {"--hold-local-paused", &options_.hold_local_paused},
               {"--hold-local-rebuilt", &options_.hold_local_rebuilt},
               {"--fail-local-rebuild", &options_.fail_local_rebuild},
-              {"--fail-local-record", &options_.fail_local_record}}) {
+              {"--fail-local-record", &options_.fail_local_record},
+              {"--hold-moves", &options_.hold_moves}}) {
             if (arg == flag) {
                 return text(*path);
             }
@@ -639,6 +641,11 @@ void wire_local_reload(ScanTestOptions& options) {
             [exists, path = options.fail_local_rebuild] {
                 return exists(path);
             };
+    }
+    if (!options.hold_moves.empty()) {
+        options.settings.move_hold = [exists, path = options.hold_moves] {
+            return exists(path);
+        };
     }
     if (!options.fail_local_record.empty()) {
         options.settings.local_record_fault =

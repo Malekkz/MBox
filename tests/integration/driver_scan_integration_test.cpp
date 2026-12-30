@@ -712,6 +712,55 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
         << driver().err();
 }
 
+// b2t. A channel MOVING when a reload in place pauses the scan (d2d-2;
+// C++'s ruling on PR 683): the move is cancelled. The test holds the main
+// thread's end of the move (`--hold-moves`), so the channel is MOVING, its
+// HAL calls stopped (its request count stands still), when the reload
+// comes. After it the channel is on the scan thread, no `io-channel-moved`
+// is logged, and its state was handed over once (one open, one close at the
+// stop, no call after it); the slow-call rule can move it again: three
+// slow reads more, the hold lifted, and it is moved once.
+TEST_F(ScanProcess, AChannelMovingAtALocalReloadStaysOnTheScanThread) {
+    const fs::path hold = temp_dir() / "hold-moves";
+    std::ofstream(hold) << "held\n";
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same",
+                              "--assume-realtime", "--slow-read-after", "2",
+                              "--slow-read-ms", "5", "--slow-read-count", "6",
+                              "--hold-moves", hold.string()}));
+    ASSERT_TRUE(reads("d1.button", 1));
+    // MOVING: the requests stand still, so their tag, written only when it
+    // changes, ages past the second at which counters are published.
+    constexpr std::int64_t STILL_NS = 1'500'000'000;
+    EXPECT_TRUE(eventually(handle("sys.dev.d1.requests"),
+                           [](const scada_value& value) {
+                               return value.value > 0 &&
+                                      value.age_ns > STILL_NS;
+                           }))
+        << "the channel never went MOVING";
+    constexpr std::string_view ON_SCAN = R"(CHANNEL="c1" PLACEMENT="scan")";
+    const std::size_t placed = count_of(driver().err(), ON_SCAN);
+    add_active(2, ID_B, INPUTS_SLOWER_RETRY);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, ON_SCAN) > placed; },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 0U)
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    // Moved again by the rule, once the hold is lifted.
+    fs::remove(hold);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-moved")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
@@ -4098,6 +4147,37 @@ TEST_F(ScanOutputChange,
         << err;
     EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
         << err;
+}
+
+// The slow calls of the scan before a reload in place are not counted
+// again after it (d2d-2; C++'s ruling on PR 683). A channel with outputs is
+// never moved, so its slow calls are logged, `io-slow-calls` (D-411). The
+// rebuilt scan's counts and the runner's baselines start at 0 together: no
+// record after the reload repeats them or shows a count wrapped around.
+TEST_F(ScanOutputChange, SlowCallsBeforeALocalReloadAreNotCountedAgain) {
+    start_written({"--reconfigure-same", "--assume-realtime",
+                   "--slow-read-after", "2", "--slow-read-ms", "5",
+                   "--slow-read-count", "3"});
+    ASSERT_FALSE(HasFatalFailure());
+    constexpr std::string_view SLOW = R"(MESSAGE_ID="io-slow-calls")";
+    ASSERT_TRUE(logs(driver(), SLOW)) << driver().err();
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    // From the reload's start: a wrapped or repeated count would be logged
+    // at the runner's first looks after the swap, before the reload is
+    // even applied; none comes, within a second after it either.
+    const std::size_t began =
+        driver().err().find(R"(MESSAGE_ID="driver-reload-loading")");
+    ASSERT_NE(began, std::string::npos);
+    EXPECT_FALSE(driver().wait_for_error(
+        [&](std::string_view err) {
+            return err.find(SLOW, began) != std::string_view::npos;
+        },
+        std::chrono::seconds(1)))
+        << driver().err();
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    (void)stop_cleanly();
 }
 
 // A stop during a local reload in place (d2d-2; D-404) skips no fail-safe
