@@ -5055,7 +5055,11 @@ Status Driver::Impl::build_reload() noexcept {
         reload.handovers.resize(scan_ ? 0 : now.channels.size());
         reload.links.assign(now.channels.size(), nullptr);
         for (const ChannelPlan& channel : reload.plan.channels) {
-            if (channel.old_index >= workers_.size() ||
+            // One worker per channel, but local I/O's one scan thread for
+            // all of them (C++'s condition 4).
+            const std::size_t old_channels =
+                scan_ ? config_->channels.size() : workers_.size();
+            if (channel.old_index >= old_channels ||
                 channel.new_index >= now.channels.size()) {
                 return {StatusCode::INVALID_ARGUMENT,
                         "the plan does not pair with the workers"};

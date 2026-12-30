@@ -1003,6 +1003,34 @@ TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// h1. The same with two local channels, both on the one scan thread: the
+// plan pairs channels with the configuration, not with the threads (C++'s
+// condition 4), so the reload is applied live, never refused.
+TEST_F(ScanProcess, AReloadOfTwoLocalChannelsIsHandedOverLive) {
+    start_tagd(
+        {ChannelTags{.name = "c1", .tags = {"d1.button"}, .owner = "io.scan"},
+         ChannelTags{.name = "c2", .tags = {"d2.knob"}, .owner = "io.scan"}});
+    add_active(1, ID_A, TWO_CHANNELS);
+    ASSERT_TRUE(launch({"--input-high", "3", "--reconfigure-same"}));
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    std::string slower(TWO_CHANNELS);
+    constexpr std::string_view KEY = "channel: { name: c2 }";
+    slower.replace(slower.find(KEY), KEY.size(),
+                   "channel: { name: c2, reconnect: { min: 1s, max: 3s } }");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-refused")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 2U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.reconfigures, 2U);
+}
+
 // h2. A new active version whose io file is the running one's but for its
 // `config_id`, as a commit that changes only another process's file makes
 // (D-324): reloaded live. The running configuration stays, the new
@@ -5180,12 +5208,62 @@ protected:
                   << "\n";
         EXPECT_TRUE(stops());
     }
+
+    // A live reload of `yaml` to `changed`, the same tag set (d2d-2; D-404):
+    // the scan rebuilt in place holds both engines and both configurations
+    // until the old ones are freed, which the generation change never does.
+    // The most locked at once, read as `measure_a_change` reads it.
+    void measure_a_reload(const std::string& yaml, const std::string& changed,
+                          std::vector<ChannelTags> tags) {
+        start_outputs(yaml, tags);
+        ASSERT_FALSE(HasFatalFailure());
+        write_low();
+        ASSERT_FALSE(HasFatalFailure());
+        print_memory("at the size limit, started:");
+        add_active(2, ID_B, changed);
+        ASSERT_FALSE(HasFatalFailure());
+        constexpr std::string_view APPLIED =
+            R"(MESSAGE_ID="driver-reload-applied")";
+        std::uint64_t locked = 0;
+        std::string mappings_at_peak;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), APPLIED) &&
+               std::chrono::steady_clock::now() < end) {
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
+        }
+        ASSERT_TRUE(has(driver().err(), APPLIED)) << driver().err();
+        EXPECT_FALSE(
+            has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+            << driver().err();
+        print_memory("after the reload:");
+        print_locked(locked);
+        std::cout << "scada-io largest locked mappings at the peak:\n"
+                  << mappings_at_peak;
+        EXPECT_TRUE(stops());
+    }
 };
 
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
     measure_a_change(yaml, tags);
+}
+
+// The same file reloaded live, a fail-safe key of its output changed (the
+// lead's (f) on d2d-1): the scan's rebuild in place holds two engines at
+// once, which the figure above does not bound.
+TEST_F(IoMemoryPerf, ALiveReloadAtTheSizeLimitIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    const std::string yaml = output_among(POINTS, tags);
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    measure_a_reload(yaml, changed, tags);
 }
 
 // The slope of the most locked in the number of outputs (the systems review
