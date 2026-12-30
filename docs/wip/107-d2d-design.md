@@ -131,3 +131,37 @@ the scan thread; no 9.1 again; carried points publish no first state; paused() f
 driver's watch). Named tests: ScanThreadRebuild.AStopWhilePausedPublishesTheStoppedStatesAndEnds,
 .AStopDuringTheRebuildEndsAsAStop, .ARebuildWritesNoNotInitAndCarriesEveryKeptPoint (+mutant
 skip carry), .RetiredObjectsLiveUntilReleased (asan), .ACallOutOfPhaseIsRefused.
+
+## C++ conditions on the d2d-1 lifecycle (lead, 2026-12-30 04:06) - BUILD THESE IN
+(a) pause_for_rebuild: once per RUNNING period, re-armed by release_retired (not once per
+    thread life). A pause while retired_ is occupied is refused.
+(b) Publish the new worker as run() does: store worker_ seq_cst, then read stop_ seq_cst,
+    before the new loop; a stop racing the rebuild's end reaches the old or the new worker
+    (the old one is harmless in retired_).
+(c) ScanRunner's per-channel arrays are indexed by the OLD config: opener_, stalls_, slow_,
+    slow_logged_cycles_, kinds_logged_, demotions_. ScanRunner::poll's log paths do nothing
+    between pause_for_rebuild and the main thread acquiring the new RUNNING; the runner's
+    arrays are swapped on the main thread at that observation, before the next poll.
+(d) rebuild(...) stores its arguments, then sets a release flag, then raise(begin_fd), as
+    begin does; the scan thread reads them only after acquiring the flag. channels_ (read
+    via device_name/output_count) is written only by the main thread during PAUSED.
+(e) Point of no return: build every object that writes nothing, check the stop flag, only
+    then publish anything. Stop before the first publish: drop the new objects; the old
+    sinks publish stopped. Stop after the first publish: end the new engine normally,
+    publish_stopped with the NEW sinks, then free the retired objects.
+(f) A failed rebuild (allocation, a sink, a hosts room) = a start's failed build: old sinks
+    publish stopped, the thread ends with the failure, the driver takes its run-end path.
+    Memory: old and new engines coexist under mlockall/LimitMEMLOCK as D-355 does at a
+    generation change; extend IoMemoryPerf's case or state why the generation-change
+    figure bounds it.
+(g) Drop to SCHED_OTHER for the rebuild (outside any SCADA_RT code) so a big allocation
+    does not starve the main/command threads; the new worker applies SCHED_FIFO again as at
+    start. Check try_realtime and io-scan-realtime on a second application.
+Tests to ADD to the five: 1. stop and rebuild both raised before the thread wakes: stop
+wins, nothing built. 2. stop just before and just after the rebuild's first tag write.
+3. a failed rebuild (allocation failure injected). 4. a stop right after the new RUNNING
+reaches the new worker. 5. a 2nd pause before release_retired refused, after it accepted.
+6. poll during PAUSED logs nothing out of order, uses new indices after RUNNING.
+7. scheduling during/after the rebuild (--assume-realtime or recorded policy where FIFO is
+unavailable). 8. the whole pause/rebuild/stop sequence under tsan (besides asan RetiredObjects).
+C++'s six earlier conditions still apply. SCADA reviews (e)/(f) fail-safe effect at the PR.
