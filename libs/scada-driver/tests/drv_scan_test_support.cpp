@@ -246,8 +246,27 @@ private:
         return std::nullopt;
     }
 
+    // The holds and faults of a local reload in place (d2d-2).
+    std::optional<bool> reload_option(std::string_view arg) {
+        for (const auto& [flag, path] :
+             {std::pair<std::string_view, std::string*>{
+                  "--hold-local-ending", &options_.hold_local_ending},
+              {"--hold-local-paused", &options_.hold_local_paused},
+              {"--hold-local-rebuilt", &options_.hold_local_rebuilt},
+              {"--fail-local-rebuild", &options_.fail_local_rebuild},
+              {"--fail-local-record", &options_.fail_local_record}}) {
+            if (arg == flag) {
+                return text(*path);
+            }
+        }
+        return std::nullopt;
+    }
+
     bool option(std::string_view arg) {
         if (const std::optional<bool> taken = read_option(arg)) {
+            return *taken;
+        }
+        if (const std::optional<bool> taken = reload_option(arg)) {
             return *taken;
         }
         DriverSettings& settings = options_.settings;
@@ -299,21 +318,6 @@ private:
         }
         if (arg == "--fault-loads") {
             return text(options_.fault_loads);
-        }
-        if (arg == "--hold-local-ending") {
-            return text(options_.hold_local_ending);
-        }
-        if (arg == "--hold-local-paused") {
-            return text(options_.hold_local_paused);
-        }
-        if (arg == "--hold-local-rebuilt") {
-            return text(options_.hold_local_rebuilt);
-        }
-        if (arg == "--fail-local-rebuild") {
-            return text(options_.fail_local_rebuild);
-        }
-        if (arg == "--fail-local-record") {
-            return text(options_.fail_local_record);
         }
         if (arg == "--hold-loads") {
             return text(options_.hold_loads);

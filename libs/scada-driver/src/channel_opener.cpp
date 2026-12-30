@@ -233,7 +233,9 @@ std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
     Entry& entry = entries_[index];
     if (place(index, *state, TakeOver::HANDED)) {
         entry.state = std::move(state);
-        note(index, OpenStatus::OPEN);
+        // Nothing was opened on the hardware: a consumer that counts real
+        // opens leaves WAS `handed` out (DI 11.3; SCADA's ruling on d2d-2).
+        note(index, OpenStatus::OPEN, "handed");
         return nullptr;
     }
     // Refused by its placement (D-359): its lines are released, and the
@@ -429,7 +431,8 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                       {"CALL_BOUND_NS", bound_ns}});
 }
 
-void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {
+void ChannelOpener::note(std::size_t index, OpenStatus status,
+                         std::string_view was_given) noexcept {
     Entry& entry = entries_[index];
     if (entry.logged == status) {
         return;  // once per change, not at every retry (13.5)
@@ -451,11 +454,12 @@ void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {
             "local channel's device is absent: its outputs are not "
             "driven and its tags are BAD";
     }
-    (void)log_->push(level, clock_->realtime_ns(), message,
-                     {{"MESSAGE_ID", "io-channel-open"},
-                      {"CHANNEL", channels_[index].name},
-                      {"STATE", status_name(status)},
-                      {"WAS", status_name(was)}});
+    (void)log_->push(
+        level, clock_->realtime_ns(), message,
+        {{"MESSAGE_ID", "io-channel-open"},
+         {"CHANNEL", channels_[index].name},
+         {"STATE", status_name(status)},
+         {"WAS", was_given.empty() ? status_name(was) : was_given}});
 }
 
 }  // namespace scada::driver::detail

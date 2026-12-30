@@ -996,6 +996,16 @@ TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     }));
     EXPECT_GT(read(requests_tag).value, requests)
         << "the device's request count started again";
+    // The take-over is logged as one, not as an open (DI 11.3, SCADA's
+    // ruling on d2d-2): the first open's record and the hand-over's.
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c1")",
+                  R"(STATE="open")", R"(WAS="handed")", "INFO"}))
+            << err;
+        EXPECT_EQ(count_of(err, R"(STATE="open" WAS="not_tried")"), 1U) << err;
+    }
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
@@ -5328,8 +5338,28 @@ protected:
     // the scan rebuilt in place holds both engines and both configurations
     // until the old ones are freed, which the generation change never does.
     // The most locked at once, read as `measure_a_change` reads it.
+    // The most locked at once until `err` holds `record`, and the largest
+    // locked mappings at that peak.
+    std::uint64_t most_locked_until(std::string_view record,
+                                    std::string& mappings_at_peak) {
+        std::uint64_t locked = 0;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), record) &&
+               std::chrono::steady_clock::now() < end) {
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
+        }
+        return locked;
+    }
+
+    // A live reload of `yaml` to `changed`, the same tag set (d2d-2; D-404):
+    // the scan rebuilt in place holds both engines and both configurations
+    // until the old ones are freed, which the generation change never does.
     void measure_a_reload(const std::string& yaml, const std::string& changed,
-                          std::vector<ChannelTags> tags) {
+                          const std::vector<ChannelTags>& tags) {
         start_outputs(yaml, tags);
         ASSERT_FALSE(HasFatalFailure());
         write_low();
@@ -5339,17 +5369,9 @@ protected:
         ASSERT_FALSE(HasFatalFailure());
         constexpr std::string_view APPLIED =
             R"(MESSAGE_ID="driver-reload-applied")";
-        std::uint64_t locked = 0;
         std::string mappings_at_peak;
-        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
-        while (!has(driver().err(), APPLIED) &&
-               std::chrono::steady_clock::now() < end) {
-            const std::uint64_t now = memory_kib("VmLck:");
-            if (now > locked) {
-                locked = now;
-                mappings_at_peak = largest_locked_mappings();
-            }
-        }
+        const std::uint64_t locked =
+            most_locked_until(APPLIED, mappings_at_peak);
         ASSERT_TRUE(has(driver().err(), APPLIED)) << driver().err();
         EXPECT_FALSE(
             has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))

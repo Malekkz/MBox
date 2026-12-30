@@ -771,8 +771,8 @@ private:
     SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
     // carry_from's part for the devices: each takes its old device's state
     // and counts, by the plan's pairing or, with none, by name.
-    void carry_devices(Channel& channel, const Channel& before,
-                       const EngineCarry& each) noexcept;
+    static void carry_devices(Channel& channel, const Channel& before,
+                              const EngineCarry& each) noexcept;
     // carry_from's part for the fail-safe rows: each output kept on its
     // line takes its old output's row (FailSafeTable::carry); a new output
     // keeps its new row.
