@@ -4704,6 +4704,13 @@ TEST_F(IoControlLost, AReloadThatChangesTheSafeValueWritesItOnce) {
     EXPECT_TRUE(reads("other_cmd.failsafe", APPLIED));
     EXPECT_EQ(taken_after_first(),
               (std::vector<std::string>{"safe 1 scada-io", "safe 0 scada-io"}));
+    // The journal is posted by the main thread after the write: waited for.
+    EXPECT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return records_with(err, R"(TO="applied")") >= 2;
+        },
+        WAIT_LIMIT))
+        << driver().err();
     const std::string& err = driver().err();
     EXPECT_EQ(records_with(err, R"(TO="applied")"), 2U) << err;
     EXPECT_TRUE(
@@ -6068,6 +6075,65 @@ std::vector<long> numbers_of(std::span<const TracedCall> calls) {
     return ::testing::AssertionSuccess();
 }
 
+// The positions in `calls` of the bracket's sched_setscheduler calls,
+// those after the first sleep (condition 2), and that first sleep's.
+struct Bracket {
+    std::size_t first_sleep = 0;
+    std::vector<std::size_t> calls;
+};
+Bracket bracket_of(const std::vector<TracedCall>& calls) {
+    Bracket bracket;
+    const auto first =
+        std::ranges::find(calls, SYS_clock_nanosleep, &TracedCall::number);
+    bracket.first_sleep = static_cast<std::size_t>(first - calls.begin());
+    for (std::size_t index = bracket.first_sleep; index < calls.size();
+         ++index) {
+        if (calls[index].number == SYS_sched_setscheduler) {
+            bracket.calls.push_back(index);
+        }
+    }
+    return bracket;
+}
+
+// A or B (condition 1), with cycles (5), held to 13.3 as any generation's;
+// A's tail, after its last sleep, and B's head, before its first, make no
+// call outside 13.3 either. A's head is its first sleep; B's tail is the
+// thread's end, outside every cycle as in any generation.
+enum class Edge : std::uint8_t { TAIL, HEAD };
+void expect_cycles_held_to_13_3(std::span<const TracedCall> segment,
+                                std::string_view name, Edge edge) {
+    const std::vector<long> numbers = numbers_of(segment);
+    EXPECT_GE(std::ranges::count(numbers, SYS_clock_nanosleep), 2) << name;
+    expect_only_the_calls_of_13_3(numbers);
+    const auto first =
+        std::find(numbers.begin(), numbers.end(), SYS_clock_nanosleep);
+    const auto last =
+        std::find(numbers.rbegin(), numbers.rend(), SYS_clock_nanosleep).base();
+    const std::span<const long> edge_calls =
+        edge == Edge::HEAD ? std::span<const long>(numbers.begin(), first)
+                           : std::span<const long>(last, numbers.end());
+    EXPECT_EQ(cycle_calls(edge_calls).outside, "")
+        << name << (edge == Edge::HEAD ? "'s head" : "'s tail");
+}
+
+// The scan thread's calls across one rebuild: the bracket, A, R and B.
+void expect_one_rebuild_held_to_13_3(const std::vector<TracedCall>& calls) {
+    const Bracket bracket = bracket_of(calls);
+    ASSERT_LT(bracket.first_sleep, calls.size()) << "no cycle";
+    ASSERT_EQ(bracket.calls.size(), 2U) << "sched_setscheduler calls";
+    const std::size_t drop = bracket.calls[0];
+    const std::size_t back = bracket.calls[1];
+    EXPECT_EQ(calls[drop].second, static_cast<std::uint64_t>(SCHED_OTHER));
+    EXPECT_EQ(calls[back].second, static_cast<std::uint64_t>(SCHED_FIFO));
+    const std::span<const TracedCall> all(calls);
+    expect_cycles_held_to_13_3(
+        all.subspan(bracket.first_sleep, drop - bracket.first_sleep), "A",
+        Edge::TAIL);
+    expect_cycles_held_to_13_3(all.subspan(back + 1), "B", Edge::HEAD);
+    EXPECT_TRUE(
+        only_the_rebuilds_calls(all.subspan(drop + 1, back - drop - 1)));
+}
+
 TEST_F(IoTracedProcess, TheRebuiltScanThreadMakesOnlyTheCallsOf13_3) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
@@ -6085,50 +6151,7 @@ TEST_F(IoTracedProcess, TheRebuiltScanThreadMakesOnlyTheCallsOf13_3) {
     const std::vector<std::vector<TracedCall>> threads =
         traced_calls(driver().out());
     ASSERT_EQ(threads.size(), 1U) << driver().err();  // the same thread
-    const std::vector<TracedCall>& calls = threads.front();
-    const auto first_sleep =
-        std::ranges::find(calls, SYS_clock_nanosleep, &TracedCall::number);
-    ASSERT_NE(first_sleep, calls.end()) << "no cycle";
-    // The bracket (condition 2): two calls after the first sleep, one pair
-    // for the one rebuild, the policies as said.
-    std::vector<std::size_t> bracket;
-    for (auto call = first_sleep; call != calls.end(); ++call) {
-        if (call->number == SYS_sched_setscheduler) {
-            bracket.push_back(static_cast<std::size_t>(call - calls.begin()));
-        }
-    }
-    ASSERT_EQ(bracket.size(), 2U) << "sched_setscheduler calls";
-    EXPECT_EQ(calls[bracket[0]].second,
-              static_cast<std::uint64_t>(SCHED_OTHER));
-    EXPECT_EQ(calls[bracket[1]].second, static_cast<std::uint64_t>(SCHED_FIFO));
-    const std::span<const TracedCall> all(calls);
-    const auto start = static_cast<std::size_t>(first_sleep - calls.begin());
-    const std::span<const TracedCall> before =
-        all.subspan(start, bracket[0] - start);
-    const std::span<const TracedCall> rebuild =
-        all.subspan(bracket[0] + 1, bracket[1] - bracket[0] - 1);
-    const std::span<const TracedCall> after = all.subspan(bracket[1] + 1);
-    // A and B (condition 1), each with cycles (5), held to 13.3 as any
-    // generation's; A's tail after its last sleep and B's head before its
-    // first make no call outside 13.3 either.
-    const std::vector<long> a_calls = numbers_of(before);
-    const std::vector<long> b_calls = numbers_of(after);
-    EXPECT_GE(std::ranges::count(a_calls, SYS_clock_nanosleep), 2);
-    EXPECT_GE(std::ranges::count(b_calls, SYS_clock_nanosleep), 2);
-    expect_only_the_calls_of_13_3(a_calls);
-    expect_only_the_calls_of_13_3(b_calls);
-    const auto a_last =
-        std::find(a_calls.rbegin(), a_calls.rend(), SYS_clock_nanosleep).base();
-    const auto b_first =
-        std::find(b_calls.begin(), b_calls.end(), SYS_clock_nanosleep);
-    EXPECT_EQ(cycle_calls(std::span<const long>(a_last, a_calls.end())).outside,
-              "")
-        << "A's tail";
-    EXPECT_EQ(
-        cycle_calls(std::span<const long>(b_calls.begin(), b_first)).outside,
-        "")
-        << "B's head";
-    EXPECT_TRUE(only_the_rebuilds_calls(rebuild));
+    expect_one_rebuild_held_to_13_3(threads.front());
 }
 
 // l2. The same with a command source (107-c2a, D-335): an idle cycle makes
