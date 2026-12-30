@@ -1030,6 +1030,18 @@ private:
         std::span<detail::OrderLink* const> links, std::uint64_t epoch,
         std::vector<detail::EngineCarry> carry) noexcept;
     void finish_reload(std::int64_t now) noexcept;
+    // A reload of local I/O whose expanded file has the running file's
+    // identity (`conf::expanded_identity`: the same text but for the outer
+    // `config_id` and `process_settings.scan_period`; D-324). False for a
+    // protocol driver, and for a file without one.
+    [[nodiscard]] bool identical_local_reload() const noexcept;
+    // The live path of such a reload (D-324): the running configuration
+    // stays `config_`, which the scan's engine points into, and only the
+    // new version is adopted (`config_id`, its context and size, and
+    // `config_state` 1). The copy just loaded is dropped. No thread is told:
+    // none runs anything new, so the configuration epoch stays.
+    // A new `scan_period` is asked of the running scan (`retime_scan`).
+    void adopt_identical(std::int64_t now) noexcept;
     // The period local I/O scans `config` at: the settings' (tests only),
     // else the file's (13.1, D-317).
     [[nodiscard]] std::int64_t scan_period_of(
@@ -4603,6 +4615,25 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     reload_->file_bytes = result.loaded.file_bytes;
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
+    // An identical file, or one whose period alone changed, is a re-time:
+    // no channel ends, nothing is written, orders in flight carry over (DI
+    // 12's row of the scan period; 13.1; D-324). Every other change of
+    // local I/O is handed over by a rebuild in place (D-404).
+    if (identical_local_reload()) {
+        const std::int64_t now = scada::monotonic_ns();
+        // The record first, then the new version (13.4): after a crash
+        // between the two the stop step still finds what applies. A write
+        // that fails can pass, so the reload is tried again; the heartbeat
+        // meanwhile records the running version again.
+        if (!settings_.running_dir.empty() &&
+            !record_running(reload_->config_id, now)) {
+            pass_reload(reload_->active, reload_->config_id,
+                        "the new version cannot be recorded for the stop step");
+            return;
+        }
+        adopt_identical(now);
+        return;
+    }
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
     if (!plan.ok()) {
         pass_or_refuse_reload(plan.status());
@@ -5282,6 +5313,45 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
             {{"MESSAGE_ID", "driver-pending-writes-capped"},
              {"CHANNEL", config_->channels[capped.channel].name}});
     }
+}
+
+bool Driver::Impl::identical_local_reload() const noexcept {
+    if (!scan_ || config_ == nullptr || reload_ == nullptr ||
+        reload_->config == nullptr) {
+        return false;
+    }
+    const std::optional<Sha256Digest>& running = config_->expanded_identity;
+    const std::optional<Sha256Digest>& loaded =
+        reload_->config->expanded_identity;
+    return running.has_value() && loaded.has_value() && *running == *loaded;
+}
+
+void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    const std::int64_t old_period_ns = scan_period_of(*config_);
+    const std::int64_t new_period_ns = scan_period_of(*reload.config);
+    // As `config_id` below: a later start from the kept configuration (D-213)
+    // scans at the new version's period. Only the main thread reads it.
+    if (owned_) {
+        owned_->scan_period_ns = reload.config->scan_period_ns;
+    }
+    reload.config.reset();  // never `config_`: the engine points into it
+    if (new_period_ns != old_period_ns) {
+        retime_scan(old_period_ns, new_period_ns);
+    }
+    reload.built_ns = reload.loaded_ns;
+    // The running configuration is the new version's now: its own
+    // `config_id` says so, or a later generation change could not reuse it
+    // (`reusable` compares it with the store's; D-213, the C++ review of
+    // PR 500). Written on the main thread, and safe while the scan runs:
+    // only the main thread reads a running configuration's `config_id`
+    // (the loader thread sets it on a configuration it is still building,
+    // and the channel threads never read it). The `config_hash` and the
+    // identity are already the same, by the comparison that led here.
+    if (owned_) {
+        owned_->config_id = reload.config_id;
+    }
+    adopt_applied(now);
 }
 
 std::int64_t Driver::Impl::scan_period_of(
