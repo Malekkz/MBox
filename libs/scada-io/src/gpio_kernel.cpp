@@ -30,11 +30,29 @@ namespace {
 // distribution's): the device directory where a chip's character device
 // appears, and the `gpio` bus of the system file system.
 constexpr std::string_view DEVICE_DIRECTORY = "/dev";
+constexpr std::string_view SYSTEM_FILE_SYSTEM = "/sys";
 constexpr std::string_view GPIO_BUS = "/sys/bus/gpio";
 constexpr std::string_view GPIO_DEVICES = "/sys/bus/gpio/devices";
-constexpr std::string_view ALL_DEVICES = "/sys/devices";
+// The same two places, under a system file system's root.
+constexpr std::string_view CHIP_LINKS = "bus/gpio/devices";
+constexpr std::string_view ALL_DEVICES = "devices";
 constexpr std::string_view CHIP_PREFIX = "gpiochip";
 constexpr std::string_view PLATFORM_BUS = "platform";
+
+// The bus of a device whose `subsystem` link ends in `name`, not
+// `platform` (D-407).
+Bus bus_named(const std::filesystem::path& name) {
+    if (name == "i2c") {
+        return Bus::I2C;
+    }
+    if (name == "spi" || name == "spi_master") {
+        return Bus::SPI;
+    }
+    if (name == "usb") {
+        return Bus::USB;
+    }
+    return Bus::OTHER;
+}
 
 // The ioctl numbers as constants of one type (they are macros of
 // <linux/gpio.h>).
@@ -144,44 +162,8 @@ public:
         return ::ioctl(held_lines, SET_CONFIG, &config) == 0 ? 0 : errno;
     }
 
-    // The chip's device in the system file system, then each device above
-    // it up to the root of all devices: every one that has a bus must be on
-    // the platform bus.
-    [[nodiscard]] Placement placement(
-        std::string_view name) const noexcept override {
-        if (!chip_name(name)) {
-            return Placement::UNKNOWN;
-        }
-        try {
-            std::error_code error;
-            std::filesystem::path link(GPIO_DEVICES);
-            link /= name;
-            const std::filesystem::path device =
-                std::filesystem::canonical(link, error);
-            if (error) {
-                return Placement::UNKNOWN;
-            }
-            const std::filesystem::path root(ALL_DEVICES);
-            bool platform = false;
-            for (std::filesystem::path above = device.parent_path();
-                 above != root && above.has_relative_path() &&
-                 above != above.parent_path();
-                 above = above.parent_path()) {
-                std::error_code read;
-                const std::filesystem::path bus =
-                    std::filesystem::read_symlink(above / "subsystem", read);
-                if (read) {
-                    continue;  // a directory that is no device of a bus
-                }
-                if (bus.filename() != PLATFORM_BUS) {
-                    return Placement::OTHER;
-                }
-                platform = true;
-            }
-            return platform ? Placement::PLATFORM : Placement::UNKNOWN;
-        } catch (const std::bad_alloc&) {
-            return Placement::UNKNOWN;
-        }
+    [[nodiscard]] Bus bus(std::string_view name) const noexcept override {
+        return chip_bus(SYSTEM_FILE_SYSTEM, name);
     }
 
     void close(int descriptor) const noexcept override {
@@ -204,6 +186,54 @@ public:
 };
 
 }  // namespace
+
+Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
+    if (!chip_name(name)) {
+        return Bus::UNKNOWN;
+    }
+    try {
+        const std::filesystem::path base(sysfs_root);
+        std::error_code error;
+        const std::filesystem::path device = std::filesystem::canonical(
+            base / CHIP_LINKS / std::filesystem::path(name), error);
+        if (error) {
+            return Bus::UNKNOWN;
+        }
+        // Where the walk ends, as the walk sees it (a test's tree may sit
+        // under a link).
+        const std::filesystem::path root =
+            std::filesystem::weakly_canonical(base / ALL_DEVICES, error);
+        if (error) {
+            return Bus::UNKNOWN;
+        }
+        // A device outside `devices` is none the walk can place: what lies
+        // above it up to `/` says nothing of a bus.
+        const std::filesystem::path under = device.lexically_relative(root);
+        if (under.empty() || *under.begin() == ".." || under == ".") {
+            return Bus::UNKNOWN;
+        }
+        bool platform = false;
+        // The chip's own device is on the `gpio` bus: the walk starts above.
+        for (std::filesystem::path above = device.parent_path();
+             above != root && above.has_relative_path() &&
+             above != above.parent_path();
+             above = above.parent_path()) {
+            std::error_code read;
+            const std::filesystem::path bus =
+                std::filesystem::read_symlink(above / "subsystem", read);
+            if (read) {
+                continue;  // a directory that is no device of a bus
+            }
+            if (bus.filename() != PLATFORM_BUS) {
+                return bus_named(bus.filename());
+            }
+            platform = true;
+        }
+        return platform ? Bus::PLATFORM : Bus::UNKNOWN;
+    } catch (const std::bad_alloc&) {
+        return Bus::UNKNOWN;
+    }
+}
 
 const Kernel& system_kernel() noexcept {
     static const SystemKernel KERNEL;

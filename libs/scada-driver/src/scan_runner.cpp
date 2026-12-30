@@ -2,6 +2,8 @@
 
 #include "scan_runner.h"
 
+#include "scada/driver/realtime_thread.h"
+
 #include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
@@ -36,6 +38,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -89,6 +92,19 @@ void raise(const Fd& descriptor) noexcept {
     if (::write(descriptor.get(), &one, sizeof(one)) < 0) {
         return;  // EAGAIN: already readable; the flags are read anyway
     }
+}
+
+// Reads an eventfd back to not readable: a wait on it then sleeps until the
+// next `raise` (the flags it stands for are read anyway).
+void drain(const Fd& descriptor) noexcept {
+    if (!descriptor.valid()) {
+        return;
+    }
+    std::uint64_t count = 0;
+    // Nothing to do on a failure (EAGAIN: already not readable); kept, as
+    // GCC's fortified read warns on a result cast to void.
+    const ssize_t got = ::read(descriptor.get(), &count, sizeof(count));
+    static_cast<void>(got);
 }
 
 // The system tags of what the configuration disables (3.5; #517): never
@@ -145,6 +161,16 @@ ScanThread::~ScanThread() {
             [[maybe_unused]] const TagWriter* left = sink.release();
         }
         for (std::unique_ptr<ScanOrderHost>& host : hosts_) {
+            [[maybe_unused]] const ScanOrderHost* left = host.release();
+        }
+        [[maybe_unused]] const ScanWorker* old_worker =
+            retired_.worker.release();
+        [[maybe_unused]] const ScanEngine* old_engine =
+            retired_.engine.release();
+        for (std::unique_ptr<TagWriter>& sink : retired_.sinks) {
+            [[maybe_unused]] const TagWriter* left = sink.release();
+        }
+        for (std::unique_ptr<ScanOrderHost>& host : retired_.hosts) {
             [[maybe_unused]] const ScanOrderHost* left = host.release();
         }
     }
@@ -353,66 +379,103 @@ bool ScanThread::await_begin() noexcept {
 }
 
 Status ScanThread::build() noexcept {
+    Built built;
+    const Status made =
+        build_aside(built, channels_, *opener_, begins_, grace_ns_);
+    if (!made.ok()) {
+        return made;
+    }
+    publish_built(built);
+    return {};
+}
+
+Status ScanThread::build_aside(Built& out,
+                               std::span<const CompiledChannel> channels,
+                               ChannelOpener& opener,
+                               std::vector<ScanBegin>& begins,
+                               std::int64_t grace_ns, const ScanEngine* old,
+                               std::span<const EngineCarry> carry) noexcept {
     // On this thread: the sinks write the tags of its owner (scada_tag.h:
-    // one thread writes an owner's tags), and the engine's create publishes
-    // each point's first state through them.
+    // one thread writes an owner's tags). Nothing is written here: the
+    // engine is made with `publish` false, and `publish_built` writes the
+    // first states, past a rebuild's point of no return (C++ (e)).
     try {
-        if (begins_.size() != channels_.size()) {
+        if (begins.size() != channels.size()) {
             return {StatusCode::INTERNAL, "handles for another channel count"};
         }
-        sinks_.reserve(channels_.size());
-        hosts_.reserve(channels_.size());
-        served_.reserve(channels_.size());
-        for (std::size_t index = 0; index < channels_.size(); ++index) {
-            const CompiledChannel& channel = channels_[index];
-            ScanBegin& each = begins_[index];
+        out.channels = channels;
+        out.sinks.reserve(channels.size());
+        out.hosts.reserve(channels.size());
+        out.served.reserve(channels.size());
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            const CompiledChannel& channel = channels[index];
+            ScanBegin& each = begins[index];
             Result<PendingRoom> room =
                 try_pending_room(channel, {}, each.points.handles.size());
             if (!room.ok()) {
                 return room.status();
             }
-            sinks_.push_back(std::make_unique<TagWriter>(
+            out.sinks.push_back(std::make_unique<TagWriter>(
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
-            publish_disabled(*sinks_.back(), channel);
             // The engine writes each device's state as it changes (D-344).
-            sinks_.back()->write_states_at_once();
-            hosts_.push_back(
-                std::make_unique<TagHost>(ctx_, channel, *sinks_.back(),
+            out.sinks.back()->write_states_at_once();
+            out.hosts.push_back(
+                std::make_unique<TagHost>(ctx_, channel, *out.sinks.back(),
                                           std::move(each.watch), refusals_));
-            served_.push_back(ScanChannel{.compiled = &channel,
-                                          .state = nullptr,
-                                          .slot = &opener_->slot(index),
-                                          .mailbox = &opener_->mailbox(index),
-                                          .tags = sinks_.back().get(),
-                                          .link = each.link,
-                                          .host = hosts_.back().get(),
-                                          .generation = each.generation,
-                                          .config_epoch = each.config_epoch});
+            out.served.push_back(
+                ScanChannel{.compiled = &channel,
+                            .state = nullptr,
+                            .slot = &opener.slot(index),
+                            .mailbox = &opener.mailbox(index),
+                            .tags = out.sinks.back().get(),
+                            .link = each.link,
+                            .host = out.hosts.back().get(),
+                            .generation = each.generation,
+                            .config_epoch = each.config_epoch});
         }
-        begins_.clear();
-        Result<std::unique_ptr<ScanEngine>> made = ScanEngine::create(
-            *hal_, served_, *clock_, FailSafeSettings{.grace_ns = grace_ns_});
+        begins.clear();
+        Result<std::unique_ptr<ScanEngine>> made =
+            ScanEngine::create(*hal_, out.served, *clock_,
+                               FailSafeSettings{.grace_ns = grace_ns}, false);
         if (!made.ok()) {
             return made.status();
         }
-        engine_ = std::move(made).value();
-        // Every system tag with its value before the first cycle (9.1;
-        // #518), outside the cycle.
-        publish_system(true, false);
-        for (const std::unique_ptr<TagWriter>& sink : sinks_) {
-            sink->notify();
+        out.engine = std::move(made).value();
+        if (old != nullptr && !carry.empty()) {
+            // Before anything is published: a carried device is not
+            // published again (publish_first).
+            out.engine->carry_from(*old, carry);
         }
-        worker_holder_ =
-            std::make_unique<ScanWorker>(*engine_, period_, priority_);
+        out.worker =
+            std::make_unique<ScanWorker>(*out.engine, period_, priority_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
-    worker_holder_->set_log(log_);
-    worker_holder_->assume_realtime_for_tests(assume_realtime_);
-    worker_holder_->set_cycle_hook(&ScanThread::after_cycle, this);
-    engine_ready_.store(engine_.get(), std::memory_order_release);
+    out.worker->set_log(log_);
+    out.worker->assume_realtime_for_tests(assume_realtime_);
+    out.worker->set_cycle_hook(&ScanThread::after_cycle, this);
     return {};
+}
+
+void ScanThread::publish_built(Built& built) noexcept {
+    sink_channels_ = built.channels;
+    sinks_ = std::move(built.sinks);
+    hosts_ = std::move(built.hosts);
+    served_ = std::move(built.served);
+    engine_ = std::move(built.engine);
+    worker_holder_ = std::move(built.worker);
+    for (std::size_t index = 0; index < sinks_.size(); ++index) {
+        publish_disabled(*sinks_[index], sink_channels_[index]);
+    }
+    engine_->publish_first();
+    // Every system tag with its value before the first cycle (9.1;
+    // #518), outside the cycle.
+    publish_system(true, false);
+    for (const std::unique_ptr<TagWriter>& sink : sinks_) {
+        sink->notify();
+    }
+    engine_ready_.store(engine_.get(), std::memory_order_release);
 }
 
 SCADA_RT void ScanThread::publish_system(bool all, bool counters_now) noexcept {
@@ -420,8 +483,8 @@ SCADA_RT void ScanThread::publish_system(bool all, bool counters_now) noexcept {
     for (std::size_t index = 0; index < sinks_.size(); ++index) {
         LocalChannel* const local = engine_->local(index);
         if (local != nullptr) {
-            sinks_[index]->publish_local(*local, channels_[index], now, all,
-                                         counters_now);
+            sinks_[index]->publish_local(*local, sink_channels_[index], now,
+                                         all, counters_now);
         }
     }
 }
@@ -432,8 +495,8 @@ void ScanThread::publish_stopped() noexcept {
     publish_system(false, true);
     bool wrote = false;
     for (std::size_t index = 0; index < sinks_.size(); ++index) {
-        if (channels_[index].enabled) {
-            sinks_[index]->stopped_system(channels_[index]);
+        if (sink_channels_[index].enabled) {
+            sinks_[index]->stopped_system(sink_channels_[index]);
         }
         sinks_[index]->write_pending();
         wrote = sinks_[index]->take_written() || wrote;
@@ -506,22 +569,172 @@ void ScanThread::run() noexcept {
         fail(built);
         return;
     }
-    // Published before the flag is read again: a stop requested from here
-    // on reaches the worker (request_stop()).
     if (named != 0) {
         log_unnamed(named);
     }
     if (built_hold_ != nullptr) {
         built_hold_(built_hold_context_);
     }
-    worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
-    phase_.store(Phase::RUNNING, std::memory_order_release);
-    if (!stop_.load(std::memory_order_seq_cst)) {
-        worker_holder_->run();
+    serve();
+}
+
+void ScanThread::serve() noexcept {
+    for (;;) {
+        // Published before the flag is read again: a stop requested from
+        // here on reaches this worker (request_stop()); one racing the end
+        // of a rebuild reaches the old worker, harmless in `retired_`, or
+        // this one (C++ (b)).
+        worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
+        phase_.store(Phase::RUNNING, std::memory_order_release);
+        if (!stop_.load(std::memory_order_seq_cst)) {
+            worker_holder_->run();
+        }
+        // Outside the cycle: the loop has ended, for a stop or a pause. A
+        // stop wins over a pause asked at the same time.
+        if (stop_.load(std::memory_order_seq_cst) ||
+            rebuild_.load(std::memory_order_acquire) != Rebuild::PAUSING) {
+            publish_stopped();
+            phase_.store(Phase::DONE, std::memory_order_release);
+            return;
+        }
+        // The rebuild allocates under the normal scheduler, so that a large
+        // configuration starves neither the main nor the command thread;
+        // the new worker asks for SCHED_FIFO again, as at the start (C++
+        // (g)). Refused: the rebuild goes on, only less politely.
+        (void)leave_realtime();
+        rebuild_.store(Rebuild::PAUSED, std::memory_order_release);
+        if (!await_rebuild()) {
+            // A stop while paused ends as a stop while running: the old
+            // sinks, which still serve, publish the states after it.
+            publish_stopped();
+            phase_.store(Phase::DONE, std::memory_order_release);
+            return;
+        }
+        if (!rebuild_now()) {
+            return;  // ended as a stop or a failed build
+        }
     }
-    // Outside the cycle: the loop has ended.
-    publish_stopped();
-    phase_.store(Phase::DONE, std::memory_order_release);
+}
+
+bool ScanThread::await_rebuild() noexcept {
+    for (;;) {
+        if (stopping()) {
+            return false;
+        }
+        if (rebuild_given_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::array<pollfd, 2> entries{
+            pollfd{.fd = stop_fd_.get(), .events = POLLIN, .revents = 0},
+            pollfd{.fd = begin_fd_.get(), .events = POLLIN, .revents = 0}};
+        // An interrupted or failed wait is a wake like any other.
+        (void)::ppoll(entries.data(), entries.size(), nullptr, nullptr);
+        drain(begin_fd_);
+        waits_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool ScanThread::rebuild_now() noexcept {
+    Built built;
+    const Status made =
+        build_aside(built, given_channels_, *given_opener_, given_begins_,
+                    given_grace_ns_, engine_.get(), given_carry_);
+    if (!made.ok()) {
+        // As a start's failed build (C++ (f)): the old sinks, which still
+        // serve, publish the states after it, and the thread ends with the
+        // failure; the driver takes its run-end path.
+        publish_stopped();
+        fail(made);
+        return false;
+    }
+    if (aside_hold_ != nullptr) {
+        aside_hold_(aside_hold_context_);
+    }
+    if (stop_.load(std::memory_order_seq_cst)) {
+        // Before the point of no return (C++ (e)): nothing new was written;
+        // the new set is dropped and the old sinks publish the stop.
+        publish_stopped();
+        phase_.store(Phase::DONE, std::memory_order_release);
+        return false;
+    }
+    // The point of no return: the old set is retired whole, alive until the
+    // main thread releases it (`release_retired`), and the new one serves.
+    // A stop from here on ends the new engine, with the new sinks.
+    retired_ = Built{.channels = sink_channels_,
+                     .sinks = std::move(sinks_),
+                     .hosts = std::move(hosts_),
+                     .served = std::move(served_),
+                     .engine = std::move(engine_),
+                     .worker = std::move(worker_holder_)};
+    retired_held_.store(true, std::memory_order_release);
+    priority_ = given_priority_;
+    log_ = std::move(given_log_);
+    publish_built(built);
+    if (rebuilt_hold_ != nullptr) {
+        rebuilt_hold_(rebuilt_hold_context_);
+    }
+    rebuild_given_.store(false, std::memory_order_release);
+    rebuild_.store(Rebuild::NONE, std::memory_order_release);
+    rebuilds_.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool ScanThread::pause_for_rebuild() noexcept {
+    // Once per running period, with nothing retired (C++ (a)).
+    if (phase() != Phase::RUNNING ||
+        retired_held_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    Rebuild expected = Rebuild::NONE;
+    if (!rebuild_.compare_exchange_strong(expected, Rebuild::PAUSING,
+                                          std::memory_order_acq_rel)) {
+        return false;
+    }
+    ScanWorker* const worker = worker_.load(std::memory_order_seq_cst);
+    if (worker != nullptr) {
+        worker->request_stop();
+    }
+    return true;
+}
+
+bool ScanThread::paused() const noexcept {
+    return rebuild_.load(std::memory_order_acquire) == Rebuild::PAUSED;
+}
+
+bool ScanThread::rebuild(std::span<const CompiledChannel> channels,
+                         ChannelOpener& opener, int priority,
+                         std::shared_ptr<LogQueue> log,
+                         std::vector<ScanBegin> begins,
+                         std::vector<EngineCarry> carry,
+                         std::int64_t control_attach_grace_ns) noexcept {
+    if (!paused() || rebuild_given_.load(std::memory_order_acquire) ||
+        channels.empty()) {
+        return false;
+    }
+    // Stored, then handed over with release, as `begin` is (C++ (d)); the
+    // main thread alone writes `channels_` while paused.
+    given_channels_ = channels;
+    given_opener_ = &opener;
+    given_priority_ = priority;
+    given_log_ = std::move(log);
+    given_begins_ = std::move(begins);
+    given_carry_ = std::move(carry);
+    given_grace_ns_ = control_attach_grace_ns;
+    channels_ = channels;
+    opener_ = &opener;
+    rebuild_given_.store(true, std::memory_order_release);
+    raise(begin_fd_);
+    return true;
+}
+
+bool ScanThread::release_retired() noexcept {
+    if (!retired_held_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // The scan thread no longer touches it once it was retired.
+    retired_ = Built{};
+    retired_held_.store(false, std::memory_order_release);
+    return true;
 }
 
 std::unique_ptr<ChannelThread> ScanRunner::make_writer(
@@ -546,43 +759,7 @@ Status ScanRunner::assign(ChannelThread& thread,
     // release, before its opener went.
     (void)join_helpers();
     try {
-        opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
-        keys_.clear();
-        for (std::size_t index = 0; index < channels.size(); ++index) {
-            for (std::size_t device = 0;
-                 device < channels[index].devices.size(); ++device) {
-                keys_.emplace_back(index, device);
-            }
-        }
-        demotions_.emplace(keys_.size());
-        kinds_logged_.assign(keys_.size(), false);
-        stalls_.emplace(channels.size());
-        slow_.emplace(channels.size());
-        slow_records_.reserve(2 * channels.size());
-        slow_seen_.assign(channels.size(), 0);
-        slow_unarmed_.assign(channels.size(), 0);
-        slow_logged_cycles_.assign(channels.size(), 0);
-        refusal_logged_.assign(channels.size(), false);
-        helpers_.clear();
-        helpers_.resize(channels.size());
-        // A look gives at most a record and a summary of each kind per
-        // device.
-        records_.reserve(4 * keys_.size());
-        stall_records_.reserve(2 * channels.size());
-        output_keys_.clear();
-        for (std::size_t index = 0; index < channels.size(); ++index) {
-            std::size_t outputs = 0;
-            for (const CompiledDevice& device : channels[index].devices) {
-                outputs += device.outputs.size();
-            }
-            for (std::size_t output = 0; output < outputs; ++output) {
-                output_keys_.emplace_back(index, output);
-            }
-        }
-        uncertain_seen_.assign(output_keys_.size(), 0);
-        uncertain_limit_.emplace(1, output_keys_.size());
-        // A record and a summary per output at most.
-        uncertain_records_.reserve(2 * output_keys_.size());
+        take(make_records(channels, clock));
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -592,15 +769,149 @@ Status ScanRunner::assign(ChannelThread& thread,
     channels_ = channels;
     opener_->set_helper_host(this);
     opener_->set_log(std::move(main_log));
+    mark_moved(channels, *opener_);
+    scan->assign(channels, *opener_, priority, std::move(scan_log));
+    return {};
+}
+
+ScanRunner::Records ScanRunner::make_records(
+    std::span<const CompiledChannel> channels, const Clock& clock) const {
+    Records out;
+    out.channels = channels;
+    out.opener = std::make_unique<ChannelOpener>(*hal_, channels, clock);
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        for (std::size_t device = 0; device < channels[index].devices.size();
+             ++device) {
+            out.keys.emplace_back(index, device);
+        }
+    }
+    out.demotions.emplace(out.keys.size());
+    out.kinds_logged.assign(out.keys.size(), false);
+    out.stalls.emplace(channels.size());
+    out.slow.emplace(channels.size());
+    out.slow_seen.assign(channels.size(), 0);
+    out.slow_unarmed.assign(channels.size(), 0);
+    out.slow_logged_cycles.assign(channels.size(), 0);
+    out.refusal_logged.assign(channels.size(), false);
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        std::size_t outputs = 0;
+        for (const CompiledDevice& device : channels[index].devices) {
+            outputs += device.outputs.size();
+        }
+        for (std::size_t output = 0; output < outputs; ++output) {
+            out.output_keys.emplace_back(index, output);
+        }
+    }
+    out.uncertain_seen.assign(out.output_keys.size(), 0);
+    out.uncertain_limit.emplace(1, out.output_keys.size());
+    // A look gives at most a record and a summary of each kind per device,
+    // a record and a summary per output.
+    out.slow_records.reserve(2 * channels.size());
+    out.records.reserve(4 * out.keys.size());
+    out.stall_records.reserve(2 * channels.size());
+    out.uncertain_records.reserve(2 * out.output_keys.size());
+    out.helpers.resize(channels.size());
+    return out;
+}
+
+void ScanRunner::mark_moved(std::span<const CompiledChannel> channels,
+                            ChannelOpener& opener) const noexcept {
     // A channel moved in an earlier generation stays on a helper (D-410),
     // found by its name: the reload may have changed its index.
     for (std::size_t index = 0; index < channels.size(); ++index) {
         if (std::ranges::find(moved_, channels[index].name) != moved_.end()) {
-            opener_->mark_moved(index);
+            opener.mark_moved(index);
         }
     }
-    scan->assign(channels, *opener_, priority, std::move(scan_log));
+}
+
+void ScanRunner::take(Records records) noexcept {
+    opener_ = std::move(records.opener);
+    keys_ = std::move(records.keys);
+    demotions_ = std::move(records.demotions);
+    kinds_logged_ = std::move(records.kinds_logged);
+    stalls_ = std::move(records.stalls);
+    slow_ = std::move(records.slow);
+    slow_seen_ = std::move(records.slow_seen);
+    slow_unarmed_ = std::move(records.slow_unarmed);
+    slow_logged_cycles_ = std::move(records.slow_logged_cycles);
+    refusal_logged_ = std::move(records.refusal_logged);
+    output_keys_ = std::move(records.output_keys);
+    uncertain_seen_ = std::move(records.uncertain_seen);
+    uncertain_limit_ = std::move(records.uncertain_limit);
+    channels_ = records.channels;
+    slow_records_ = std::move(records.slow_records);
+    records_ = std::move(records.records);
+    stall_records_ = std::move(records.stall_records);
+    uncertain_records_ = std::move(records.uncertain_records);
+    helpers_ = std::move(records.helpers);
+}
+
+bool ScanRunner::pause() noexcept {
+    if (scan_ == nullptr || next_ != nullptr || retired_opener_ != nullptr ||
+        !scan_->pause_for_rebuild()) {
+        return false;
+    }
+    paused_engine_ = scan_->engine();
+    rebuilds_seen_ = scan_->rebuilds();
+    return true;
+}
+
+Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
+                           std::vector<ScanBegin> begins,
+                           std::vector<EngineCarry> carry, int priority,
+                           std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (scan_ == nullptr || !scan_->paused() || next_ != nullptr ||
+        channels.empty()) {
+        return {StatusCode::FAILED_PRECONDITION, "the scan is not paused"};
+    }
+    if (std::ranges::any_of(
+            helpers_, [](const auto& helper) { return helper != nullptr; })) {
+        return {StatusCode::FAILED_PRECONDITION, "a helper still runs"};
+    }
+    try {
+        next_ = std::make_unique<Records>(make_records(channels, *clock_));
+    } catch (const std::bad_alloc&) {
+        next_.reset();
+        return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the rebuild"};
+    }
+    next_->opener->set_helper_host(this);
+    next_->opener->set_log(log_);
+    mark_moved(channels, *next_->opener);
+    if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
+                        std::move(begins), std::move(carry))) {
+        next_.reset();
+        return {StatusCode::FAILED_PRECONDITION,
+                "the scan refused the rebuild"};
+    }
     return {};
+}
+
+bool ScanRunner::rebuilt() noexcept {
+    if (scan_->rebuilds() == rebuilds_seen_) {
+        return false;
+    }
+    // The old engine is retired, alive until release_retired: what its
+    // journal still holds is posted before the new one's (8.13.5).
+    if (journal_ != nullptr && paused_engine_ != nullptr) {
+        (void)journal_->drain_last(*paused_engine_);
+    }
+    journal_.reset();
+    paused_engine_ = nullptr;
+    retired_opener_ = std::move(opener_);
+    take(std::move(*next_));
+    next_.reset();
+    rebuilds_seen_ = scan_->rebuilds();
+    return true;
+}
+
+bool ScanRunner::release_retired() noexcept {
+    if (scan_ == nullptr || retired_opener_ == nullptr ||
+        !scan_->release_retired()) {
+        return false;
+    }
+    retired_opener_.reset();
+    return true;
 }
 
 Status ScanRunner::retime(ChannelThread& thread,
@@ -614,6 +925,12 @@ Status ScanRunner::retime(ChannelThread& thread,
 
 std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     if (opener_ == nullptr) {
+        return NEVER_NS;
+    }
+    // Paused for a rebuild, or rebuilding: the records are by the old
+    // channels, the scan's by the new ones soon; nothing is opened or
+    // logged until the swap (C++ (c)).
+    if (paused_engine_ != nullptr && !rebuilt()) {
         return NEVER_NS;
     }
     // Before the opener: a move is not an open, and goes at every poll, a

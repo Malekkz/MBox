@@ -12,6 +12,8 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/raw_value.h"
+#include "scada/io/gpio_kernel.h"
+#include "scada/io/io_hal.h"
 
 #include <gtest/gtest.h>
 
@@ -87,11 +89,16 @@ Text lamp(std::string_view name, std::string_view line,
     return out;
 }
 
-// A configuration of one `gpio` channel on the chip `chip`.
+// A configuration of one `gpio` channel on the chip `chip`, with `scan` if
+// one is given.
 struct Version {
-    explicit Version(const Text& text, std::string_view chip = "board") {
+    explicit Version(const Text& text, std::string_view chip = "board",
+                     std::string_view scan = {}) {
         std::string channel = "backend: gpio, chip: ";
         channel += chip;
+        if (!scan.empty()) {
+            channel.append(", scan: ").append(scan);
+        }
         compiled =
             test::compile_io(test::io_tree(channel, text.points, text.outputs));
     }
@@ -662,6 +669,77 @@ TEST(GpioHandOver, AnotherChipIsHandedOver) {
     ASSERT_EQ(board.request(old, next, *state), HalStatus::OK);
     EXPECT_TRUE(board.held().empty());
     EXPECT_EQ(board.kernel.held_offsets(1), (Offsets{1, 5}));
+    board.close(next, *state);
+}
+
+// --- Where the channel runs (D-407) -----------------------------------------
+
+// The placement a hand-over leaves: the old one after the first half, which
+// changes nothing of the channel but its lines, and `next`'s after the
+// second, which the framework places the state by (13.5).
+struct Placed {
+    bool helper;
+    driver::PlacementReason reason;
+    gpio::Bus bus;
+
+    friend bool operator==(const Placed&, const Placed&) = default;
+};
+
+Placed placed(const Board& board, const Version& version,
+              const HalChannelState& lines) {
+    const driver::HalPlacement placement =
+        board.hal->placement(version.channel(), lines);
+    return {.helper = placement.helper,
+            .reason = placement.reason,
+            .bus = placement.bus};
+}
+
+// A channel of inputs on an expander, `every_cycle` and then `auto`: from
+// the scan thread to a helper; and back.
+TEST(GpioHandOver, TheNextScanPlacesTheChannel) {
+    Board board;
+    board.kernel.chip_model.at(0).bus = gpio::Bus::I2C;
+    const Version scanned(in("x", "5"), "board", "every_cycle");
+    const Version helped(in("x", "5"));
+    const Placed on_scan{.helper = false,
+                         .reason = driver::PlacementReason::SCAN_EXPLICIT,
+                         .bus = gpio::Bus::I2C};
+    const Placed on_helper{.helper = true,
+                           .reason = driver::PlacementReason::AUTO_OFF_PLATFORM,
+                           .bus = gpio::Bus::I2C};
+    const auto state = board.opened(scanned);
+    EXPECT_EQ(placed(board, scanned, *state), on_scan);
+    ASSERT_EQ(board.release(scanned, helped, *state), HalStatus::OK);
+    EXPECT_EQ(placed(board, helped, *state), on_scan);
+    ASSERT_EQ(board.request(scanned, helped, *state), HalStatus::OK);
+    EXPECT_EQ(placed(board, helped, *state), on_helper);
+    ASSERT_EQ(board.release(helped, scanned, *state), HalStatus::OK);
+    ASSERT_EQ(board.request(helped, scanned, *state), HalStatus::OK);
+    EXPECT_EQ(placed(board, scanned, *state), on_scan);
+    board.close(scanned, *state);
+}
+
+// The same channel moved to a chip on another bus: placed by the new chip's
+// bus, with its call bound.
+TEST(GpioHandOver, AnotherChipPlacesTheChannelByItsBus) {
+    Board board;
+    board.kernel.add_chip("gpiochip1", "second", 8);
+    board.kernel.chip_model.at(1).bus = gpio::Bus::SPI;
+    const Version old(in("x", "5"));
+    const Version next(in("x", "5"), "second");
+    const auto state = board.opened(old);
+    EXPECT_EQ(placed(board, old, *state),
+              (Placed{.helper = false,
+                      .reason = driver::PlacementReason::AUTO_PLATFORM,
+                      .bus = gpio::Bus::PLATFORM}));
+    ASSERT_EQ(board.release(old, next, *state), HalStatus::OK);
+    ASSERT_EQ(board.request(old, next, *state), HalStatus::OK);
+    EXPECT_EQ(placed(board, next, *state),
+              (Placed{.helper = true,
+                      .reason = driver::PlacementReason::AUTO_OFF_PLATFORM,
+                      .bus = gpio::Bus::SPI}));
+    EXPECT_EQ(board.hal->placement(next.channel(), *state).call_bound_ns,
+              GPIO_OFF_PLATFORM_CALL_BOUND_NS);
     board.close(next, *state);
 }
 

@@ -162,6 +162,20 @@ public:
         built_hold_ = hold;
         built_hold_context_ = context;
     }
+    // For tests only, main thread, before `rebuild`: called on the scan
+    // thread once a rebuild has published its set, before its worker runs;
+    // none by default.
+    void set_rebuilt_hold(void (*hold)(void*), void* context) noexcept {
+        rebuilt_hold_ = hold;
+        rebuilt_hold_context_ = context;
+    }
+    // For tests only, main thread, before `rebuild`: called on the scan
+    // thread once a rebuild's set is built aside, before its point of no
+    // return (the stop check); none by default.
+    void set_aside_hold(void (*hold)(void*), void* context) noexcept {
+        aside_hold_ = hold;
+        aside_hold_context_ = context;
+    }
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -179,6 +193,41 @@ public:
     // counted from the engine's build.
     void begin(std::vector<ScanBegin> channels,
                std::int64_t control_attach_grace_ns = 0) noexcept;
+    // A rebuild in place (d2d-1; D-404): the same thread, the only writer
+    // of its owner's tags (TD 13.2), serves another configuration's
+    // channels without a 9.1 and without the states of a stop.
+    //
+    // Main thread, while RUNNING with nothing retired: the worker's loop
+    // ends at its next cycle boundary, as at a stop, but the thread then
+    // publishes no stopped state and waits PAUSED for `rebuild` or a stop.
+    // Once per running period; false, and nothing changes, when refused.
+    [[nodiscard]] bool pause_for_rebuild() noexcept;
+    // Any thread: the loop has ended for a rebuild, and the thread waits
+    // (or builds): no cycle runs.
+    [[nodiscard]] bool paused() const noexcept;
+    // Main thread, once `paused`: the new channels, opener, priority, log
+    // and handles, as `assign` and `begin` give them (borrowed; they
+    // outlive the thread). Stored, then handed over with release, as
+    // `begin` is. The thread builds them aside, writing nothing, checks for
+    // a stop, then retires the old set and runs the new. False, and nothing
+    // changes, when not paused or already given.
+    // `carry`, by the new channel's index: what each takes over of the old
+    // engine (ScanEngine::carry_from), so that the rebuild shows nothing on
+    // any display; empty, nothing.
+    [[nodiscard]] bool rebuild(
+        std::span<const CompiledChannel> channels, ChannelOpener& opener,
+        int priority, std::shared_ptr<LogQueue> log,
+        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry = {},
+        std::int64_t control_attach_grace_ns = 0) noexcept;
+    // Any thread: the rebuilds run so far; the main thread swaps what it
+    // keeps by channel when it sees this move (C++ (c)).
+    [[nodiscard]] std::uint64_t rebuilds() const noexcept {
+        return rebuilds_.load(std::memory_order_acquire);
+    }
+    // Main thread, once a rebuild runs: frees the old worker, engine, sinks
+    // and hosts it retired, and allows the next pause. False when nothing
+    // is retired.
+    [[nodiscard]] bool release_retired() noexcept;
     // Main thread: where its looks at the refused regions go (#308).
     [[nodiscard]] RefusalHandover& refusals() noexcept { return refusals_; }
     // The engine once it is built, else null: for its journal, whose one
@@ -230,6 +279,34 @@ private:
     // After the last cycle: the counters' last values, the states after the
     // stop, and one wake-only notify (D-331). Not real-time.
     void publish_stopped() noexcept;
+    // The set one assignment builds: what a rebuild makes aside, and
+    // retires.
+    struct Built {
+        std::span<const CompiledChannel> channels;
+        std::vector<std::unique_ptr<TagWriter>> sinks;
+        std::vector<std::unique_ptr<ScanOrderHost>> hosts;
+        std::vector<ScanChannel> served;
+        std::unique_ptr<ScanEngine> engine;
+        std::unique_ptr<ScanWorker> worker;
+    };
+    // Builds `out` for `channels` from `begins`, writing nothing (the
+    // engine made with `publish` false), so that a stop may still drop it.
+    // `carry` is taken over from `old`, when given.
+    [[nodiscard]] Status build_aside(
+        Built& out, std::span<const CompiledChannel> channels,
+        ChannelOpener& opener, std::vector<ScanBegin>& begins,
+        std::int64_t grace_ns, const ScanEngine* old = nullptr,
+        std::span<const EngineCarry> carry = {}) noexcept;
+    // Past the point of no return: the set built becomes the current one,
+    // and its first states are written.
+    void publish_built(Built& built) noexcept;
+    // The worker's loop, then what follows it: a stop, or a pause and a
+    // rebuild, again and again.
+    void serve() noexcept;
+    // PAUSED: waits for `rebuild` or a stop; true for a rebuild.
+    [[nodiscard]] bool await_rebuild() noexcept;
+    // Builds what `rebuild` gave; false when the thread is to end.
+    [[nodiscard]] bool rebuild_now() noexcept;
     void fail(Status status) noexcept;
     [[nodiscard]] bool stopping() const noexcept {
         return stop_.load(std::memory_order_acquire);
@@ -246,6 +323,10 @@ private:
     int priority_ = 0;
     void (*built_hold_)(void*) = nullptr;
     void* built_hold_context_ = nullptr;
+    void (*rebuilt_hold_)(void*) = nullptr;
+    void (*aside_hold_)(void*) = nullptr;
+    void* aside_hold_context_ = nullptr;
+    void* rebuilt_hold_context_ = nullptr;
     bool assume_realtime_ = false;
 
     std::span<const CompiledChannel> channels_;
@@ -275,6 +356,25 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<Phase> phase_{Phase::STARTING};
     std::atomic<std::uint64_t> waits_{0};
+    // The rebuild in place: where it is, what `rebuild` gave (written by
+    // the main thread while paused, read by this one after `rebuild_given_`
+    // with acquire), and the set retired.
+    enum class Rebuild : std::uint8_t { NONE = 0, PAUSING, PAUSED };
+    std::atomic<Rebuild> rebuild_{Rebuild::NONE};
+    std::atomic<bool> rebuild_given_{false};
+    std::atomic<std::uint64_t> rebuilds_{0};
+    std::span<const CompiledChannel> given_channels_;
+    ChannelOpener* given_opener_ = nullptr;
+    int given_priority_ = 0;
+    std::shared_ptr<LogQueue> given_log_;
+    std::vector<ScanBegin> given_begins_;
+    std::vector<EngineCarry> given_carry_;
+    std::int64_t given_grace_ns_ = 0;
+    // The channels the current sinks serve: the scan thread's, apart from
+    // `channels_`, which the main thread replaces while paused (C++ (d)).
+    std::span<const CompiledChannel> sink_channels_;
+    Built retired_;
+    std::atomic<bool> retired_held_{false};
     std::atomic<std::uint64_t> refused_{0};
     std::atomic<std::uint64_t> wakes_{0};
     std::atomic<std::uint64_t> refused_wakes_{0};
@@ -389,6 +489,30 @@ public:
                                 const Clock& clock, int priority,
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+    // The rebuild in place (d2d-1; D-404), main thread. `pause` asks the
+    // scan to pause (ScanThread::pause_for_rebuild); from then on `poll`
+    // opens nothing and logs nothing (C++ (c)) until it sees the rebuild
+    // run. False when the scan refused.
+    [[nodiscard]] bool pause() noexcept;
+    // Whether the scan paused, waiting for `rebuild`.
+    [[nodiscard]] bool paused() const noexcept {
+        return scan_ != nullptr && scan_->paused();
+    }
+    // Once paused, with every helper joined: the opener and the records
+    // for `channels` (which outlive them) are built aside, and the scan is
+    // given them (ScanThread::rebuild, with `carry`). `poll` swaps them in
+    // once it sees the rebuild run. RESOURCE_EXHAUSTED without memory;
+    // FAILED_PRECONDITION when not paused or a helper still runs.
+    [[nodiscard]] Status rebuild(std::span<const CompiledChannel> channels,
+                                 std::vector<ScanBegin> begins,
+                                 std::vector<EngineCarry> carry, int priority,
+                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+    // A rebuild was given, and `poll` has not yet seen it run.
+    [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
+    // Once the rebuild runs: frees what it retired, the old opener with
+    // the scan's old set, and allows the next pause. False when nothing is
+    // retired.
+    [[nodiscard]] bool release_retired() noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
     // (13.5), then the devices' demotions logged (D-344), then the outputs
     // reopened at hold (io-output-level-uncertain; D-351), then the
@@ -549,6 +673,44 @@ private:
     };
     bool log_uncertain_record(const Uncertain& record) noexcept;
 
+    // What one assignment's channels need: the opener and the records kept
+    // by channel, device and output. Built aside for a rebuild, so that the
+    // swap is one move on the main thread (C++ (c)).
+    struct Records {
+        std::unique_ptr<ChannelOpener> opener;
+        std::vector<std::pair<std::size_t, std::size_t>> keys;
+        std::optional<DemotionLog> demotions;
+        std::vector<bool> kinds_logged;
+        std::optional<StallLog> stalls;
+        std::optional<StallLog> slow;
+        std::vector<std::uint64_t> slow_seen;
+        std::vector<std::uint64_t> slow_unarmed;
+        std::vector<std::uint64_t> slow_logged_cycles;
+        std::vector<bool> refusal_logged;
+        std::vector<std::pair<std::size_t, std::size_t>> output_keys;
+        std::vector<std::uint64_t> uncertain_seen;
+        std::optional<LogLimit> uncertain_limit;
+        std::span<const CompiledChannel> channels;
+        // The buffers one look reuses, with their room taken here.
+        std::vector<StallLog::Record> slow_records;
+        std::vector<DemotionLog::Record> records;
+        std::vector<StallLog::Record> stall_records;
+        std::vector<Uncertain> uncertain_records;
+        std::vector<std::unique_ptr<HelperThread>> helpers;
+    };
+    // May throw std::bad_alloc.
+    [[nodiscard]] Records make_records(
+        std::span<const CompiledChannel> channels, const Clock& clock) const;
+    // Marks on `opener` each of `channels` that 13.1's rule moved in this
+    // process (`moved_`), by name: every open places it on a helper (D-410).
+    void mark_moved(std::span<const CompiledChannel> channels,
+                    ChannelOpener& opener) const noexcept;
+    // The records made the runner's: moves only.
+    void take(Records records) noexcept;
+    // `poll` while a rebuild runs: swaps the records in once the scan has
+    // rebuilt; true when it did (and the poll goes on).
+    [[nodiscard]] bool rebuilt() noexcept;
+
     const Hal* hal_;
     std::int64_t period_ns_;
     TagWakeFn wake_;
@@ -593,6 +755,14 @@ private:
     std::vector<std::uint64_t> uncertain_seen_;
     std::optional<LogLimit> uncertain_limit_;
     std::vector<Uncertain> uncertain_records_;
+
+    // The rebuild in place: the records built aside, the old engine whose
+    // journal is drained at the swap, the scan's rebuilds seen, and the
+    // old opener, alive as long as the scan's retired set.
+    std::unique_ptr<Records> next_;
+    ScanEngine* paused_engine_ = nullptr;
+    std::uint64_t rebuilds_seen_ = 0;
+    std::unique_ptr<ChannelOpener> retired_opener_;
 };
 
 }  // namespace scada::driver::detail

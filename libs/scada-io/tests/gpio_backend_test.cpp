@@ -33,6 +33,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -476,24 +477,7 @@ INSTANTIATE_TEST_SUITE_P(
                      kernel.requests_refused = 2;
                  },
                  HalStatus::FAILED, "the lines could not be requested: ENXIO",
-                 "a"},
-        OpenCase{"AChipNotMemoryMapped", input("a", "1"), "",
-                 [](FakeKernel& kernel) {
-                     board_of_8(kernel);
-                     kernel.chip_model[0].placement = gpio::Placement::OTHER;
-                 },
-                 HalStatus::FAILED,
-                 "gpiochip0 is not memory-mapped, or its bus is unknown: it "
-                 "needs a helper thread (DI 13.1)"},
-        OpenCase{"AChipOfAnUnknownBus", input("a", "1"), "",
-                 [](FakeKernel& kernel) {
-                     board_of_8(kernel);
-                     kernel.chip_model[0].placement = gpio::Placement::UNKNOWN;
-                 },
-                 HalStatus::FAILED, "it needs a helper thread"},
-        OpenCase{"ScanByAHelper", input("a", "1"),
-                 "backend: gpio, chip: board, scan: helper", board_of_8,
-                 HalStatus::FAILED, "scan: helper needs a helper thread"}),
+                 "a"}),
     [](const ::testing::TestParamInfo<OpenCase>& param) {
         return param.param.name;
     });
@@ -532,15 +516,131 @@ TEST(GpioBackend, AnOpenEndsTheReason) {
     EXPECT_EQ(count_in(fixture.records_now(), "gpio channel not opened"), 2U);
 }
 
-// A chip whose lines were declared `every_cycle` is read on the scan
-// thread whatever its bus says (B.1, CW-660).
-TEST(GpioBackend, EveryCycleIsTakenAsGiven) {
-    Fixture fixture(input("a", "1"),
-                    "backend: gpio, chip: board, scan: every_cycle");
+// Placement (DI 13.1, 13.5; #107 slice 107-f3, D-407). Every channel of
+// inputs opens, whatever its `scan` and its chip's bus (one with outputs on
+// a helper is D-411's, `gpio_unserved_test.cpp`): the thread follows `scan`
+// (`every_cycle` taken as given, B.1 and CW-660; `auto` a helper unless the
+// chip and every device above it are on the platform bus), the call bound
+// follows the chip's bus, and a bus that could not be read counts as off
+// the platform. The channel reads as before.
+struct PlacementCase {
+    const char* name;
+    std::string_view channel;
+    gpio::Bus chip;
+    bool helper;
+    driver::PlacementReason reason;
+    std::int64_t call_bound_ns;
+};
+
+class GpioPlacement : public ::testing::TestWithParam<PlacementCase> {};
+
+TEST_P(GpioPlacement, FollowsTheScanAndTheChipsBus) {
+    const PlacementCase& wanted = GetParam();
+    Fixture fixture(input("a", "1"), wanted.channel);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     board_of_8(fixture.kernel);
-    fixture.kernel.chip_model[0].placement = gpio::Placement::OTHER;
-    EXPECT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.chip_model[0].bus = wanted.chip;
+    fixture.kernel.chip_model[0].lines[1].high = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const driver::HalPlacement placement =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_EQ(placement.helper, wanted.helper);
+    EXPECT_EQ(placement.reason, wanted.reason);
+    EXPECT_EQ(placement.call_bound_ns, wanted.call_bound_ns);
+    EXPECT_EQ(placement.bus, wanted.chip);
+    HalStatus status = HalStatus::FAILED;
+    EXPECT_EQ(fixture.read(status), (std::map<std::uint32_t, bool>{{0, true}}));
+    EXPECT_EQ(status, HalStatus::OK);
+    EXPECT_EQ(count_in(fixture.records_now(), "gpio channel not opened"), 0U);
+}
+
+constexpr std::string_view AUTO = "backend: gpio, chip: board";
+constexpr std::string_view EVERY_CYCLE =
+    "backend: gpio, chip: board, scan: every_cycle";
+constexpr std::string_view HELPER = "backend: gpio, chip: board, scan: helper";
+constexpr std::int64_t ON_BOUND = GPIO_PLATFORM_CALL_BOUND_NS;
+constexpr std::int64_t OFF_BOUND = GPIO_OFF_PLATFORM_CALL_BOUND_NS;
+using Reason = driver::PlacementReason;
+using Bus = gpio::Bus;
+
+INSTANTIATE_TEST_SUITE_P(
+    EachScanAndBus, GpioPlacement,
+    ::testing::Values(
+        PlacementCase{"AutoOnThePlatform", AUTO, Bus::PLATFORM, false,
+                      Reason::AUTO_PLATFORM, ON_BOUND},
+        PlacementCase{"AutoOnI2c", AUTO, Bus::I2C, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnSpi", AUTO, Bus::SPI, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnUsb", AUTO, Bus::USB, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnAnotherBus", AUTO, Bus::OTHER, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnAnUnknownBus", AUTO, Bus::UNKNOWN, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"EveryCycleOnThePlatform", EVERY_CYCLE, Bus::PLATFORM,
+                      false, Reason::SCAN_EXPLICIT, ON_BOUND},
+        PlacementCase{"EveryCycleOnI2c", EVERY_CYCLE, Bus::I2C, false,
+                      Reason::SCAN_EXPLICIT, OFF_BOUND},
+        PlacementCase{"EveryCycleOnAnUnknownBus", EVERY_CYCLE, Bus::UNKNOWN,
+                      false, Reason::SCAN_EXPLICIT, OFF_BOUND},
+        PlacementCase{"HelperOnThePlatform", HELPER, Bus::PLATFORM, true,
+                      Reason::HELPER_EXPLICIT, ON_BOUND},
+        PlacementCase{"HelperOnSpi", HELPER, Bus::SPI, true,
+                      Reason::HELPER_EXPLICIT, OFF_BOUND},
+        PlacementCase{"HelperOnAnUnknownBus", HELPER, Bus::UNKNOWN, true,
+                      Reason::HELPER_EXPLICIT, OFF_BOUND}),
+    [](const ::testing::TestParamInfo<PlacementCase>& param) {
+        return std::string(param.param.name);
+    });
+
+// The open asks the kernel for the chip's bus once; `placement` answers
+// from the state, with no call of the kernel at all (13.5).
+TEST(GpioBackend, APlacementAsksTheKernelNothing) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].bus = gpio::Bus::I2C;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    // Every call of the kernel the fake counts, the bus looks first.
+    const auto calls = [&fixture] {
+        return std::tuple(fixture.kernel.buses_asked,
+                          fixture.kernel.requests_made.size(),
+                          fixture.kernel.reads, fixture.kernel.open_chips);
+    };
+    const auto at_open = calls();
+    EXPECT_EQ(std::get<0>(at_open), 1U);
+    int helpers = 0;
+    for (int each = 0; each < 3; ++each) {
+        helpers += static_cast<int>(
+            fixture.hal->placement(fixture.channel(), *fixture.state).helper);
+    }
+    EXPECT_EQ(helpers, 3);
+    EXPECT_EQ(calls(), at_open);
+}
+
+// The answer is the open's until the channel is opened again: a chip seen
+// on the platform bus stays on the scan thread, whatever a later look would
+// say; the next open looks again.
+TEST(GpioBackend, APlacementIsFixedUntilTheNextOpen) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.chip_model[0].bus = gpio::Bus::I2C;
+    const driver::HalPlacement first =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_FALSE(first.helper);
+    EXPECT_EQ(first.reason, driver::PlacementReason::AUTO_PLATFORM);
+    EXPECT_EQ(first.call_bound_ns, GPIO_PLATFORM_CALL_BOUND_NS);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    fixture.state.reset();
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const driver::HalPlacement again =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_TRUE(again.helper);
+    EXPECT_EQ(again.reason, driver::PlacementReason::AUTO_OFF_PLATFORM);
+    EXPECT_EQ(again.call_bound_ns, GPIO_OFF_PLATFORM_CALL_BOUND_NS);
 }
 
 // A read that fails gives no sample at all, also when an earlier request

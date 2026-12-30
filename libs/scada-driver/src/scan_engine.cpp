@@ -198,9 +198,78 @@ void ScanEngine::prepare_link(Channel& channel) {
     served.link->set_deferred_wake(true);
 }
 
+void ScanEngine::publish_first() noexcept {
+    for (Channel& channel : channels_) {
+        const CompiledChannel& compiled = *channel.served.compiled;
+        const DeviceStatus open = channel.state != nullptr
+                                      ? DeviceStatus::RUNNING
+                                      : DeviceStatus::CONNECTING;
+        for (std::size_t device = 0; device < compiled.devices.size();
+             ++device) {
+            if (device < channel.local.devices.size() &&
+                channel.local.devices[device].published) {
+                continue;  // carried over: the old engine published it
+            }
+            set_device_state(channel, static_cast<std::uint32_t>(device),
+                             serves(compiled, compiled.devices[device])
+                                 ? open
+                                 : DeviceStatus::DISABLED);
+        }
+    }
+}
+
+void ScanEngine::carry_from(const ScanEngine& old,
+                            std::span<const EngineCarry> carry) noexcept {
+    const std::size_t count = std::min(carry.size(), channels_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const EngineCarry& each = carry[index];
+        if (each.old_channel >= old.channels_.size()) {
+            continue;
+        }
+        Channel& channel = channels_[index];
+        const Channel& before = old.channels_[each.old_channel];
+        channel.local.link = before.local.link;
+        channel.local.connects = before.local.connects;
+        channel.local.requests = before.local.requests;
+        channel.local.write_calls = before.local.write_calls;
+        channel.local.periods = before.local.periods;
+        const CompiledChannel& compiled = *channel.served.compiled;
+        const CompiledChannel& was = *before.served.compiled;
+        for (std::size_t device = 0; device < compiled.devices.size() &&
+                                     device < channel.local.devices.size();
+             ++device) {
+            for (std::size_t old_device = 0;
+                 old_device < was.devices.size() &&
+                 old_device < before.local.devices.size();
+                 ++old_device) {
+                if (was.devices[old_device].name !=
+                    compiled.devices[device].name) {
+                    continue;
+                }
+                // Its own: what the new configuration reads of it.
+                const std::uint64_t per_scan =
+                    channel.local.devices[device].requests_per_scan;
+                channel.local.devices[device] =
+                    before.local.devices[old_device];
+                channel.local.devices[device].requests_per_scan = per_scan;
+            }
+        }
+        const std::size_t points =
+            std::min(each.old_points.size(), channel.states.size());
+        for (std::size_t point = 0; point < points; ++point) {
+            const std::uint32_t from = each.old_points[point];
+            if (from >= before.states.size()) {
+                continue;
+            }
+            channel.states[point] = before.states[from];
+            channel.written[point] = before.written[from];
+        }
+    }
+}
+
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
     const Hal& hal, std::span<const ScanChannel> channels, const Clock& clock,
-    const FailSafeSettings& fail_safe) noexcept {
+    const FailSafeSettings& fail_safe, bool publish) noexcept {
     try {
         auto engine = std::make_unique<ScanEngine>(Key{}, hal, clock);
         const std::int64_t now = clock.monotonic_ns();
@@ -277,10 +346,11 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             if (served.link != nullptr) {
                 prepare_link(channel);
             }
-            // Only a channel whose open succeeded runs (D-265).
-            publish_devices(channel, channel.state != nullptr
-                                         ? DeviceStatus::RUNNING
-                                         : DeviceStatus::CONNECTING);
+        }
+        // Only a channel whose open succeeded runs (D-265): each device's
+        // state, unless a rebuild publishes it later (publish_first).
+        if (publish) {
+            engine->publish_first();
         }
         engine->samples_.resize(largest);
         engine->budgets_ = fail_safe.budgets;

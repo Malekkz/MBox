@@ -368,6 +368,27 @@ std::string_view reason_name(PlacementReason reason) noexcept {
     return "unknown";
 }
 
+// BUS of `io-channel-placement` (11.3; DI 0.68, D-407).
+std::string_view bus_name(PlacementBus bus) noexcept {
+    switch (bus) {
+        case PlacementBus::NONE:
+            return "none";
+        case PlacementBus::PLATFORM:
+            return "platform";
+        case PlacementBus::I2C:
+            return "i2c";
+        case PlacementBus::SPI:
+            return "spi";
+        case PlacementBus::USB:
+            return "usb";
+        case PlacementBus::OTHER:
+            return "other";
+        case PlacementBus::UNKNOWN:
+            break;
+    }
+    return "unknown";
+}
+
 }  // namespace
 
 bool ChannelOpener::place(std::size_t index, HalChannelState& state,
@@ -428,6 +449,7 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                           {"CHANNEL", channels_[index].name},
                           {"PLACEMENT", where},
                           {"WHY", why(index, placed)},
+                          {"BUS", bus_name(placed.bus)},
                           {"CALL_BOUND_NS", bound_ns},
                           {"REASON", failure}});
         return;
@@ -439,6 +461,7 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                       {"CHANNEL", channels_[index].name},
                       {"PLACEMENT", where},
                       {"WHY", why(index, placed)},
+                      {"BUS", bus_name(placed.bus)},
                       {"CALL_BOUND_NS", bound_ns}});
 }
 
