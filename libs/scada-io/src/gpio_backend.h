@@ -40,6 +40,10 @@ struct GpioOpened {
     std::string decode_reason;
     std::string decode_periods;
     bool decode_below_scan = false;
+    // Set when the channel is refused because it serves outputs and needs a
+    // helper thread, which serves none (DI 13.1, D-411): its first output,
+    // for the ERROR record `io-outputs-not-served`.
+    std::string unserved_output;
 };
 
 // Main thread, outside the cycle (DI 13.5). Finds the chip by its label,
@@ -60,7 +64,8 @@ struct GpioOpened {
 // open sets come last, so that a line refused moves none of them where it can
 // be known before. On OK sets `state`; on FAILED or ABSENT every line it
 // requested is released and `state` stays empty. FAILED for a channel that
-// needs a helper thread (13.1), which this build has not. Allocates.
+// needs a helper thread (13.1), which this build has not; if it serves outputs
+// (`driver::serves_outputs`), with `unserved_output` set. Allocates.
 [[nodiscard]] GpioOpened gpio_open(
     const gpio::Kernel& kernel, const driver::CompiledChannel& channel,
     driver::OpenKind kind,

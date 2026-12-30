@@ -247,13 +247,13 @@ jobs:
       # What the gpio-sim test left in configfs, for the record: nothing,
       # when its teardown removed its chips (D-348); and, from CTest's log
       # of the root tests (it prints nothing of a test that passes), the
-      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # kernel it ran on and each IoGpioSim* test's outcome and time. Fixed
       # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
         run: |
           ls -la /sys/kernel/config/gpio-sim || true
-          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] ([A-Za-z]+/)?IoGpioSim[A-Za-z]*\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The same for the iio_dummy test (D-403): no device left in configfs,
       # the kernel, and each IoIioDummy test's outcome and time. Never fails.
@@ -396,13 +396,13 @@ jobs:
       # What the gpio-sim test left in configfs, for the record: nothing,
       # when its teardown removed its chips (D-348); and, from CTest's log
       # of the root tests (it prints nothing of a test that passes), the
-      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # kernel it ran on and each IoGpioSim* test's outcome and time. Fixed
       # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
         run: |
           ls -la /sys/kernel/config/gpio-sim || true
-          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] ([A-Za-z]+/)?IoGpioSim[A-Za-z]*\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The same for the iio_dummy test (D-403): no device left in configfs,
       # the kernel, and each IoIioDummy test's outcome and time. Never fails.

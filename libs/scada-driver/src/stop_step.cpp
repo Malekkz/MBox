@@ -249,6 +249,9 @@ public:
     ChannelStep& operator=(const ChannelStep&) = delete;
     ChannelStep& operator=(ChannelStep&&) = delete;
 
+    // Nothing to write: the channel is then not opened (13.4; D-411).
+    [[nodiscard]] bool idle() const noexcept { return planned_.empty(); }
+
     // One try: the open if it is not open yet, then the writes left. True
     // when another try can still help.
     [[nodiscard]] bool attempt() noexcept {
@@ -380,6 +383,9 @@ void first_tries(const Hal& hal, CompiledConfig& config, const Clock& clock,
         ++report.channels;
         const bool late = clock.monotonic_ns() >= deadline;
         ChannelStep step(hal, channel, report, log);
+        if (step.idle()) {
+            continue;
+        }
         if (late) {
             step.not_begun();
         } else if (step.attempt()) {

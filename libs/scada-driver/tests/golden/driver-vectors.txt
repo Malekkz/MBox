@@ -36,6 +36,8 @@
 #     substitute=<0xhex>:<value>      an invalid marker with `substitute`
 #     keep_last=<0xhex>               an invalid marker with `keep_last`
 #     max_age=<seconds>               `max_age`
+#     clamp=<min>:<max>               an analog rule's clamp (D-412)
+#     filter=<milliseconds>           an analog rule's filter (D-412)
 #
 #   sample <rules> raw=<raw>... [companion=<raw>] [bytes=... binding=...] -> value=<value> quality=<Q> flags=<F>,... [source_time=<ns>]
 #     A fresh point after attach processes one answer with VALUE per
@@ -272,3 +274,47 @@ sample event_time raw=time:1700000000456000000 raw_pattern=64:0x07E7000B000E0016
 # with the fault set: on × 2 + off, 3 with the fault (BAD, a faulty state).
 sample dp_places raw=unsigned:2:2 bytes=01 binding={on:{table:coil,register:0},off:{table:coil,register:1}} point_keys={kind:double_point} -> value=int64:2 quality=GOOD flags=LOCAL_TIME
 sample dp_places raw=unsigned:2:3 bytes=07 binding={on:{table:discrete,register:0},off:{table:discrete,register:1},fault:{table:discrete,register:2}} point_keys={kind:double_point} -> value=int64:3 quality=BAD flags=LOCAL_TIME
+
+# --- Analog conditioning (DI 5.1 step 4; D-412) --------------------------
+# After the scale: clamp to [min, max], UNCERTAIN with OUT_OF_RANGE while
+# the sample is clamped; then the filter, y = y' + (x - y') * dt / (tau +
+# dt), seeded by the first valid sample and again after a BAD one. Samples
+# are one second apart, so `filter=3000` takes a quarter of each step and
+# `filter=2000` a third.
+
+rules level_clamp tag=float64 raw_type=float clamp=0:100
+rules level_clamp_neg tag=float64 raw_type=float gain=-1 clamp=-100:0
+rules level_filter tag=float64 raw_type=float filter=3000
+rules level_filter_third tag=float64 raw_type=float filter=2000
+rules level_filter_fast tag=float64 raw_type=float filter=1
+rules level_filter_zero tag=float64 raw_type=float filter=0
+rules level_both tag=float64 raw_type=float gain=0.5 clamp=0:100 filter=3000
+rules level_keep tag=float64 raw_type=signed gain=0.5 keep_last=0x7FFF max_age=10 filter=3000
+
+sample level_clamp raw=float64:0x4049000000000000 -> value=float64:0x4049000000000000 quality=GOOD flags=LOCAL_TIME
+sample level_clamp raw=float64:0x4062C00000000000 -> value=float64:0x4059000000000000 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
+sample level_clamp raw=float64:0xC014000000000000 -> value=float64:0x0000000000000000 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
+# The flag is the current sample's: back inside, GOOD again.
+sample level_clamp raw=float64:0x4062C00000000000 raw=float64:0x4049000000000000 -> value=float64:0x4049000000000000 quality=GOOD flags=LOCAL_TIME
+# A negative gain: the bounds are the scaled value's.
+sample level_clamp_neg raw=float64:0x4062C00000000000 -> value=float64:0xC059000000000000 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
+# The first sample seeds the filter: no ramp from 0.
+sample level_filter raw=float64:0x4044000000000000 -> value=float64:0x4044000000000000 quality=GOOD flags=LOCAL_TIME
+sample level_filter raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4039000000000000 quality=GOOD flags=LOCAL_TIME
+sample level_filter raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4045E00000000000 quality=GOOD flags=LOCAL_TIME
+# A third, rounded: the bits both architectures give.
+sample level_filter_third raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4040AAAAAAAAAAAA quality=GOOD flags=LOCAL_TIME
+sample level_filter_third raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 raw=float64:0x4059000000000000 -> value=float64:0x404BC71C71C71C71 quality=GOOD flags=LOCAL_TIME
+# dt much larger than tau: y close to x, 100 * 1000 / 1001.
+sample level_filter_fast raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4058F99B3C9C83F7 quality=GOOD flags=LOCAL_TIME
+sample level_filter_zero raw=float64:0x0000000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4059000000000000 quality=GOOD flags=LOCAL_TIME
+# A BAD sample unseeds the filter: the next valid one seeds it again.
+sample level_filter raw=float64:0x0000000000000000 raw=float64:0x7FF8000000000000 raw=float64:0x4059000000000000 -> value=float64:0x4059000000000000 quality=GOOD flags=LOCAL_TIME
+# The output not finite: BAD with OVERFLOW, the last value kept.
+sample level_filter raw=float64:0xFFEFFFFFFFFFFFFF raw=float64:0x7FEFFFFFFFFFFFFF -> value=float64:0xFFEFFFFFFFFFFFFF quality=BAD flags=OVERFLOW,LOCAL_TIME
+# A spike is clamped before it is averaged: 500 is 100, a quarter of it 25.
+sample level_both raw=float64:0x0000000000000000 raw=float64:0x408F400000000000 -> value=float64:0x4039000000000000 quality=UNCERTAIN flags=OUT_OF_RANGE,LOCAL_TIME
+# A held value neither feeds nor unseeds the filter: held UNCERTAIN with
+# STALE at t=1 s, then 0 + 100 * 2 / 5 at t=2 s.
+sample level_keep raw=signed:16:0 raw=signed:16:32767 -> value=float64:0x0000000000000000 quality=UNCERTAIN flags=STALE,LOCAL_TIME
+sample level_keep raw=signed:16:0 raw=signed:16:32767 raw=signed:16:200 -> value=float64:0x4044000000000000 quality=GOOD flags=LOCAL_TIME
