@@ -282,6 +282,20 @@ protected:
         return lines_.snapshot();
     }
 
+    // An end of no output run until it settled, its stop cycles counted:
+    // what a reload's end leaves behind when a stop gives it up (d2d-2).
+    void ended_with_cycles(detail::EndFailureLimit& failures) {
+        // The stop keeps a pointer to its end: one that outlives it.
+        static const detail::ChannelEnd NOTHING{};
+        stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NOTHING,
+                         failures);
+        constexpr int END_CYCLES = 3;
+        for (int cycle = 0; cycle < END_CYCLES; ++cycle) {
+            engine_->scan();
+        }
+        ASSERT_GE(engine_->stop_cycles(), 2U);
+        ASSERT_TRUE(engine_->stop_settled());  // nothing to wait for
+    }
     // The stop to its end: step() at `now` until done, then finish().
     LocalStopReport run_stop(std::vector<FailSafeRecord>* records = nullptr) {
         for (int cycle = 0; cycle < 100; ++cycle) {
@@ -446,13 +460,8 @@ TEST_F(LocalStopTest, AStopAfterAnEndIsSettledOnlyTwoCyclesLater) {
     build();
     open_and_run();
     detail::EndFailureLimit failures;
-    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
-    constexpr int END_CYCLES = 3;
-    for (int cycle = 0; cycle < END_CYCLES; ++cycle) {
-        engine_->scan();
-    }
-    ASSERT_GE(engine_->stop_cycles(), 2U);
-    ASSERT_TRUE(engine_->stop_settled());  // the end had nothing to wait for
+    ended_with_cycles(failures);
+    ASSERT_FALSE(HasFatalFailure());
     LocalStop stop(*engine_, *opener_, clock_);
     stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS);
     EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
