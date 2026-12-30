@@ -44,12 +44,14 @@
 
 #include <pthread.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -629,11 +631,16 @@ private:
     // Logs what `stalls_` gives for every helper channel (D-359).
     void log_stalls(std::int64_t now) noexcept;
     // Logs `io-slow-calls` (DI 11.3, 13.1; D-410) for each channel's slow
-    // calls on the scan thread, its rule armed or not, limited as
+    // calls on the scan thread while its rule is not armed, limited as
     // `io-helper-stalled` is, with the slowest of them (MAX_US). A helper's
-    // calls are not the scan thread's, and have no such record.
+    // calls are not the scan thread's, and an armed channel's are the
+    // window's: neither has such a record.
     void log_slow_calls(std::int64_t now) noexcept;
     bool log_slow_call(const StallLog::Record& record) noexcept;
+    // Logs `io-slow-call-move-refused` (NOTICE; DI 11.3, 13.1; D-411) once
+    // per channel and generation: the rule held for a channel that serves
+    // an output, which is never moved. Its slow calls stay `io-slow-calls`'.
+    void log_move_refused(std::size_t index) noexcept;
     // Logs `io-sample-kind` once for each device whose scan has seen a
     // sample of another kind than its point's raw type (DI 5.1, 11.3;
     // D-376); one the queue refuses goes at a later poll.
@@ -669,6 +676,23 @@ private:
     void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
                  std::int64_t start_ns) noexcept;
     void log_helper_started(std::size_t index) noexcept;
+    // `io.h` and at most ten digits.
+    static constexpr std::size_t HELPER_NAME_BYTES = 16;
+    // `io.h<index>`, the helper's thread name, in `name`'s storage.
+    [[nodiscard]] static std::string_view helper_name(
+        std::size_t index, std::array<char, HELPER_NAME_BYTES>& name) noexcept;
+    // 13.1's move (D-410), at each poll: every channel the scan set MOVING
+    // is given to its helper, the helper started if needed, and its slot set
+    // OPEN on the helper; or, if no helper could be had, OPEN on the scan
+    // thread again, never to move. Each move is logged and remembered.
+    void finish_moves() noexcept;
+    // Channel `index` moved (or, at the end of its generation, is to): its name
+    // kept for every later generation (D-410), and `io-channel-moved`
+    // logged with THREAD (`none` when it has no helper yet).
+    void note_moved(std::size_t index, std::string_view thread) noexcept;
+    // `channel` kept in the moved list, once; false if it could not be (no
+    // memory).
+    [[nodiscard]] bool remember_moved(std::string_view channel) noexcept;
     // One record of `record`; false if it could not be made or queued.
     bool log_record(const DemotionLog::Record& record) noexcept;
     // Logs the outputs reopened at hold since the last look (the committee
@@ -691,7 +715,10 @@ private:
         std::vector<bool> kinds_logged;
         std::optional<StallLog> stalls;
         std::optional<StallLog> slow;
+        std::vector<std::uint64_t> slow_seen;
+        std::vector<std::uint64_t> slow_unarmed;
         std::vector<std::uint64_t> slow_logged_cycles;
+        std::vector<bool> refusal_logged;
         std::vector<std::pair<std::size_t, std::size_t>> output_keys;
         std::vector<std::uint64_t> uncertain_seen;
         std::optional<LogLimit> uncertain_limit;
@@ -706,6 +733,10 @@ private:
     // May throw std::bad_alloc.
     [[nodiscard]] Records make_records(
         std::span<const CompiledChannel> channels, const Clock& clock) const;
+    // Marks on `opener` each of `channels` that 13.1's rule moved in this
+    // process (`moved_`), by name: every open places it on a helper (D-410).
+    void mark_moved(std::span<const CompiledChannel> channels,
+                    ChannelOpener& opener) const noexcept;
     // The records made the runner's: moves only.
     void take(Records records) noexcept;
     // `poll` while a rebuild runs: swaps the records in once the scan has
@@ -732,14 +763,22 @@ private:
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // `io-slow-calls`' limit, the same as the stalls' (D-410); per channel,
+    // the scan thread's slow calls last seen, those of them not armed, and
     // the scan's cycles at the channel's last record (its CYCLES).
     std::optional<StallLog> slow_;
     std::vector<StallLog::Record> slow_records_;
+    std::vector<std::uint64_t> slow_seen_;
+    std::vector<std::uint64_t> slow_unarmed_;
     std::vector<std::uint64_t> slow_logged_cycles_;
+    // Per channel: its `io-slow-call-move-refused` was logged (D-411).
+    std::vector<bool> refusal_logged_;
     // The channels of the assign, and their helpers by index (null: none).
     std::span<const CompiledChannel> channels_;
     std::vector<std::unique_ptr<HelperThread>> helpers_;
     bool stuck_ = false;  // a helper was given up on
+    // The names of the channels 13.1's rule moved, in any generation of the
+    // process (D-410): each later open places them on a helper.
+    std::vector<std::string> moved_;
 
     // Each output's key for `log_uncertain`: channel, then the output's
     // index within it; the reopens seen at the last look; the limit; one

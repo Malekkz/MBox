@@ -771,6 +771,7 @@ Status ScanRunner::assign(ChannelThread& thread,
     channels_ = channels;
     opener_->set_helper_host(this);
     opener_->set_log(std::move(main_log));
+    mark_moved(channels, *opener_);
     scan->assign(channels, *opener_, priority, std::move(scan_log));
     return {};
 }
@@ -790,7 +791,10 @@ ScanRunner::Records ScanRunner::make_records(
     out.kinds_logged.assign(out.keys.size(), false);
     out.stalls.emplace(channels.size());
     out.slow.emplace(channels.size());
+    out.slow_seen.assign(channels.size(), 0);
+    out.slow_unarmed.assign(channels.size(), 0);
     out.slow_logged_cycles.assign(channels.size(), 0);
+    out.refusal_logged.assign(channels.size(), false);
     for (std::size_t index = 0; index < channels.size(); ++index) {
         std::size_t outputs = 0;
         for (const CompiledDevice& device : channels[index].devices) {
@@ -812,6 +816,17 @@ ScanRunner::Records ScanRunner::make_records(
     return out;
 }
 
+void ScanRunner::mark_moved(std::span<const CompiledChannel> channels,
+                            ChannelOpener& opener) const noexcept {
+    // A channel moved in an earlier generation stays on a helper (D-410),
+    // found by its name: the reload may have changed its index.
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        if (std::ranges::find(moved_, channels[index].name) != moved_.end()) {
+            opener.mark_moved(index);
+        }
+    }
+}
+
 void ScanRunner::take(Records records) noexcept {
     opener_ = std::move(records.opener);
     keys_ = std::move(records.keys);
@@ -819,7 +834,10 @@ void ScanRunner::take(Records records) noexcept {
     kinds_logged_ = std::move(records.kinds_logged);
     stalls_ = std::move(records.stalls);
     slow_ = std::move(records.slow);
+    slow_seen_ = std::move(records.slow_seen);
+    slow_unarmed_ = std::move(records.slow_unarmed);
     slow_logged_cycles_ = std::move(records.slow_logged_cycles);
+    refusal_logged_ = std::move(records.refusal_logged);
     output_keys_ = std::move(records.output_keys);
     uncertain_seen_ = std::move(records.uncertain_seen);
     uncertain_limit_ = std::move(records.uncertain_limit);
@@ -870,6 +888,9 @@ Status ScanRunner::prepare_rebuild(
     }
     next_->opener->set_helper_host(this);
     next_->opener->set_log(log_);
+    // The channels moved to a helper stay on one (D-410): marked in the
+    // new opener before any state is handed over into it.
+    mark_moved(channels, *next_->opener);
     return {};
 }
 
@@ -935,6 +956,9 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     if (paused_engine_ != nullptr && !rebuilt()) {
         return NEVER_NS;
     }
+    // Before the opener: a move is not an open, and goes at every poll, a
+    // stop's included (13.1; D-410).
+    finish_moves();
     const std::int64_t next = opener_->poll(now, open);
     if (log_ != nullptr) {
         // Each helper's start records, once it runs (D-359).
@@ -1156,12 +1180,19 @@ void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
     // Within the room reserved at the assign: no allocation.
     slow_records_.clear();
     try {
-        // The scan thread's slow calls only, armed or not (D-410): a
-        // helper's are not the scan thread's.
+        // The scan thread's slow calls only (a helper's are not the scan
+        // thread's), and of them those not armed: an armed channel's are
+        // the window's, and its move `io-channel-moved`'s (D-410).
         for (std::size_t index = 0; index < slow_logged_cycles_.size();
              ++index) {
-            slow_->look(index, scan_->counts(index).scan_slow_calls, now,
-                        slow_records_);
+            const ScanCounts counts = scan_->counts(index);
+            const std::uint64_t added =
+                counts.scan_slow_calls - slow_seen_[index];
+            slow_seen_[index] = counts.scan_slow_calls;
+            if (!counts.slow_rule_armed) {
+                slow_unarmed_[index] += added;
+            }
+            slow_->look(index, slow_unarmed_[index], now, slow_records_);
         }
     } catch (const std::bad_alloc&) {
         return;  // not reached: the room was reserved (above)
@@ -1171,6 +1202,24 @@ void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
             slow_->give_back(record);
         }
     }
+    for (std::size_t index = 0; index < refusal_logged_.size(); ++index) {
+        if (!refusal_logged_[index] && scan_->counts(index).move_refused) {
+            refusal_logged_[index] = true;
+            log_move_refused(index);
+        }
+    }
+}
+
+void ScanRunner::log_move_refused(std::size_t index) noexcept {
+    if (log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                     "local channel not moved to a helper: its HAL calls were "
+                     "slow, but it serves an output",
+                     {{"MESSAGE_ID", "io-slow-call-move-refused"},
+                      {"CHANNEL", scan_->channel_name(index)},
+                      {"REASON", "outputs"}});
 }
 
 bool ScanRunner::log_slow_call(const StallLog::Record& record) noexcept {
@@ -1428,6 +1477,14 @@ std::size_t ScanRunner::close_all() noexcept {
     if (opener_ == nullptr) {
         return 0;
     }
+    // Every generation ends here. A channel the scan set MOVING that no
+    // poll took (D-410): its state is this thread's, held or closed as an
+    // open one's, and the next generation places it on a helper.
+    for (std::size_t index = 0; index < opener_->size(); ++index) {
+        if (opener_->slot(index).status() == OpenStatus::MOVING) {
+            note_moved(index, "none");
+        }
+    }
     // The helpers after the scan, before any channel is closed (D-305 step
     // 4): no helper holds a state its channel's close frees.
     const bool joined = join_helpers();
@@ -1593,19 +1650,89 @@ void ScanRunner::give_up(std::size_t index,
     }
 }
 
-void ScanRunner::log_helper_started(std::size_t index) noexcept {
-    if (log_ == nullptr || clock_ == nullptr) {
-        return;
-    }
+std::string_view ScanRunner::helper_name(
+    std::size_t index, std::array<char, HELPER_NAME_BYTES>& name) noexcept {
     // `io.h` and at most ten digits.
-    constexpr std::size_t NAME_BYTES = 16;
-    std::array<char, NAME_BYTES> name{};
     std::copy(HELPER_NAME_PREFIX.begin(), HELPER_NAME_PREFIX.end(),
               name.begin());
     const auto made = std::to_chars(name.data() + HELPER_NAME_PREFIX.size(),
                                     name.data() + name.size(), index);
-    const std::string_view thread(
-        name.data(), static_cast<std::size_t>(made.ptr - name.data()));
+    return {name.data(), static_cast<std::size_t>(made.ptr - name.data())};
+}
+
+void ScanRunner::finish_moves() noexcept {
+    for (std::size_t index = 0; index < opener_->size(); ++index) {
+        ChannelSlot& slot = opener_->slot(index);
+        // Acquire: the scan's last call on the state happened before.
+        if (slot.status() != OpenStatus::MOVING) {
+            continue;
+        }
+        HalChannelState* const state = opener_->open_state(index);
+        if (state != nullptr && give_to_helper(index, *state)) {
+            slot.moved();
+            std::array<char, HELPER_NAME_BYTES> name{};
+            note_moved(index, helper_name(index, name));
+            continue;
+        }
+        // No helper (D-410): the scan keeps the channel, as if the rule had
+        // not held, and never moves it again.
+        slot.stays();
+        if (log_ != nullptr && clock_ != nullptr) {
+            (void)log_->push(LogLevel::WARNING, clock_->realtime_ns(),
+                             "local channel not moved to a helper: no helper "
+                             "thread could be had; it stays on the scan thread",
+                             {{"MESSAGE_ID", "io-channel-placement"},
+                              {"CHANNEL", channels_[index].name},
+                              {"PLACEMENT", "scan"},
+                              {"WHY", "moved"},
+                              {"REASON", "no helper thread could be had"}});
+        }
+    }
+}
+
+void ScanRunner::note_moved(std::size_t index,
+                            std::string_view thread) noexcept {
+    const std::string_view channel = channels_[index].name;
+    // Not remembered (no memory): the channel runs on its helper in this
+    // generation and is placed by `placement` again in the next.
+    (void)remember_moved(channel);
+    if (log_ == nullptr || clock_ == nullptr || scan_ == nullptr) {
+        return;
+    }
+    try {
+        const std::string cycles =
+            std::to_string(scan_->counts(index).move_window_cycles);
+        const std::string slow = std::to_string(SLOW_CALLS_TO_MOVE);
+        (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
+                         "local channel moved from the scan thread to a helper "
+                         "thread: its HAL calls were slow",
+                         {{"MESSAGE_ID", "io-channel-moved"},
+                          {"CHANNEL", channel},
+                          {"SLOW_CALLS", slow},
+                          {"CYCLES", cycles},
+                          {"THREAD", thread}});
+    } catch (const std::bad_alloc&) {
+        return;  // the record is lost, as any the queue refuses; not the move
+    }
+}
+
+bool ScanRunner::remember_moved(std::string_view channel) noexcept {
+    try {
+        if (std::ranges::find(moved_, channel) == moved_.end()) {
+            moved_.emplace_back(channel);
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void ScanRunner::log_helper_started(std::size_t index) noexcept {
+    if (log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    std::array<char, HELPER_NAME_BYTES> name{};
+    const std::string_view thread = helper_name(index, name);
     (void)log_->push(LogLevel::INFO, clock_->realtime_ns(),
                      "helper thread started for a local channel",
                      {{"MESSAGE_ID", "io-helper-started"},
