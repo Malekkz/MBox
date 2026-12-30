@@ -668,7 +668,9 @@ bool ScanThread::rebuild_now() noexcept {
                      .worker = std::move(worker_holder_)};
     retired_held_.store(true, std::memory_order_release);
     priority_ = given_priority_;
-    log_ = std::move(given_log_);
+    if (given_log_ != nullptr) {  // none given: the queue it logs into
+        log_ = std::move(given_log_);
+    }
     publish_built(built);
     if (rebuilt_hold_ != nullptr) {
         rebuilt_hold_(rebuilt_hold_context_);
@@ -1320,6 +1322,25 @@ bool ScanRunner::begin_end(std::int64_t now, std::int64_t budget_ns,
 
 bool ScanRunner::step_end(std::int64_t now) noexcept {
     return !ending_.has_value() || ending_->step(now);
+}
+
+std::size_t ScanRunner::finish_reload_end() noexcept {
+    if (!ending_.has_value()) {
+        return 0;
+    }
+    drain_journal(true);
+    const std::size_t unadopted =
+        ending_
+            ->finish([this](const FailSafeRecord& record) {
+                if (journal_ != nullptr && scan_ != nullptr &&
+                    scan_->engine() != nullptr) {
+                    journal_->wait_for_room();
+                    journal_->record(*scan_->engine(), record);
+                }
+            })
+            .unadopted;
+    ending_.reset();
+    return unadopted;
 }
 
 void ScanRunner::generation_limit() noexcept {

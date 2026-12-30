@@ -167,7 +167,19 @@ inline constexpr std::uint32_t NO_CARRY = 0xFFFF'FFFFU;
 struct EngineCarry {
     std::uint32_t old_channel = NO_CARRY;
     std::vector<std::uint32_t> old_points;
+    // By the new device index: the old device it takes its state and counts
+    // from (d2d-2), NO_CARRY for none. Empty: by name, as d2d-1 did.
+    std::vector<std::uint32_t> old_devices;
 };
+
+// What each channel of `now` takes over at a reload in place from `old`'s,
+// by `plan` (d2d-2; D-404): channels and devices kept by the plan, and the
+// points of each kept device by `point_from`. A device reset, enabled or
+// disabled takes nothing: it starts as at a start. One entry per channel
+// of `now`. May throw std::bad_alloc.
+[[nodiscard]] std::vector<EngineCarry> engine_carry(const ReloadPlan& plan,
+                                                    const CompiledConfig& old,
+                                                    const CompiledConfig& now);
 
 // No fail-safe row: an output with no safe or release order.
 inline constexpr std::uint32_t NO_FAIL_SAFE_ROW = 0xFFFF'FFFFU;

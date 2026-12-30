@@ -61,6 +61,7 @@ constexpr std::string_view USAGE =
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
     "           [--gone-at-held-write] [--assume-realtime]\n"
+    "           [--reconfigure-same]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -101,7 +102,8 @@ constexpr std::string_view USAGE =
     "level=G reconfigures=H` is printed on standard error once the HAL is\n"
     "destroyed, before the tag database is detached: E and F count the opens\n"
     "by kind, G the STARTs with an output at the level written last, H the\n"
-    "calls of reconfigure_channel (each answered FAILED).\n"
+    "calls of reconfigure_channel (each answered FAILED, but with\n"
+    "--reconfigure-same one whose lines are all SAME, answered OK).\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -225,6 +227,10 @@ private:
         }
         if (arg == "--assume-realtime") {
             options_.settings.assume_realtime_for_tests = true;
+            return true;
+        }
+        if (arg == "--reconfigure-same") {
+            options_.reconfigure_same = true;
             return true;
         }
         return std::nullopt;
@@ -374,6 +380,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens),
       gone_armed_(options.gone_at_held_write),
+      reconfigure_same_(options.reconfigure_same),
       main_thread_(std::this_thread::get_id()) {}
 
 ScriptedHal::~ScriptedHal() {

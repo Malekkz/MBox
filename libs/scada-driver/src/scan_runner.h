@@ -566,6 +566,13 @@ public:
     // the bound has passed, and when nothing was begun; then the scan thread
     // is stopped and joined, and `close_all` ends it.
     [[nodiscard]] bool step_end(std::int64_t now) noexcept;
+    // Main thread, at a reload in place (d2d-2; D-404), once `step_end`
+    // answered true, the scan paused and `keep` took the lines it keeps:
+    // the end's journal posted, the channels left in the opener (removed
+    // ones) closed after their ends, as `close_all` does; then another end
+    // may be begun at the next reload. The count of states closed that the
+    // scan had not taken over.
+    std::size_t finish_reload_end() noexcept;
     // Main thread, while the scan runs: the limit of the generation change
     // passed before it was joined (CS 13.5, G6): every row that does not end
     // goes safe.

@@ -216,6 +216,58 @@ void ScanEngine::publish_first() noexcept {
     }
 }
 
+std::vector<EngineCarry> engine_carry(const ReloadPlan& plan,
+                                      const CompiledConfig& old,
+                                      const CompiledConfig& now) {
+    std::vector<EngineCarry> carry(now.channels.size());
+    for (const ChannelPlan& channel : plan.channels) {
+        if (channel.new_index >= now.channels.size() ||
+            channel.old_index >= old.channels.size()) {
+            continue;
+        }
+        const CompiledChannel& after = now.channels[channel.new_index];
+        const CompiledChannel& before = old.channels[channel.old_index];
+        EngineCarry& each = carry[channel.new_index];
+        each.old_channel = channel.old_index;
+        // Each device's first point in its channel, in both versions.
+        std::vector<std::uint32_t> first_new;
+        std::vector<std::uint32_t> first_old;
+        std::uint32_t total = 0;
+        for (const CompiledDevice& device : after.devices) {
+            first_new.push_back(total);
+            total += static_cast<std::uint32_t>(device.points.size());
+        }
+        each.old_points.assign(total, NO_CARRY);
+        each.old_devices.assign(after.devices.size(), NO_CARRY);
+        std::uint32_t old_total = 0;
+        for (const CompiledDevice& device : before.devices) {
+            first_old.push_back(old_total);
+            old_total += static_cast<std::uint32_t>(device.points.size());
+        }
+        for (const DevicePlan& device : channel.devices) {
+            if (device.reset || device.enable != EnableChange::NONE ||
+                device.new_index >= first_new.size() ||
+                device.old_index >= first_old.size()) {
+                continue;  // starts as at a start
+            }
+            each.old_devices[device.new_index] = device.old_index;
+            const std::size_t old_points =
+                before.devices[device.old_index].points.size();
+            for (std::size_t point = 0;
+                 point < device.point_from.size() &&
+                 point < after.devices[device.new_index].points.size();
+                 ++point) {
+                const std::uint32_t from = device.point_from[point];
+                if (from < old_points) {
+                    each.old_points[first_new[device.new_index] + point] =
+                        first_old[device.old_index] + from;
+                }
+            }
+        }
+    }
+    return carry;
+}
+
 void ScanEngine::carry_from(const ScanEngine& old,
                             std::span<const EngineCarry> carry) noexcept {
     const std::size_t count = std::min(carry.size(), channels_.size());
@@ -236,6 +288,18 @@ void ScanEngine::carry_from(const ScanEngine& old,
         for (std::size_t device = 0; device < compiled.devices.size() &&
                                      device < channel.local.devices.size();
              ++device) {
+            if (!each.old_devices.empty()) {
+                const std::uint32_t from = device < each.old_devices.size()
+                                               ? each.old_devices[device]
+                                               : NO_CARRY;
+                if (from < before.local.devices.size()) {
+                    const std::uint64_t per_scan =
+                        channel.local.devices[device].requests_per_scan;
+                    channel.local.devices[device] = before.local.devices[from];
+                    channel.local.devices[device].requests_per_scan = per_scan;
+                }
+                continue;
+            }
             for (std::size_t old_device = 0;
                  old_device < was.devices.size() &&
                  old_device < before.local.devices.size();

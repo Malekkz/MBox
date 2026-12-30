@@ -857,7 +857,18 @@ private:
     // loaded aside, planned, built aside, handed to the command thread and
     // the workers, acknowledged, then the old side freed.
     struct LiveReload {
-        enum class Step : std::uint8_t { LOADING, HOLDING, HANDING, RELEASING };
+        // The LOCAL steps (d2d-2; D-404), between HOLDING and HANDING for
+        // local channels: the ends, the pause and the lines kept, the
+        // record, the rebuild in place.
+        enum class Step : std::uint8_t {
+            LOADING,
+            HOLDING,
+            LOCAL_ENDING,
+            LOCAL_JOINING,
+            LOCAL_REBUILDING,
+            HANDING,
+            RELEASING
+        };
         Step step = Step::LOADING;
         std::uint64_t epoch = 0;
         std::int64_t started_ns = 0;
@@ -885,6 +896,11 @@ private:
         // worker's acknowledgement, logged once.
         bool deferred = false;
         bool handed = false;
+        // Local channels (D-404): what ends at step 1, the lines handed
+        // over, and what the rebuilt engine takes over.
+        detail::ChannelEnd local_end;
+        std::unique_ptr<detail::KeptLines> kept;
+        std::vector<detail::EngineCarry> carry;
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id, Trigger trigger) noexcept;
@@ -967,19 +983,24 @@ private:
                            detail::TargetRef target);
     [[nodiscard]] Status build_command_reload() noexcept;
     void offer_workers(std::int64_t now) noexcept;
+    // The reload of local channels in place (d2d-2; D-404, C++'s six
+    // conditions). At the load: what ends (step 0), what each channel takes
+    // over, and the lines planned to stay. Then, once the command thread
+    // holds: the ends; the pause; the record, the lines kept and the rest
+    // closed; the rebuild on the new configuration; the hand-over of the
+    // lines kept, before the rebuilt scan opens. Each sub-step polled, with
+    // its bound: past it, `reload_stalled`.
+    [[nodiscard]] Status prepare_local_reload() noexcept;
+    void begin_local_reload(std::int64_t now) noexcept;
+    [[nodiscard]] std::optional<RunEnd> reload_local(std::int64_t now) noexcept;
+    [[nodiscard]] std::optional<RunEnd> local_paused(std::int64_t now) noexcept;
+    [[nodiscard]] std::optional<RunEnd> local_rebuilt(
+        std::int64_t now) noexcept;
+    // Whether a reload of local channels is past its ends and before its
+    // rebuilt scan took the lines over: the scan opens nothing and its
+    // watch does not count (C++'s condition 5).
+    [[nodiscard]] bool local_reloading() const noexcept;
     void finish_reload(std::int64_t now) noexcept;
-    // A reload of local I/O whose expanded file has the running file's
-    // identity (`conf::expanded_identity`: the same text but for the outer
-    // `config_id` and `process_settings.scan_period`; D-324). False for a
-    // protocol driver, and for a file without one.
-    [[nodiscard]] bool identical_local_reload() const noexcept;
-    // The live path of such a reload (D-324): the running configuration
-    // stays `config_`, which the scan's engine points into, and only the
-    // new version is adopted (`config_id`, its context and size, and
-    // `config_state` 1). The copy just loaded is dropped. No thread is told:
-    // none runs anything new, so the configuration epoch stays.
-    // A new `scan_period` is asked of the running scan (`retime_scan`).
-    void adopt_identical(std::int64_t now) noexcept;
     // The period local I/O scans `config` at: the settings' (tests only),
     // else the file's (13.1, D-317).
     [[nodiscard]] std::int64_t scan_period_of(
@@ -2818,6 +2839,13 @@ void Driver::Impl::apply_scan_retimes() noexcept {
 }
 
 ChannelThread* Driver::Impl::stalled(std::int64_t now) noexcept {
+    if (local_reloading()) {
+        // No scan runs between the pause and the rebuild's first cycle
+        // (C++'s condition 5): its progress is measured from the rebuild,
+        // and the reload's own bounds hold meanwhile.
+        watch_.start(workers_.size(), now);
+        return nullptr;
+    }
     watched_.clear();  // keeps its capacity: one entry per worker
     for (const ChannelThread* worker : workers_) {
         watched_.push_back(detail::Watched{.progress = worker->progress(),
@@ -3362,7 +3390,7 @@ void Driver::Impl::poll_local(std::int64_t now) noexcept {
         kept_lines_->close();
         kept_lines_.reset();
     }
-    (void)scan_->poll(now, recorded);
+    (void)scan_->poll(now, recorded && !local_reloading());
     log_end_failures();
     apply_scan_retimes();
 }
@@ -4538,21 +4566,6 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     reload_->file_bytes = result.loaded.file_bytes;
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
-    if (identical_local_reload()) {
-        const std::int64_t now = scada::monotonic_ns();
-        // The record first, then the new version (13.4): after a crash
-        // between the two the stop step still finds what applies. A write
-        // that fails can pass, so the reload is tried again; the heartbeat
-        // meanwhile records the running version again.
-        if (!settings_.running_dir.empty() &&
-            !record_running(reload_->config_id, now)) {
-            pass_reload(reload_->active, reload_->config_id,
-                        "the new version cannot be recorded for the stop step");
-            return;
-        }
-        adopt_identical(now);
-        return;
-    }
     Result<ReloadPlan> plan = reload_plan(*config_, *reload_->config);
     if (!plan.ok()) {
         pass_or_refuse_reload(plan.status());
@@ -4575,6 +4588,13 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         pass_or_refuse_reload(built);
         return;
     }
+    if (scan_) {
+        const Status local = prepare_local_reload();
+        if (!local.ok()) {
+            pass_or_refuse_reload(local);
+            return;
+        }
+    }
     const std::int64_t now = scada::monotonic_ns();
     reload_->built_ns = now;
     if (command_ && reload_->command) {
@@ -4592,15 +4612,204 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         reload_->deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
         return;
     }
+    if (scan_) {
+        begin_local_reload(now);
+        return;
+    }
     offer_workers(now);
+}
+
+namespace {
+
+// The bounds of a local reload's sub-steps (C++'s condition 1): the ends
+// of the outputs that go have LocalStop's own bound (its `step_end` answers
+// once it passed); the pause, the joins and the rebuild each have a second
+// more than the scan's stall limit.
+constexpr std::int64_t LOCAL_END_BOUND_NS = 500'000'000;
+constexpr std::int64_t LOCAL_STEP_SLACK_NS = 1'000'000'000;
+
+}  // namespace
+
+Status Driver::Impl::prepare_local_reload() noexcept {
+    LiveReload& reload = *reload_;
+    if (hal_ == nullptr || owned_ == nullptr || config_ != owned_.get()) {
+        return {StatusCode::FAILED_PRECONDITION,
+                "local channels reload only from the store"};
+    }
+    try {
+        // Step 0 (D-404): classified now, before any output ends.
+        reload.local_end =
+            detail::ChannelEnd{.every = false, .gone = {}, .handovers = {}};
+        reload.local_end.gone = detail::gone_lines(
+            *config_, *reload.config, *hal_, reload.local_end.handovers);
+        reload.carry =
+            detail::engine_carry(reload.plan, *config_, *reload.config);
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [&reload](const OutputAt& place) {
+            return std::ranges::find(reload.local_end.gone, place) !=
+                   reload.local_end.gone.end();
+        });
+        reload.kept =
+            std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
+        reload.kept->plan(*config_, staying);
+    } catch (const std::bad_alloc&) {
+        reload.kept.reset();
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    return {};
+}
+
+void Driver::Impl::begin_local_reload(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // Every order in flight is answered by the old engine's end, before the
+    // scan pauses (C++'s condition 2).
+    if (!scan_->begin_end(now, LOCAL_END_BOUND_NS, reload.local_end,
+                          end_failures_)) {
+        // No engine yet, or an end begun: the reload passes, tried again.
+        withdraw_command_reload();
+        pass_reload(reload.active, reload.config_id,
+                    "the scan cannot end the outputs that go now");
+        return;
+    }
+    // The ends took what they need of it: the lines each channel hands over
+    // are the plan's now.
+    reload.kept->correspond(std::move(reload.local_end.handovers));
+    reload.step = LiveReload::Step::LOCAL_ENDING;
+    reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+}
+
+bool Driver::Impl::local_reloading() const noexcept {
+    if (reload_ == nullptr) {
+        return false;
+    }
+    const LiveReload::Step step = reload_->step;
+    return step == LiveReload::Step::LOCAL_JOINING ||
+           step == LiveReload::Step::LOCAL_REBUILDING;
+}
+
+std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    ChannelThread* const scan = workers_.empty() ? nullptr : workers_.front();
+    switch (reload.step) {
+        case LiveReload::Step::LOCAL_ENDING:
+            if (scan_->step_end(now) && scan_->pause()) {
+                reload.step = LiveReload::Step::LOCAL_JOINING;
+                reload.deadline_ns =
+                    add(now, (scan == nullptr ? 0 : scan->stall_limit_ns()) +
+                                 LOCAL_STEP_SLACK_NS);
+                return std::nullopt;
+            }
+            break;
+        case LiveReload::Step::LOCAL_JOINING:
+            if (scan_->paused()) {
+                return local_paused(now);
+            }
+            break;
+        case LiveReload::Step::LOCAL_REBUILDING:
+            if (!scan_->rebuilding()) {
+                return local_rebuilt(now);
+            }
+            break;
+        default:
+            return std::nullopt;
+    }
+    if (now > reload.deadline_ns) {
+        return reload_stalled(scan, "the scan thread");
+    }
+    return std::nullopt;
+}
+
+std::optional<RunEnd> Driver::Impl::local_paused(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // The record first (13.4; D-354): from here on the stop step finds the
+    // new version, whose outputs the lines kept belong to. The ends above
+    // ran under the old record.
+    if (!settings_.running_dir.empty() &&
+        !record_running(reload.config_id, now)) {
+        // 107-d2d-2's rollback (C++'s condition 6) is not wired yet: until
+        // it is, a failed record ends as a stall, which the stop step and a
+        // restart answer.
+        return reload_stalled(workers_.front(), "the running record");
+    }
+    // The helpers joined, the lines that stay taken over with their levels
+    // and seeds; then the end's journal, and every other channel closed.
+    scan_->keep(*reload.kept);
+    (void)scan_->finish_reload_end();
+    reload.kept->hand_over(*reload.config);
+    std::vector<detail::ScanBegin> begins;
+    Status made{};
+    try {
+        auto* const thread =
+            dynamic_cast<detail::ScanThread*>(workers_.front());
+        if (thread == nullptr) {
+            panic("local I/O's worker is not its scan thread");
+        }
+        made = scan_begins(*reload.config, thread->owner(), reload.links,
+                           reload.epoch, begins);
+    } catch (const std::bad_alloc&) {
+        made = {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    if (made.ok()) {
+        made = scan_->rebuild(reload.config->channels, std::move(begins),
+                              std::move(reload.carry),
+                              reload.config->io_priority.value_or(0), nullptr);
+    }
+    if (!made.ok()) {
+        // The scan is paused with its lines given up: no way back but the
+        // stall rule's (D-404, C++'s condition 6 covers the record only).
+        log(LogLevel::ERROR, "the scan cannot be rebuilt for the reload",
+            {{"MESSAGE_ID", "io-reload-rebuild-failed"},
+             {"REASON", made.message()}});
+        return reload_stalled(workers_.front(), "the scan's rebuild");
+    }
+    reload.step = LiveReload::Step::LOCAL_REBUILDING;
+    reload.deadline_ns =
+        add(now, workers_.front()->stall_limit_ns() + LOCAL_STEP_SLACK_NS);
+    return std::nullopt;
+}
+
+std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // The rebuilt scan runs, its opener opens nothing yet (`poll_local`):
+    // each channel held is handed over, or takes the fallback and opens as
+    // a reopen (D-404's step 5), the seeds before the states (hazard 5).
+    detail::KeptLines& kept = *reload.kept;
+    kept.reconfigure(*reload.config, handover_failures_);
+    for (const std::size_t index : kept.reopens()) {
+        scan_->reopen_next(index);
+    }
+    for (const detail::KeptLines::SeedAt& seeded : kept.take_seeds()) {
+        scan_->seed(seeded.place, seeded.seed);
+    }
+    for (detail::KeptLines::Handed& handed : kept.take_handed()) {
+        std::unique_ptr<HalChannelState> left =
+            scan_->adopt_handed(handed.index, std::move(handed.state));
+        if (left != nullptr && handed.index < reload.config->channels.size()) {
+            hal_->close_channel(reload.config->channels[handed.index], *left);
+        }
+    }
+    kept.close();
+    reload.kept.reset();
+    const std::int64_t old_period_ns = scan_period_of(*config_);
+    const std::int64_t new_period_ns = scan_period_of(*reload.config);
+    if (new_period_ns != old_period_ns) {
+        retime_scan(old_period_ns, new_period_ns);
+    }
+    // Counted as handed over (C++'s condition 4): the command thread is
+    // released next, with no worker to wait for.
+    reload.step = LiveReload::Step::HANDING;
+    reload.deadline_ns = now;
+    return reload_handing(now);
 }
 
 Status Driver::Impl::build_reload() noexcept {
     LiveReload& reload = *reload_;
     const CompiledConfig& now = *reload.config;
     try {
-        reload.workers.assign(now.channels.size(), nullptr);
-        reload.handovers.resize(now.channels.size());
+        // Local channels: no worker per channel, and no hand-over (C++'s
+        // condition 4); `reload_handing` then waits for none.
+        reload.workers.assign(scan_ ? 0 : now.channels.size(), nullptr);
+        reload.handovers.resize(scan_ ? 0 : now.channels.size());
         reload.links.assign(now.channels.size(), nullptr);
         for (const ChannelPlan& channel : reload.plan.channels) {
             if (channel.old_index >= workers_.size() ||
@@ -4618,13 +4827,15 @@ Status Driver::Impl::build_reload() noexcept {
                 return {StatusCode::FAILED_PRECONDITION,
                         "a channel enabled or disabled is not reloaded live"};
             }
-            reload.workers[channel.new_index] = workers_[channel.old_index];
+            if (!scan_) {
+                reload.workers[channel.new_index] = workers_[channel.old_index];
+            }
             if (channel.old_index < links_.size()) {
                 reload.links[channel.new_index] =
                     links_[channel.old_index].get();
             }
         }
-        for (std::size_t channel = 0; channel < now.channels.size();
+        for (std::size_t channel = 0; channel < now.channels.size() && !scan_;
              ++channel) {
             const Status built = build_handover(channel);
             if (!built.ok()) {
@@ -4805,11 +5016,19 @@ std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
         }
         case LiveReload::Step::HOLDING:
             if (command_->holding_epoch() == reload.epoch) {
-                offer_workers(now);
+                if (scan_) {
+                    begin_local_reload(now);
+                } else {
+                    offer_workers(now);
+                }
             } else if (now > reload.deadline_ns) {
                 return reload_stalled(nullptr, "the command thread");
             }
             return std::nullopt;
+        case LiveReload::Step::LOCAL_ENDING:
+        case LiveReload::Step::LOCAL_JOINING:
+        case LiveReload::Step::LOCAL_REBUILDING:
+            return reload_local(now);
         case LiveReload::Step::HANDING:
             return reload_handing(now);
         case LiveReload::Step::RELEASING:
@@ -4897,45 +5116,6 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
     }
 }
 
-bool Driver::Impl::identical_local_reload() const noexcept {
-    if (!scan_ || config_ == nullptr || reload_ == nullptr ||
-        reload_->config == nullptr) {
-        return false;
-    }
-    const std::optional<Sha256Digest>& running = config_->expanded_identity;
-    const std::optional<Sha256Digest>& loaded =
-        reload_->config->expanded_identity;
-    return running.has_value() && loaded.has_value() && *running == *loaded;
-}
-
-void Driver::Impl::adopt_identical(std::int64_t now) noexcept {
-    LiveReload& reload = *reload_;
-    const std::int64_t old_period_ns = scan_period_of(*config_);
-    const std::int64_t new_period_ns = scan_period_of(*reload.config);
-    // As `config_id` below: a later start from the kept configuration (D-213)
-    // scans at the new version's period. Only the main thread reads it.
-    if (owned_) {
-        owned_->scan_period_ns = reload.config->scan_period_ns;
-    }
-    reload.config.reset();  // never `config_`: the engine points into it
-    if (new_period_ns != old_period_ns) {
-        retime_scan(old_period_ns, new_period_ns);
-    }
-    reload.built_ns = reload.loaded_ns;
-    // The running configuration is the new version's now: its own
-    // `config_id` says so, or a later generation change could not reuse it
-    // (`reusable` compares it with the store's; D-213, the C++ review of
-    // PR 500). Written on the main thread, and safe while the scan runs:
-    // only the main thread reads a running configuration's `config_id`
-    // (the loader thread sets it on a configuration it is still building,
-    // and the channel threads never read it). The `config_hash` and the
-    // identity are already the same, by the comparison that led here.
-    if (owned_) {
-        owned_->config_id = reload.config_id;
-    }
-    adopt_applied(now);
-}
-
 std::int64_t Driver::Impl::scan_period_of(
     const CompiledConfig& config) const noexcept {
     return settings_.scan_period_ns.value_or(
@@ -5006,7 +5186,14 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
         }
     }
     links_.swap(links);
-    workers_.swap(reload.workers);
+    if (scan_) {
+        // One scan thread, rebuilt in place: what its rebuild retired (the
+        // old engine, opener and set, which borrow the old configuration)
+        // is freed before that configuration.
+        (void)scan_->release_retired();
+    } else {
+        workers_.swap(reload.workers);
+    }
     // The watch keeps its records by position, and the workers are in the
     // new channel order now: it starts again (the committee on PR 271).
     watch_.start(workers_.size(), now);
@@ -5072,13 +5259,8 @@ void Driver::Impl::drop_reload() noexcept {
 
 std::optional<std::string_view> Driver::Impl::fallback_reason(
     const ReloadPlan& plan) noexcept {
-    if (scan_) {
-        // The scan hands over live only an identical file (D-324, taken
-        // before the plan); any other change of local I/O reloads by an end
-        // and an open, here through the detach, until 107-d2.
-        return "local channels reload through the detach unless the file is "
-               "identical (D-324)";
-    }
+    // Local channels reload live too (D-404, superseding D-324): only these
+    // go through the detach, as for a protocol worker.
     for (const ChannelPlan& channel : plan.channels) {
         if (channel.enable != EnableChange::NONE) {
             return "a channel enabled or disabled";
