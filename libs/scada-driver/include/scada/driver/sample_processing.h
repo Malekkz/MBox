@@ -83,9 +83,16 @@ struct PointState {
     bool counter_has_previous = false;
     std::uint64_t counter_previous = 0;
     bool counter_holding = false;
+    // An analog rule's filter (D-412): seeded by the first valid sample,
+    // and unseeded by a BAD one, so that no value from before an outage is
+    // averaged in; its output and the receive time (monotonic) of the
+    // sample it last took are below.
+    bool filter_seeded = false;
     TagValue counter_held{};
     // The bits' last values, bit n of `bits` for bit rule n.
     std::uint64_t bit_values = 0;
+    double filter_value = 0.0;
+    std::int64_t filter_mono_ns = 0;
     // STRING points: the last text written; its capacity is reserved by
     // init_point_state and never grows.
     std::vector<char> text;

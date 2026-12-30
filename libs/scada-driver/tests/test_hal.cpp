@@ -8,6 +8,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
@@ -136,10 +137,48 @@ public:
         }
         binding->line = static_cast<std::uint32_t>(read.value());
         binding->output = text(*address, "direction") == "output";
-        // A digital line: one bit (CS B.2).
-        out.rules.raw_kind = RawKind::BOOL;
-        out.rules.raw_width = 1;
+        if (text(*address, "analog") == "true") {
+            binding->analog = true;
+            analog(*address, out);
+        } else {
+            // A digital line: one bit (CS B.2).
+            out.rules.raw_kind = RawKind::BOOL;
+            out.rules.raw_width = 1;
+        }
         out.protocol = std::move(binding);
+    }
+
+    // An analog input's raw type and rule, as `io` compiles one (D-412):
+    // `filter_ms` and both of `clamp_min` and `clamp_max`, each optional.
+    void analog(NodeId address, CompiledPoint& out) {
+        constexpr std::uint8_t FLOAT_WIDTH = 64;
+        constexpr std::int64_t NS_PER_MS = 1'000'000;
+        out.rules.raw_kind = RawKind::FLOAT;
+        out.rules.raw_width = FLOAT_WIDTH;
+        AnalogRule rule;
+        if (const std::optional<NodeId> filter = child(address, "filter_ms")) {
+            const Result<std::int64_t> milliseconds =
+                conf::to_int64(*document_, *filter);
+            if (!milliseconds.ok()) {
+                refuse(*filter, "filter_ms is not an integer");
+                return;
+            }
+            rule.filter_ns = milliseconds.value() * NS_PER_MS;
+        }
+        const std::optional<NodeId> low = child(address, "clamp_min");
+        const std::optional<NodeId> high = child(address, "clamp_max");
+        if (low && high) {
+            const Result<double> min = conf::to_decimal(*document_, *low);
+            const Result<double> max = conf::to_decimal(*document_, *high);
+            if (!min.ok() || !max.ok()) {
+                refuse(*low, "clamp_min and clamp_max are numbers");
+                return;
+            }
+            rule.clamp = true;
+            rule.min = min.value();
+            rule.max = max.value();
+        }
+        out.rules.analog = rule;
     }
 
     // An output's lists: one write of its target line, the order's value,
@@ -577,13 +616,16 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 lines_->omitted_point == this_point) {
                 continue;
             }
-            const bool level = line_of(*lines_, *binding).level;
+            const TestLines::Line& read = line_of(*lines_, *binding);
             (void)out.add(
                 this_point,
-                RawSample{.outcome = lines_->failing_point == this_point
-                                         ? Outcome::COMM_FAIL
-                                         : Outcome::VALUE,
-                          .raw = sample_raw(*lines_, this_point, level)});
+                RawSample{
+                    .outcome = lines_->failing_point == this_point
+                                   ? Outcome::COMM_FAIL
+                                   : Outcome::VALUE,
+                    .raw = binding->analog
+                               ? raw_float64(read.value)
+                               : sample_raw(*lines_, this_point, read.level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {
