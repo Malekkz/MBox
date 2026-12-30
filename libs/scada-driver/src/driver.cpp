@@ -901,6 +901,11 @@ private:
         detail::ChannelEnd local_end;
         std::unique_ptr<detail::KeptLines> kept;
         std::vector<detail::EngineCarry> carry;
+        // The record failed after the ends (C++'s condition 6): the scan is
+        // rebuilt on the running configuration, and the channels of the
+        // outputs that ended (`reopens`) open again as reopens.
+        bool rolling_back = false;
+        std::vector<std::size_t> reopens;
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id, Trigger trigger) noexcept;
@@ -1000,6 +1005,21 @@ private:
     // rebuilt scan took the lines over: the scan opens nothing and its
     // watch does not count (C++'s condition 5).
     [[nodiscard]] bool local_reloading() const noexcept;
+    // C++'s condition 6: the record of the new version failed once its
+    // outputs that go had ended. The command thread's side is withdrawn,
+    // and the scan is rebuilt on the running configuration: each channel
+    // with no output ended is handed back as it was, each with one is
+    // closed and opens again as a reopen (SCADA: safe, else as found,
+    // UNCERTAIN, journalled), logged at ERROR; then the reload passes.
+    [[nodiscard]] std::optional<RunEnd> roll_back_local(
+        std::int64_t now) noexcept;
+    // The rebuild of a local reload, on `target`, once the lines that stay
+    // are in `reload_->kept`: the rest closed, the lines handed over to
+    // `target`, the scan rebuilt with `carry`.
+    [[nodiscard]] std::optional<RunEnd> rebuild_local(
+        std::int64_t now, CompiledConfig& target,
+        std::span<detail::OrderLink* const> links, std::uint64_t epoch,
+        std::vector<detail::EngineCarry> carry) noexcept;
     void finish_reload(std::int64_t now) noexcept;
     // The period local I/O scans `config` at: the settings' (tests only),
     // else the file's (13.1, D-317).
@@ -4628,6 +4648,33 @@ namespace {
 constexpr std::int64_t LOCAL_END_BOUND_NS = 500'000'000;
 constexpr std::int64_t LOCAL_STEP_SLACK_NS = 1'000'000'000;
 
+// What each channel of `config` takes back of its own engine at a rollback
+// (C++'s condition 6): all of its own, but those `reopened` say, which start
+// as at a start. May throw std::bad_alloc.
+template <class Reopened>
+std::vector<detail::EngineCarry> own_carry(const CompiledConfig& config,
+                                           const Reopened& reopened) {
+    std::vector<detail::EngineCarry> carry(config.channels.size());
+    for (std::uint32_t channel = 0; channel < config.channels.size();
+         ++channel) {
+        if (reopened(channel)) {
+            continue;
+        }
+        const CompiledChannel& each = config.channels[channel];
+        detail::EngineCarry& own = carry[channel];
+        own.old_channel = channel;
+        for (std::uint32_t device = 0; device < each.devices.size(); ++device) {
+            own.old_devices.push_back(device);
+            for (std::size_t point = 0;
+                 point < each.devices[device].points.size(); ++point) {
+                own.old_points.push_back(
+                    static_cast<std::uint32_t>(own.old_points.size()));
+            }
+        }
+    }
+    return carry;
+}
+
 }  // namespace
 
 Status Driver::Impl::prepare_local_reload() noexcept {
@@ -4724,18 +4771,69 @@ std::optional<RunEnd> Driver::Impl::local_paused(std::int64_t now) noexcept {
     // The record first (13.4; D-354): from here on the stop step finds the
     // new version, whose outputs the lines kept belong to. The ends above
     // ran under the old record.
-    if (!settings_.running_dir.empty() &&
-        !record_running(reload.config_id, now)) {
-        // 107-d2d-2's rollback (C++'s condition 6) is not wired yet: until
-        // it is, a failed record ends as a stall, which the stop step and a
-        // restart answer.
-        return reload_stalled(workers_.front(), "the running record");
+    if ((!settings_.running_dir.empty() &&
+         !record_running(reload.config_id, now)) ||
+        (settings_.local_record_fault && settings_.local_record_fault())) {
+        return roll_back_local(now);
     }
+    return rebuild_local(now, *reload.config, reload.links, reload.epoch,
+                         std::move(reload.carry));
+}
+
+std::optional<RunEnd> Driver::Impl::roll_back_local(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    withdraw_command_reload();
+    reload.rolling_back = true;
+    std::vector<detail::EngineCarry> carry;
+    std::vector<detail::OrderLink*> links;
+    try {
+        reload.reopens.clear();
+        for (const OutputAt& place : reload.local_end.gone) {
+            if (std::ranges::find(reload.reopens, place.channel) ==
+                reload.reopens.end()) {
+                reload.reopens.push_back(place.channel);
+            }
+        }
+        const auto reopened = [&reload](std::size_t channel) {
+            return std::ranges::find(reload.reopens, channel) !=
+                   reload.reopens.end();
+        };
+        // The running configuration's own lines: every one SAME.
+        std::vector<detail::LineHandOver> handovers;
+        (void)detail::gone_lines(*config_, *config_, *hal_, handovers);
+        std::erase_if(handovers, [&](const detail::LineHandOver& each) {
+            return reopened(each.old_channel);
+        });
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [&](const OutputAt& place) {
+            return reopened(place.channel);
+        });
+        auto kept =
+            std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
+        kept->plan(*config_, staying);
+        kept->correspond(std::move(handovers));
+        reload.kept = std::move(kept);
+        carry = own_carry(*config_, reopened);
+        links.reserve(links_.size());
+        for (const std::unique_ptr<detail::OrderLink>& link : links_) {
+            links.push_back(link.get());
+        }
+    } catch (const std::bad_alloc&) {
+        return reload_stalled(workers_.front(), "the rollback of the reload");
+    }
+    return rebuild_local(now, *owned_, links, config_epoch_, std::move(carry));
+}
+
+std::optional<RunEnd> Driver::Impl::rebuild_local(
+    std::int64_t now, CompiledConfig& target,
+    std::span<detail::OrderLink* const> links, std::uint64_t epoch,
+    std::vector<detail::EngineCarry> carry) noexcept {
+    LiveReload& reload = *reload_;
     // The helpers joined, the lines that stay taken over with their levels
     // and seeds; then the end's journal, and every other channel closed.
     scan_->keep(*reload.kept);
     (void)scan_->finish_reload_end();
-    reload.kept->hand_over(*reload.config);
+    reload.kept->hand_over(target);
     std::vector<detail::ScanBegin> begins;
     Status made{};
     try {
@@ -4744,15 +4842,14 @@ std::optional<RunEnd> Driver::Impl::local_paused(std::int64_t now) noexcept {
         if (thread == nullptr) {
             panic("local I/O's worker is not its scan thread");
         }
-        made = scan_begins(*reload.config, thread->owner(), reload.links,
-                           reload.epoch, begins);
+        made = scan_begins(target, thread->owner(), links, epoch, begins);
     } catch (const std::bad_alloc&) {
         made = {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }
     if (made.ok()) {
-        made = scan_->rebuild(reload.config->channels, std::move(begins),
-                              std::move(reload.carry),
-                              reload.config->io_priority.value_or(0), nullptr);
+        made =
+            scan_->rebuild(target.channels, std::move(begins), std::move(carry),
+                           target.io_priority.value_or(0), nullptr);
     }
     if (!made.ok()) {
         // The scan is paused with its lines given up: no way back but the
@@ -4774,7 +4871,9 @@ std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
     // each channel held is handed over, or takes the fallback and opens as
     // a reopen (D-404's step 5), the seeds before the states (hazard 5).
     detail::KeptLines& kept = *reload.kept;
-    kept.reconfigure(*reload.config, handover_failures_);
+    const CompiledConfig& target =
+        reload.rolling_back ? *config_ : *reload.config;
+    kept.reconfigure(target, handover_failures_);
     for (const std::size_t index : kept.reopens()) {
         scan_->reopen_next(index);
     }
@@ -4784,12 +4883,29 @@ std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
     for (detail::KeptLines::Handed& handed : kept.take_handed()) {
         std::unique_ptr<HalChannelState> left =
             scan_->adopt_handed(handed.index, std::move(handed.state));
-        if (left != nullptr && handed.index < reload.config->channels.size()) {
-            hal_->close_channel(reload.config->channels[handed.index], *left);
+        if (left != nullptr && handed.index < target.channels.size()) {
+            hal_->close_channel(target.channels[handed.index], *left);
         }
     }
     kept.close();
     reload.kept.reset();
+    if (reload.rolling_back) {
+        for (const std::size_t index : reload.reopens) {
+            scan_->reopen_next(index);
+        }
+        (void)scan_->release_retired();
+        log(LogLevel::ERROR,
+            "the reload's record could not be written after its outputs "
+            "ended: the running configuration is rebuilt, those outputs "
+            "reopened",
+            {{"MESSAGE_ID", "io-reload-rolled-back"},
+             {"CONFIG_ID", reload.config_id},
+             {"RUNNING_CONFIG_ID", running_id_},
+             {"CHANNELS_REOPENED", std::to_string(reload.reopens.size())}});
+        pass_reload(reload.active, reload.config_id,
+                    "the new version cannot be recorded for the stop step");
+        return std::nullopt;
+    }
     const std::int64_t old_period_ns = scan_period_of(*config_);
     const std::int64_t new_period_ns = scan_period_of(*reload.config);
     if (new_period_ns != old_period_ns) {
