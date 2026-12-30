@@ -664,7 +664,7 @@ TEST_F(ScanProcess, TheTestsRealtimeAssumptionIsLoggedOnce) {
 
 // b2s. 13.1's move with the tests' assumption (D-410): three slow reads
 // on the scan thread move the channel to a helper, logged once; the move
-// lasts until the process restarts, so a reload through the detach and a
+// lasts until the process restarts, so a reload in place (d2d-2) and a
 // generation change each place it on a helper, WHY `moved`, though the
 // HAL's placement says the scan thread. Every open is closed by the stop,
 // and no HAL call follows a close.
@@ -680,9 +680,14 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
         << driver().err();
     EXPECT_TRUE(reads("d1.button", 1));
     constexpr std::string_view MOVED = R"(PLACEMENT="helper" WHY="moved")";
-    // A reload through the detach and reattach (D-324): a new opener.
+    // A reload in place (D-404, d2d-2): the scan is rebuilt with a new
+    // opener, which marks the channel moved before its state is handed
+    // over into it (`prepare_rebuild`), so the rebuilt scan has it on a
+    // helper too.
     add_active(2, ID_B, INPUTS_SLOWER_RETRY, "20ms");
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
     EXPECT_TRUE(driver().wait_for_error(
         [&](std::string_view err) { return count_of(err, MOVED) >= 1; },
         WAIT_LIMIT))
