@@ -1,0 +1,247 @@
+// The scan thread's rebuild in place (#107 107-d2d-1; D-404): a pause that
+// ends the worker's loop without the states of a stop, a rebuild of other
+// channels on the same thread, and the stops and failures around both
+// (the C++ review's conditions on the d2d-1 lifecycle).
+
+#include "channel_opener.h"
+#include "channel_thread.h"
+#include "compile_fixture.h"
+#include "hal_fixture.h"
+#include "scada/driver/compiled.h"
+#include "scada/tag/scada_tag.h"
+#include "scan_engine.h"
+#include "scan_hosts.h"
+#include "scan_runner.h"
+#include "tag_writer.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace scada::driver {
+namespace {
+
+using detail::ChannelOpener;
+using detail::ChannelThread;
+using detail::ScanEngine;
+using detail::ScanThread;
+using test::compile_with;
+using test::HalCompiled;
+using test::StepClock;
+using test::TestHal;
+using test::TestLines;
+
+constexpr std::int64_t PERIOD_NS = 1'000'000;
+constexpr std::chrono::seconds WAIT{30};
+constexpr std::size_t POINTS = 3;
+constexpr std::size_t OUTPUTS = 2;
+
+// d1 with a button, a lamp and a horn; `name` names the channel.
+std::string tree() {
+    return test::one_device(
+               "          - { name: button, address: { line: 3, direction: "
+               "input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n"
+               "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe }\n"
+           "  - { name: horn_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.horn, no_feedback: true, on_shutdown: hold }\n";
+}
+
+// The handles of one channel of `tree()`, as the driver resolves them; no
+// tag database: every write is refused, which the scan counts and goes on.
+std::vector<detail::ScanBegin> one_channel_begin() {
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.assign(POINTS, 1);
+    points.bit_first.assign(POINTS, 0);
+    points.panels.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.panel_first = {0};
+    points.fail_safes.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    begins.front().watch.first = {0};
+    begins.front().watch.outputs.resize(OUTPUTS);
+    return begins;
+}
+
+[[nodiscard]] bool eventually(const std::function<bool()>& done) {
+    const auto until = std::chrono::steady_clock::now() + WAIT;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+class ScanThreadRebuild : public ::testing::Test {
+protected:
+    void SetUp() override {
+        first_ = compile_with(hal_, tree());
+        ASSERT_TRUE(first_.status.ok()) << first_.errors;
+        next_ = compile_with(hal_, tree());
+        ASSERT_TRUE(next_.status.ok()) << next_.errors;
+        thread_ = std::make_unique<ScanThread>(
+            nullptr, std::nullopt, clock_, &scada_tag_write, hal_, PERIOD_NS);
+        ASSERT_TRUE(thread_->start().ok());
+        first_opener_ = std::make_unique<ChannelOpener>(
+            hal_, first_.config.channels, clock_);
+        thread_->assign(first_.config.channels, *first_opener_, 0, nullptr);
+        thread_->begin(one_channel_begin());
+        (void)first_opener_->poll(clock_.monotonic_ns());
+        ASSERT_TRUE(reads_go_on());
+    }
+
+    void TearDown() override {
+        thread_->request_stop();
+        EXPECT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+        (void)thread_->release_retired();
+        // The openers close what they opened, once no thread scans them.
+        if (next_opener_) {
+            (void)next_opener_->close_all();
+        }
+        (void)first_opener_->close_all();
+    }
+
+    // The scan reads again from now on.
+    [[nodiscard]] bool reads_go_on() {
+        const std::uint64_t before = thread_->counts(0).reads;
+        return eventually(
+            [&] { return thread_->counts(0).reads > before + 2; });
+    }
+
+    // Paused for a rebuild.
+    void pause() {
+        ASSERT_TRUE(thread_->pause_for_rebuild());
+        ASSERT_TRUE(eventually([&] { return thread_->paused(); }));
+    }
+
+    // `next_`'s channels given to the paused thread, with their opener.
+    [[nodiscard]] bool give_next(
+        std::vector<detail::ScanBegin> begins = one_channel_begin()) {
+        // Made once: a refused call must not free the opener a rebuild
+        // given before still uses.
+        if (!next_opener_) {
+            next_opener_ = std::make_unique<ChannelOpener>(
+                hal_, next_.config.channels, clock_);
+        }
+        return thread_->rebuild(next_.config.channels, *next_opener_, 0,
+                                nullptr, std::move(begins));
+    }
+
+    // The new opener opens its channel, as the runner's poll does.
+    void open_next() { (void)next_opener_->poll(clock_.monotonic_ns()); }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive
+    TestLines lines_;
+    TestHal hal_{lines_};
+    StepClock clock_;
+    HalCompiled first_;
+    HalCompiled next_;
+    std::unique_ptr<ScanThread> thread_;
+    std::unique_ptr<ChannelOpener> first_opener_;
+    std::unique_ptr<ChannelOpener> next_opener_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// A stop while paused ends as a stop while running: the thread returns
+// DONE, not FAILED, and joins; nothing was rebuilt.
+TEST_F(ScanThreadRebuild, AStopWhilePausedPublishesTheStoppedStatesAndEnds) {
+    pause();
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::RUNNING);
+    thread_->request_stop();
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
+    EXPECT_EQ(thread_->rebuilds(), 0U);
+}
+
+// The rebuild serves the new channels on the same thread: its engine is
+// another, the old one alive until released, and the scan reads again.
+TEST_F(ScanThreadRebuild, ARebuildServesTheNewChannelsOnTheSameThread) {
+    ScanEngine* const old_engine = thread_->engine();
+    ASSERT_NE(old_engine, nullptr);
+    pause();
+    ASSERT_TRUE(give_next());
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    EXPECT_FALSE(thread_->paused());
+    EXPECT_NE(thread_->engine(), old_engine);
+    open_next();
+    EXPECT_TRUE(reads_go_on());
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::RUNNING);
+}
+
+// C++ (e), test 1: a stop and a rebuild both given before the thread
+// wakes: the stop wins, nothing new is built, and the thread ends DONE.
+TEST_F(ScanThreadRebuild, AStopBeforeTheRebuildIsTakenWins) {
+    pause();
+    thread_->request_stop();
+    (void)give_next();
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
+    EXPECT_EQ(thread_->rebuilds(), 0U);
+}
+
+// C++ (f), test 3: a rebuild whose build fails (here handles for another
+// channel count, as a failed allocation is handled) ends the thread as a
+// start's failed build: FAILED, with its reason; the old sinks published
+// the stop.
+TEST_F(ScanThreadRebuild, AFailedRebuildEndsTheThreadAsAFailedBuild) {
+    pause();
+    ASSERT_TRUE(give_next(std::vector<detail::ScanBegin>(2)));
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::FAILED);
+    EXPECT_FALSE(thread_->failure().ok());
+    EXPECT_EQ(thread_->rebuilds(), 0U);
+}
+
+// The retired set lives until it is released: the old engine is still
+// whole after the rebuild (under the address sanitizer), and freed by
+// release_retired, once.
+TEST_F(ScanThreadRebuild, RetiredObjectsLiveUntilReleased) {
+    ScanEngine* const old_engine = thread_->engine();
+    ASSERT_NE(old_engine, nullptr);
+    pause();
+    ASSERT_TRUE(give_next());
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    EXPECT_EQ(old_engine->channel_count(), 1U);  // still alive
+    EXPECT_TRUE(thread_->release_retired());
+    EXPECT_FALSE(thread_->release_retired());
+}
+
+// Calls out of phase are refused and change nothing: a rebuild before a
+// pause, a release before a rebuild, a second pause while one is asked;
+// and C++ (a), test 5: a pause while a retired set is held, until it is
+// released.
+TEST_F(ScanThreadRebuild, ACallOutOfPhaseIsRefused) {
+    EXPECT_FALSE(give_next());
+    EXPECT_FALSE(thread_->release_retired());
+    pause();
+    EXPECT_FALSE(thread_->pause_for_rebuild());
+    ASSERT_TRUE(give_next());
+    EXPECT_FALSE(give_next());  // given once
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    open_next();
+    ASSERT_TRUE(reads_go_on());
+    EXPECT_FALSE(thread_->pause_for_rebuild());  // the old set is held
+    EXPECT_TRUE(thread_->release_retired());
+    EXPECT_TRUE(thread_->pause_for_rebuild());
+    EXPECT_TRUE(eventually([&] { return thread_->paused(); }));
+}
+
+}  // namespace
+}  // namespace scada::driver
