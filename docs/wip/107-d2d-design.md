@@ -165,3 +165,35 @@ reaches the new worker. 5. a 2nd pause before release_retired refused, after it 
 7. scheduling during/after the rebuild (--assume-realtime or recorded policy where FIFO is
 unavailable). 8. the whole pause/rebuild/stop sequence under tsan (besides asan RetiredObjects).
 C++'s six earlier conditions still apply. SCADA reviews (e)/(f) fail-safe effect at the PR.
+
+## d2d-1 = PR 682 (ready, head 3f37a888; branch phase2/107-d2d-1-rebuild-in-place, clean from
+main, no WIP). Backup branch phase2/107-d2d-live-reload = 682's code + these notes. d2d-2 on
+the backup branch, locally; back up after each commit; don't end the turn.
+
+## d2d-2 concrete plan (driver)
+- reload_loaded(): for scan_: no identical_local_reload/adopt_identical (D-324 gone); plan as
+  remote; fallback_reason keeps only enable/disable + device-with-outputs-disabled for local.
+  Classify: gone_lines(*config_, *reload.config, *hal_, handovers) -> stored in LiveReload
+  (local_end: ChannelEnd{every=false, gone, handovers}).
+- build_reload(): for scan_, skip per-channel workers/handovers (workers_ has ONE scan thread
+  for all channels; condition 4); links mapped by plan as now; build_command_reload as now.
+- LiveReload::Step: HOLDING -> (scan_) LOCAL_ENDING (scan_->begin_end(..., local_end, ...),
+  bound 500 ms, step_end polled) -> LOCAL_JOINING (runner.pause + paused; helpers joined at
+  call bound + 1 s; KeptLines plan/hold/written/seeds; capture rows) -> LOCAL_RECORDING
+  (record_running(new id); FAIL -> rollback: pass path, command back w/o new config, rebuild
+  on OLD config, reopen ended outputs at ERROR) -> LOCAL_REBUILDING (runner.rebuild(new
+  channels, begins resolved for new config, carry from handovers); poll(now, open=false)
+  until !rebuilding; KeptLines reconfigure/seeds/adopt_handed into new opener; then
+  poll(now, true)) -> RELEASING (command thread) -> finish_reload: scan_->release_retired /
+  runner.release_retired BEFORE the old config is freed; workers_ unchanged; watch restarts.
+- Watch (cond 5): pause the scan-progress watch from LOCAL_JOINING to the rebuild's RUNNING.
+- Rows: FailSafeTable carry (SCADA): condition, attempts, refusals, journal state, timers'
+  start; APPLIED at a changed action/safe value -> PENDING, written once, journalled; new
+  action `hold` -> nothing written, leaves APPLIED with a journal record; grace not
+  restarted; changed `after` applied from the kept start; #613 latch carried; grace_over
+  (PR 626) carried; REPLACE -> new row.
+- Selections (DI 12) via the command thread's release: changed output ends, other kept.
+- Remove adopt_identical, identical_local_reload, the scan branch of fallback_reason.
+- Tests (no new tests in the 300 s scan binary parts beyond its .shares; put process tests in
+  the right part or .others): see the list above + no-op reload shows nothing on any tag;
+  IoMemoryPerf.ALiveReloadAtTheSizeLimitIsMeasured.
