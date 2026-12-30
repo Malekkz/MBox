@@ -69,7 +69,7 @@ struct FakeChip {
     std::string device;  // `gpiochipN`
     std::string label;
     std::vector<FakeLine> lines;
-    gpio::Placement placement = gpio::Placement::PLATFORM;
+    gpio::Bus bus = gpio::Bus::PLATFORM;
     int open_error = 0;
     int info_error = 0;
 };
@@ -220,14 +220,14 @@ public:
         return 0;
     }
 
-    [[nodiscard]] gpio::Placement placement(
-        std::string_view name) const noexcept override {
+    [[nodiscard]] gpio::Bus bus(std::string_view name) const noexcept override {
+        ++buses_asked;
         for (const FakeChip& chip : chip_model) {
             if (chip.device == name) {
-                return chip.placement;
+                return chip.bus;
             }
         }
-        return gpio::Placement::UNKNOWN;
+        return gpio::Bus::UNKNOWN;
     }
 
     void close(int descriptor) const noexcept override {
@@ -433,6 +433,9 @@ public:
     mutable std::size_t sets = 0;
     mutable int open_chips = 0;
     mutable std::size_t reads = 0;
+    // Calls of `bus`: the open asks once; `IoHal::placement` never does
+    // (D-407).
+    mutable std::size_t buses_asked = 0;
 
     struct Live {
         int chip = 0;

@@ -73,6 +73,22 @@ enum class PlacementReason : std::uint8_t {
     AUTO_OFF_PLATFORM   // `scan: auto`, an ancestor on another bus: a helper
 };
 
+// The bus a channel's device sits on, as its open found it (11.3,
+// `io-channel-placement` BUS; DI 0.68, D-407): what the call bound was
+// derived from. NONE: no device of a bus (the simulator, a test HAL).
+// For a GPIO chip, the first device above it whose bus is not `platform`:
+// I2C, SPI, USB or OTHER; PLATFORM when every one is; UNKNOWN when it could
+// not be read.
+enum class PlacementBus : std::uint8_t {
+    NONE = 1,
+    PLATFORM,
+    I2C,
+    SPI,
+    USB,
+    OTHER,
+    UNKNOWN
+};
+
 // Where a channel's calls run, and how long one may take (13.1; 0.38).
 struct HalPlacement {
     // True: read_inputs, write_outputs and set_safe_state of the channel
@@ -86,12 +102,18 @@ struct HalPlacement {
     // SPI, the kernel's own wait for each transfer (about twice the
     // transfer's time at its speed, plus 200 ms), summed over the call's
     // transfers, so that the stall rule never fires before the kernel
-    // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
-    // bound and the join bound of 13.1 are this plus 1 s.
+    // gives up. Where the open cannot read these (a GPIO expander: an I2C
+    // adapter's timeout has no file, and the transfers per call are the
+    // chip driver's), the cap: a backend reports a smaller bound only if
+    // it never falls below what the kernel can take (DI 0.68, D-407).
+    // Greater than 0 and at most MAX_CALL_BOUND_NS. The stall bound and
+    // the join bound of 13.1 are this plus 1 s.
     std::int64_t call_bound_ns = 0;
     // Why: it agrees with `helper` (SCAN_EXPLICIT and AUTO_PLATFORM with
     // false, the others with true).
     PlacementReason reason = PlacementReason::SCAN_EXPLICIT;
+    // The bus the open found (DI 0.68), for the record.
+    PlacementBus bus = PlacementBus::NONE;
 };
 
 // The cap on a call bound (0.38): 5 s. A channel whose derived bound is
@@ -225,12 +247,14 @@ public:
     virtual void close_channel(const CompiledChannel& channel,
                                HalChannelState& state) const noexcept = 0;
 
-    // Main thread, after open_channel answered OK on `state`, before the
-    // state is handed over (13.1; 0.38). Makes no system call and
-    // allocates nothing: what the answer needs (the chip's bus, the bus's
-    // timeout) is found by open_channel and kept in `state`. The answer is
-    // the same for the same state, until the channel is closed and opened
-    // again.
+    // Main thread, after open_channel, or reconfigure_channel, answered OK
+    // on `state`, before the state is handed over (13.1; 0.38). Makes no
+    // system call and allocates nothing: what the answer needs (the chip's
+    // bus, the bus's timeout) is found by open_channel, or by
+    // release_lines for `next`, and kept in `state`. The answer is the same
+    // for the same state until the channel is opened again or handed over;
+    // after an OK reconfigure_channel it is `next`'s, whose `scan` or chip
+    // may differ (DI 0.68; D-407).
     [[nodiscard]] virtual HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
