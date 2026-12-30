@@ -177,6 +177,38 @@ public:
     // counted from the engine's build.
     void begin(std::vector<ScanBegin> channels,
                std::int64_t control_attach_grace_ns = 0) noexcept;
+    // A rebuild in place (d2d-1; D-404): the same thread, the only writer
+    // of its owner's tags (TD 13.2), serves another configuration's
+    // channels without a 9.1 and without the states of a stop.
+    //
+    // Main thread, while RUNNING with nothing retired: the worker's loop
+    // ends at its next cycle boundary, as at a stop, but the thread then
+    // publishes no stopped state and waits PAUSED for `rebuild` or a stop.
+    // Once per running period; false, and nothing changes, when refused.
+    [[nodiscard]] bool pause_for_rebuild() noexcept;
+    // Any thread: the loop has ended for a rebuild, and the thread waits
+    // (or builds): no cycle runs.
+    [[nodiscard]] bool paused() const noexcept;
+    // Main thread, once `paused`: the new channels, opener, priority, log
+    // and handles, as `assign` and `begin` give them (borrowed; they
+    // outlive the thread). Stored, then handed over with release, as
+    // `begin` is. The thread builds them aside, writing nothing, checks for
+    // a stop, then retires the old set and runs the new. False, and nothing
+    // changes, when not paused or already given.
+    [[nodiscard]] bool rebuild(
+        std::span<const CompiledChannel> channels, ChannelOpener& opener,
+        int priority, std::shared_ptr<LogQueue> log,
+        std::vector<ScanBegin> begins,
+        std::int64_t control_attach_grace_ns = 0) noexcept;
+    // Any thread: the rebuilds run so far; the main thread swaps what it
+    // keeps by channel when it sees this move (C++ (c)).
+    [[nodiscard]] std::uint64_t rebuilds() const noexcept {
+        return rebuilds_.load(std::memory_order_acquire);
+    }
+    // Main thread, once a rebuild runs: frees the old worker, engine, sinks
+    // and hosts it retired, and allows the next pause. False when nothing
+    // is retired.
+    [[nodiscard]] bool release_retired() noexcept;
     // Main thread: where its looks at the refused regions go (#308).
     [[nodiscard]] RefusalHandover& refusals() noexcept { return refusals_; }
     // The engine once it is built, else null: for its journal, whose one
@@ -228,6 +260,33 @@ private:
     // After the last cycle: the counters' last values, the states after the
     // stop, and one wake-only notify (D-331). Not real-time.
     void publish_stopped() noexcept;
+    // The set one assignment builds: what a rebuild makes aside, and
+    // retires.
+    struct Built {
+        std::span<const CompiledChannel> channels;
+        std::vector<std::unique_ptr<TagWriter>> sinks;
+        std::vector<std::unique_ptr<ScanOrderHost>> hosts;
+        std::vector<ScanChannel> served;
+        std::unique_ptr<ScanEngine> engine;
+        std::unique_ptr<ScanWorker> worker;
+    };
+    // Builds `out` for `channels` from `begins`, writing nothing (the
+    // engine made with `publish` false), so that a stop may still drop it.
+    [[nodiscard]] Status build_aside(Built& out,
+                                     std::span<const CompiledChannel> channels,
+                                     ChannelOpener& opener,
+                                     std::vector<ScanBegin>& begins,
+                                     std::int64_t grace_ns) noexcept;
+    // Past the point of no return: the set built becomes the current one,
+    // and its first states are written.
+    void publish_built(Built& built) noexcept;
+    // The worker's loop, then what follows it: a stop, or a pause and a
+    // rebuild, again and again.
+    void serve() noexcept;
+    // PAUSED: waits for `rebuild` or a stop; true for a rebuild.
+    [[nodiscard]] bool await_rebuild() noexcept;
+    // Builds what `rebuild` gave; false when the thread is to end.
+    [[nodiscard]] bool rebuild_now() noexcept;
     void fail(Status status) noexcept;
     [[nodiscard]] bool stopping() const noexcept {
         return stop_.load(std::memory_order_acquire);
@@ -273,6 +332,24 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<Phase> phase_{Phase::STARTING};
     std::atomic<std::uint64_t> waits_{0};
+    // The rebuild in place: where it is, what `rebuild` gave (written by
+    // the main thread while paused, read by this one after `rebuild_given_`
+    // with acquire), and the set retired.
+    enum class Rebuild : std::uint8_t { NONE = 0, PAUSING, PAUSED };
+    std::atomic<Rebuild> rebuild_{Rebuild::NONE};
+    std::atomic<bool> rebuild_given_{false};
+    std::atomic<std::uint64_t> rebuilds_{0};
+    std::span<const CompiledChannel> given_channels_;
+    ChannelOpener* given_opener_ = nullptr;
+    int given_priority_ = 0;
+    std::shared_ptr<LogQueue> given_log_;
+    std::vector<ScanBegin> given_begins_;
+    std::int64_t given_grace_ns_ = 0;
+    // The channels the current sinks serve: the scan thread's, apart from
+    // `channels_`, which the main thread replaces while paused (C++ (d)).
+    std::span<const CompiledChannel> sink_channels_;
+    Built retired_;
+    std::atomic<bool> retired_held_{false};
     std::atomic<std::uint64_t> refused_{0};
     std::atomic<std::uint64_t> wakes_{0};
     std::atomic<std::uint64_t> refused_wakes_{0};

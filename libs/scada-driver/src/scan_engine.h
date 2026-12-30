@@ -252,9 +252,17 @@ public:
     // its compiled form, sink or host: INVALID_ARGUMENT. Builds the
     // fail-safe table (D-272): one row per output with a safe or release
     // order, attached at `clock`'s monotonic time.
+    // `publish` false (a rebuild in place, d2d-1; D-404): nothing is
+    // written yet, and `publish_first` writes the devices' states later,
+    // past the rebuild's point of no return.
     [[nodiscard]] static Result<std::unique_ptr<ScanEngine>> create(
         const Hal& hal, std::span<const ScanChannel> channels,
-        const Clock& clock, const FailSafeSettings& fail_safe = {}) noexcept;
+        const Clock& clock, const FailSafeSettings& fail_safe = {},
+        bool publish = true) noexcept;
+    // On the scan thread, outside the cycle, once, after a `create` with
+    // `publish` false: each device's state, as `create` would have written
+    // it (D-265).
+    void publish_first() noexcept;
 
     // One scan of every channel, on the scan thread. A stop or generation
     // limit requested since the last cycle is applied first. Then per

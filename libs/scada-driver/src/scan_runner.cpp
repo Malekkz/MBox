@@ -91,6 +91,16 @@ void raise(const Fd& descriptor) noexcept {
     }
 }
 
+// Reads an eventfd back to not readable: a wait on it then sleeps until the
+// next `raise` (the flags it stands for are read anyway).
+void drain(const Fd& descriptor) noexcept {
+    if (!descriptor.valid()) {
+        return;
+    }
+    std::uint64_t count = 0;
+    (void)::read(descriptor.get(), &count, sizeof(count));
+}
+
 // The system tags of what the configuration disables (3.5; #517): never
 // connected, `state` 0 and every count 0, as a disabled protocol channel's.
 // Once, before the first cycle: nothing of it changes while the scan runs.
@@ -145,6 +155,16 @@ ScanThread::~ScanThread() {
             [[maybe_unused]] const TagWriter* left = sink.release();
         }
         for (std::unique_ptr<ScanOrderHost>& host : hosts_) {
+            [[maybe_unused]] const ScanOrderHost* left = host.release();
+        }
+        [[maybe_unused]] const ScanWorker* old_worker =
+            retired_.worker.release();
+        [[maybe_unused]] const ScanEngine* old_engine =
+            retired_.engine.release();
+        for (std::unique_ptr<TagWriter>& sink : retired_.sinks) {
+            [[maybe_unused]] const TagWriter* left = sink.release();
+        }
+        for (std::unique_ptr<ScanOrderHost>& host : retired_.hosts) {
             [[maybe_unused]] const ScanOrderHost* left = host.release();
         }
     }
@@ -353,66 +373,97 @@ bool ScanThread::await_begin() noexcept {
 }
 
 Status ScanThread::build() noexcept {
+    Built built;
+    const Status made =
+        build_aside(built, channels_, *opener_, begins_, grace_ns_);
+    if (!made.ok()) {
+        return made;
+    }
+    publish_built(built);
+    return {};
+}
+
+Status ScanThread::build_aside(Built& out,
+                               std::span<const CompiledChannel> channels,
+                               ChannelOpener& opener,
+                               std::vector<ScanBegin>& begins,
+                               std::int64_t grace_ns) noexcept {
     // On this thread: the sinks write the tags of its owner (scada_tag.h:
-    // one thread writes an owner's tags), and the engine's create publishes
-    // each point's first state through them.
+    // one thread writes an owner's tags). Nothing is written here: the
+    // engine is made with `publish` false, and `publish_built` writes the
+    // first states, past a rebuild's point of no return (C++ (e)).
     try {
-        if (begins_.size() != channels_.size()) {
+        if (begins.size() != channels.size()) {
             return {StatusCode::INTERNAL, "handles for another channel count"};
         }
-        sinks_.reserve(channels_.size());
-        hosts_.reserve(channels_.size());
-        served_.reserve(channels_.size());
-        for (std::size_t index = 0; index < channels_.size(); ++index) {
-            const CompiledChannel& channel = channels_[index];
-            ScanBegin& each = begins_[index];
+        out.channels = channels;
+        out.sinks.reserve(channels.size());
+        out.hosts.reserve(channels.size());
+        out.served.reserve(channels.size());
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            const CompiledChannel& channel = channels[index];
+            ScanBegin& each = begins[index];
             Result<PendingRoom> room =
                 try_pending_room(channel, {}, each.points.handles.size());
             if (!room.ok()) {
                 return room.status();
             }
-            sinks_.push_back(std::make_unique<TagWriter>(
+            out.sinks.push_back(std::make_unique<TagWriter>(
                 ctx_, std::move(each.points), std::move(room).value(),
                 std::move(each.system)));
-            publish_disabled(*sinks_.back(), channel);
             // The engine writes each device's state as it changes (D-344).
-            sinks_.back()->write_states_at_once();
-            hosts_.push_back(
-                std::make_unique<TagHost>(ctx_, channel, *sinks_.back(),
+            out.sinks.back()->write_states_at_once();
+            out.hosts.push_back(
+                std::make_unique<TagHost>(ctx_, channel, *out.sinks.back(),
                                           std::move(each.watch), refusals_));
-            served_.push_back(ScanChannel{.compiled = &channel,
-                                          .state = nullptr,
-                                          .slot = &opener_->slot(index),
-                                          .mailbox = &opener_->mailbox(index),
-                                          .tags = sinks_.back().get(),
-                                          .link = each.link,
-                                          .host = hosts_.back().get(),
-                                          .generation = each.generation,
-                                          .config_epoch = each.config_epoch});
+            out.served.push_back(
+                ScanChannel{.compiled = &channel,
+                            .state = nullptr,
+                            .slot = &opener.slot(index),
+                            .mailbox = &opener.mailbox(index),
+                            .tags = out.sinks.back().get(),
+                            .link = each.link,
+                            .host = out.hosts.back().get(),
+                            .generation = each.generation,
+                            .config_epoch = each.config_epoch});
         }
-        begins_.clear();
-        Result<std::unique_ptr<ScanEngine>> made = ScanEngine::create(
-            *hal_, served_, *clock_, FailSafeSettings{.grace_ns = grace_ns_});
+        begins.clear();
+        Result<std::unique_ptr<ScanEngine>> made =
+            ScanEngine::create(*hal_, out.served, *clock_,
+                               FailSafeSettings{.grace_ns = grace_ns}, false);
         if (!made.ok()) {
             return made.status();
         }
-        engine_ = std::move(made).value();
-        // Every system tag with its value before the first cycle (9.1;
-        // #518), outside the cycle.
-        publish_system(true, false);
-        for (const std::unique_ptr<TagWriter>& sink : sinks_) {
-            sink->notify();
-        }
-        worker_holder_ =
-            std::make_unique<ScanWorker>(*engine_, period_, priority_);
+        out.engine = std::move(made).value();
+        out.worker =
+            std::make_unique<ScanWorker>(*out.engine, period_, priority_);
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
-    worker_holder_->set_log(log_);
-    worker_holder_->assume_realtime_for_tests(assume_realtime_);
-    worker_holder_->set_cycle_hook(&ScanThread::after_cycle, this);
-    engine_ready_.store(engine_.get(), std::memory_order_release);
+    out.worker->set_log(log_);
+    out.worker->assume_realtime_for_tests(assume_realtime_);
+    out.worker->set_cycle_hook(&ScanThread::after_cycle, this);
     return {};
+}
+
+void ScanThread::publish_built(Built& built) noexcept {
+    sink_channels_ = built.channels;
+    sinks_ = std::move(built.sinks);
+    hosts_ = std::move(built.hosts);
+    served_ = std::move(built.served);
+    engine_ = std::move(built.engine);
+    worker_holder_ = std::move(built.worker);
+    for (std::size_t index = 0; index < sinks_.size(); ++index) {
+        publish_disabled(*sinks_[index], sink_channels_[index]);
+    }
+    engine_->publish_first();
+    // Every system tag with its value before the first cycle (9.1;
+    // #518), outside the cycle.
+    publish_system(true, false);
+    for (const std::unique_ptr<TagWriter>& sink : sinks_) {
+        sink->notify();
+    }
+    engine_ready_.store(engine_.get(), std::memory_order_release);
 }
 
 SCADA_RT void ScanThread::publish_system(bool all, bool counters_now) noexcept {
@@ -420,8 +471,8 @@ SCADA_RT void ScanThread::publish_system(bool all, bool counters_now) noexcept {
     for (std::size_t index = 0; index < sinks_.size(); ++index) {
         LocalChannel* const local = engine_->local(index);
         if (local != nullptr) {
-            sinks_[index]->publish_local(*local, channels_[index], now, all,
-                                         counters_now);
+            sinks_[index]->publish_local(*local, sink_channels_[index], now,
+                                         all, counters_now);
         }
     }
 }
@@ -432,8 +483,8 @@ void ScanThread::publish_stopped() noexcept {
     publish_system(false, true);
     bool wrote = false;
     for (std::size_t index = 0; index < sinks_.size(); ++index) {
-        if (channels_[index].enabled) {
-            sinks_[index]->stopped_system(channels_[index]);
+        if (sink_channels_[index].enabled) {
+            sinks_[index]->stopped_system(sink_channels_[index]);
         }
         sinks_[index]->write_pending();
         wrote = sinks_[index]->take_written() || wrote;
@@ -506,22 +557,158 @@ void ScanThread::run() noexcept {
         fail(built);
         return;
     }
-    // Published before the flag is read again: a stop requested from here
-    // on reaches the worker (request_stop()).
     if (named != 0) {
         log_unnamed(named);
     }
     if (built_hold_ != nullptr) {
         built_hold_(built_hold_context_);
     }
-    worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
-    phase_.store(Phase::RUNNING, std::memory_order_release);
-    if (!stop_.load(std::memory_order_seq_cst)) {
-        worker_holder_->run();
+    serve();
+}
+
+void ScanThread::serve() noexcept {
+    for (;;) {
+        // Published before the flag is read again: a stop requested from
+        // here on reaches this worker (request_stop()); one racing the end
+        // of a rebuild reaches the old worker, harmless in `retired_`, or
+        // this one (C++ (b)).
+        worker_.store(worker_holder_.get(), std::memory_order_seq_cst);
+        phase_.store(Phase::RUNNING, std::memory_order_release);
+        if (!stop_.load(std::memory_order_seq_cst)) {
+            worker_holder_->run();
+        }
+        // Outside the cycle: the loop has ended, for a stop or a pause. A
+        // stop wins over a pause asked at the same time.
+        if (stop_.load(std::memory_order_seq_cst) ||
+            rebuild_.load(std::memory_order_acquire) != Rebuild::PAUSING) {
+            publish_stopped();
+            phase_.store(Phase::DONE, std::memory_order_release);
+            return;
+        }
+        rebuild_.store(Rebuild::PAUSED, std::memory_order_release);
+        if (!await_rebuild()) {
+            // A stop while paused ends as a stop while running: the old
+            // sinks, which still serve, publish the states after it.
+            publish_stopped();
+            phase_.store(Phase::DONE, std::memory_order_release);
+            return;
+        }
+        if (!rebuild_now()) {
+            return;  // ended as a stop or a failed build
+        }
     }
-    // Outside the cycle: the loop has ended.
-    publish_stopped();
-    phase_.store(Phase::DONE, std::memory_order_release);
+}
+
+bool ScanThread::await_rebuild() noexcept {
+    for (;;) {
+        if (stopping()) {
+            return false;
+        }
+        if (rebuild_given_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        std::array<pollfd, 2> entries{
+            pollfd{.fd = stop_fd_.get(), .events = POLLIN, .revents = 0},
+            pollfd{.fd = begin_fd_.get(), .events = POLLIN, .revents = 0}};
+        // An interrupted or failed wait is a wake like any other.
+        (void)::ppoll(entries.data(), entries.size(), nullptr, nullptr);
+        drain(begin_fd_);
+        waits_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool ScanThread::rebuild_now() noexcept {
+    Built built;
+    const Status made = build_aside(built, given_channels_, *given_opener_,
+                                    given_begins_, given_grace_ns_);
+    if (!made.ok()) {
+        // As a start's failed build (C++ (f)): the old sinks, which still
+        // serve, publish the states after it, and the thread ends with the
+        // failure; the driver takes its run-end path.
+        publish_stopped();
+        fail(made);
+        return false;
+    }
+    if (stop_.load(std::memory_order_seq_cst)) {
+        // Before the point of no return (C++ (e)): nothing new was written;
+        // the new set is dropped and the old sinks publish the stop.
+        publish_stopped();
+        phase_.store(Phase::DONE, std::memory_order_release);
+        return false;
+    }
+    // The point of no return: the old set is retired whole, alive until the
+    // main thread releases it (`release_retired`), and the new one serves.
+    // A stop from here on ends the new engine, with the new sinks.
+    retired_ = Built{.channels = sink_channels_,
+                     .sinks = std::move(sinks_),
+                     .hosts = std::move(hosts_),
+                     .served = std::move(served_),
+                     .engine = std::move(engine_),
+                     .worker = std::move(worker_holder_)};
+    retired_held_.store(true, std::memory_order_release);
+    priority_ = given_priority_;
+    log_ = std::move(given_log_);
+    publish_built(built);
+    rebuild_given_.store(false, std::memory_order_release);
+    rebuild_.store(Rebuild::NONE, std::memory_order_release);
+    rebuilds_.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool ScanThread::pause_for_rebuild() noexcept {
+    // Once per running period, with nothing retired (C++ (a)).
+    if (phase() != Phase::RUNNING ||
+        retired_held_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    Rebuild expected = Rebuild::NONE;
+    if (!rebuild_.compare_exchange_strong(expected, Rebuild::PAUSING,
+                                          std::memory_order_acq_rel)) {
+        return false;
+    }
+    ScanWorker* const worker = worker_.load(std::memory_order_seq_cst);
+    if (worker != nullptr) {
+        worker->request_stop();
+    }
+    return true;
+}
+
+bool ScanThread::paused() const noexcept {
+    return rebuild_.load(std::memory_order_acquire) == Rebuild::PAUSED;
+}
+
+bool ScanThread::rebuild(std::span<const CompiledChannel> channels,
+                         ChannelOpener& opener, int priority,
+                         std::shared_ptr<LogQueue> log,
+                         std::vector<ScanBegin> begins,
+                         std::int64_t control_attach_grace_ns) noexcept {
+    if (!paused() || rebuild_given_.load(std::memory_order_acquire) ||
+        channels.empty()) {
+        return false;
+    }
+    // Stored, then handed over with release, as `begin` is (C++ (d)); the
+    // main thread alone writes `channels_` while paused.
+    given_channels_ = channels;
+    given_opener_ = &opener;
+    given_priority_ = priority;
+    given_log_ = std::move(log);
+    given_begins_ = std::move(begins);
+    given_grace_ns_ = control_attach_grace_ns;
+    channels_ = channels;
+    opener_ = &opener;
+    rebuild_given_.store(true, std::memory_order_release);
+    raise(begin_fd_);
+    return true;
+}
+
+bool ScanThread::release_retired() noexcept {
+    if (!retired_held_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // The scan thread no longer touches it once it was retired.
+    retired_ = Built{};
+    retired_held_.store(false, std::memory_order_release);
+    return true;
 }
 
 std::unique_ptr<ChannelThread> ScanRunner::make_writer(

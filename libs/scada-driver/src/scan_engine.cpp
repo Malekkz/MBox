@@ -196,9 +196,17 @@ void ScanEngine::prepare_link(Channel& channel) {
     served.link->set_deferred_wake(true);
 }
 
+void ScanEngine::publish_first() noexcept {
+    for (Channel& channel : channels_) {
+        publish_devices(channel, channel.state != nullptr
+                                     ? DeviceStatus::RUNNING
+                                     : DeviceStatus::CONNECTING);
+    }
+}
+
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
     const Hal& hal, std::span<const ScanChannel> channels, const Clock& clock,
-    const FailSafeSettings& fail_safe) noexcept {
+    const FailSafeSettings& fail_safe, bool publish) noexcept {
     try {
         auto engine = std::make_unique<ScanEngine>(Key{}, hal, clock);
         const std::int64_t now = clock.monotonic_ns();
@@ -276,9 +284,11 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
                 prepare_link(channel);
             }
             // Only a channel whose open succeeded runs (D-265).
-            publish_devices(channel, channel.state != nullptr
-                                         ? DeviceStatus::RUNNING
-                                         : DeviceStatus::CONNECTING);
+            if (publish) {
+                publish_devices(channel, channel.state != nullptr
+                                             ? DeviceStatus::RUNNING
+                                             : DeviceStatus::CONNECTING);
+            }
         }
         engine->samples_.resize(largest);
         engine->budgets_ = fail_safe.budgets;
