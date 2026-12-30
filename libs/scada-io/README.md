@@ -2,11 +2,11 @@
 
 The I/O HAL of `scada-io` (driver interface contract 13 and 14,
 configuration schemas contract annex B; #107, D-305, D-307, D-308,
-D-345, D-350). It is the
+D-345, D-350, D-403). It is the
 one place of the code that knows a backend; `libscada-driver` sees only
 `driver::Hal`.
 
-What it does (slices 107-b1, 107-b2 and 107-g):
+What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
 
 - `IoHal::describe_channels` compiles the `io` keys of every backend into
   `ChannelBinding` and `PointBinding` (`scada/io/binding.h`): `backend`,
@@ -22,6 +22,19 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   - CF-665: a profile against B.3's rules;
   - CF-666: a `gpio` chip named by number (`gpiochipN`) or by a `/dev/`
     path, not by its label (0.26.1).
+  - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
+    kernel's field cannot hold (D-387). The backend still refuses one at
+    open, for a tree validated before this code (D-345).
+  - CF-670: an analog input's `filter` other than `0ms`, or its `clamp`,
+    which neither backend applies yet (D-405); lifted when the decode
+    applies them (#107, 107-h3).
+  - CF-671, in the check mode only: an output on a `gpio` or `iio`
+    channel, or on a simulator channel with `scan: helper`, which no build
+    serves yet (D-355); `scada-io`'s start runs such a channel as not run
+    (D-305).
+  - CF-672: `invert: true` on any point of a scada-io channel, input or
+    output, or on one of its `bits` (#664); a line's inversion is `active_low`, which the simulator
+    applies as gpio does (CS B.3).
   A key's bad value is CF-641 and a missing key CF-642, as DI 17.1 has them.
   An output without `at_start` is refused by the framework (CF-642, DI 13.5).
 - The simulator backend (`backend: simulator`) runs from the process's own
@@ -31,7 +44,9 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   gives `value_type`, as on `gpio`; a `channel` point is FLOAT64 (D-361). A simulator has no kernel, so a digital input's
   `debounce` is always done in the decode, as below (D-350). Each output line keeps the last level written, from
   `at_start` at the open: `safe` drives the output's safe state, `hold` keeps
-  the level found (0 in fresh memory).
+  the level found (0 in fresh memory). An open after the channel went away
+  (a REOPEN, DI 13.5; D-351) drives every output that has a safe state to
+  it, `at_start: hold` included.
 - With `SCADA_IO_SIM_STATE` naming a state file (DI 14, D-307), the
   simulator's lines live in that file instead (`scada/io/sim_state.h`).
   The control tool `scada-io-sim` creates it and drives it: it sets inputs
@@ -53,14 +68,39 @@ What it does (slices 107-b1, 107-b2 and 107-g):
   mapped memory (coding standard section 9, D-309).
 - `scada/io/sim_tool.h` is the tool's logic; `services/scada-io-sim` is its
   thin executable. Its usage: `scada-io-sim --help`.
-- The `gpio` backend, inputs only (slice 107-g, D-345; `src/gpio_backend.cpp`
+- The `gpio` backend (slices 107-g, D-345, and 107-g3, D-411; `src/gpio_backend.cpp`
   over `scada/io/gpio_kernel.h`), through the GPIO character device's
   version 2:
   - It is built where `<linux/gpio.h>` has version 2 (Linux 5.10 or later;
     CMake option `SCADA_IO_GPIO`, on by default). Without it a `gpio` channel
     is not run, and its `driver-channel-not-run` record says why.
-  - A `gpio` channel with an output is not run in this build (D-355; #525),
-    and `scada-io` refuses its configuration. None of its lines is requested.
+  - A `gpio` channel with an output is not run in this build, and the check
+    mode refuses it (CF-671), until 107-g3's last slice. The backend itself
+    opens and writes outputs, for the tests:
+    - Each output line has a request of its own. An output with a level at
+      the open (its safe state, or the level kept over a generation change)
+      is requested at it; a `hold` one is requested as it is, its level read,
+      and then kept as an output at that level.
+    - A write is one `set values` call. An OK says that the kernel took the
+      value, not that the line has it: Linux 6.12 and before, and some
+      controllers' drivers after it, drop the controller's error. An output
+      that must be confirmed needs a `feedback` line.
+    - A write that fails is its line's alone: the others still go.
+    - Name a line the same way in every version, by its offset or by its
+      name: a change from one to the other is taken as another line, so the
+      output takes its `on_shutdown` and then its `at_start` (D-404, D-411).
+    - A generation change or a reload hands the lines over (D-404, D-411):
+      an output whose line is the same stays in its request, untouched. A
+      request of inputs is kept when none of its lines changes, else made
+      again whole, and the kernel's debounce of its lines starts again. A
+      hand-over that fails is one WARNING, "gpio channel not handed over"
+      (MESSAGE_ID `io-gpio-channel-not-handed-over`), with CHANNEL, REASON
+      and POINTS; the channel is then closed and opened again, each
+      output that has a safe value at it.
+    - The level found at a `hold` open is shown as the output's target,
+      UNCERTAIN, until the first write (D-411).
+    - `hold` needs a controller that can read back an output line; where it
+      cannot, use `at_start: safe`.
   - The open finds the chip by its label among the chips' character
     devices, never by number, and requests the input lines of the enabled
     devices (DI 3.5): at most 64 lines and 10 attribute sets a request,
@@ -113,15 +153,45 @@ What it does (slices 107-b1, 107-b2 and 107-g):
     the open makes the read answer GONE (ENODEV, DI 13.5): the channel is
     closed and opened again by its chip's label when the chip is back,
     without a restart (D-346). The framework ends a channel with outputs
-    too (D-351), but `scada-io` serves no output before 107-c2b-3, and the
-    backend's writes, with their GONE, come with it. This relies on the
-    kernel answering ENODEV to a request's `get values` once its chip is
-    removed. Recent kernels' GPIO character device does, and the gpio-sim
+    too (D-351), and the backend's writes answer GONE as its reads do. This
+    relies on the kernel answering ENODEV to a request's `get values` and
+    `set values` once its chip is removed. Recent kernels' GPIO character device does, and the gpio-sim
     test checks it on the pipeline's kernels; an older kernel may not
     notice the removal, and the read then fails otherwise (FAILED) or
     keeps answering, so the chip is not found again without a restart.
-- An `iio` channel is compiled and checked, and marked as not run until its
-  backend is built (slice 107-h). Opening one is FAILED.
+- The `iio` backend, analog inputs only (slice 107-h1, D-403;
+  `src/iio_backend.cpp` over `scada/io/iio_sysfs.h`), through the system
+  file system's IIO bus (`/sys/bus/iio/devices`), one single value per read.
+  No kernel header is needed, so it is in every build.
+  - The device is found by its `name` attribute, never by its number
+    (`iio:deviceN`), so a device plugged back in under another number is
+    found again. Each point's `<channel>_raw` attribute is opened at the
+    open and held until the close, one descriptor per point; the points of
+    a disabled device are not opened (3.5).
+  - The open is ABSENT when the kernel has no IIO bus, no device has the
+    name, a point's channel is not on it, or the device goes away while
+    opening (ENOENT, ENODEV); FAILED when two devices have the name, a
+    device's name cannot be read and none matched, a channel has only
+    `_input` ("channel {c} has no `_raw` (only `_input`); not supported":
+    a processed value would be scaled twice), a channel name is not an
+    attribute name (only letters, digits, `_` and `-`, so no configuration text
+    reaches another file), and for EACCES or any other error. One WARNING
+    record, "iio channel not opened" (MESSAGE_ID
+    `io-iio-channel-not-opened`), with CHANNEL, REASON and, when it
+    concerns one, POINTS; once per change of the reason, not at every
+    retry.
+  - Every `iio` channel is read on a helper thread (DI 13.1), with a call
+    bound of 1 s (`IIO_CALL_BOUND_NS`), fixed: a site whose converter is
+    slower needs a per-channel key, ruled when one appears.
+  - The read of the cycle is one `pread` at offset 0 per point, which makes
+    the driver take a new value, and allocates nothing. The sample is the
+    converter's integer as a binary64; `scale` (CS 4.7) does the rest. A
+    text that is not an integer of at most 2^53 in magnitude is that
+    point's DEVICE_INVALID (`iio::parse_raw`, fuzzed by `io_iio_raw_fuzz`).
+    A read interrupted by a signal is made once more. ENODEV is GONE (the
+    device went away), any other error FAILED, both with no sample. On a
+    helper, GONE is a failed call until 107-f2 (DI 13.5).
+  - `filter` and `clamp` are compiled and not applied yet (107-h3).
 
 Not in this library: the `scada-io` and `scada-io-safe` programs
 (`services/`), which are thin mains over it, and their unit. Neither is installed before slice 107-e2 (D-305, the install gate);
@@ -138,6 +208,11 @@ ctest --preset unit -R scada-io
 ctest --preset integration -R scada-io-sim
 ```
 
+`conformance.md` maps each test of driver interface section 15 to the tests
+that run it for `scada-io` with its simulator, or to the framework's or a
+protocol's index; `scada-io-conformance-index` (a unit test) checks it
+against the contract and the sources (#107).
+
 - `describe_test.cpp`: every key and code, with a tree that gives it and one
   that does not.
 - `profile_test.cpp`: each profile type at chosen times; `random` against
@@ -147,7 +222,16 @@ ctest --preset integration -R scada-io-sim
   reset, durations below, equal to and above the scan period, a re-time
   while a change is pending.
 - `hal_test.cpp`: the simulator's open, reads, debounced inputs and
-  writes; FAILED for a backend not built.
+  writes; FAILED for a backend not built (`gpio` without version 2).
+- `iio_backend_test.cpp`: the `iio` backend on a directory laid out as the
+  IIO bus's (`iio::SysfsTree`), with errors a real bus gives added by a
+  wrapper: the device found by its name, each refused open with its
+  outcome and one record, no descriptor left open, the reads, a value that
+  is not one, GONE, FAILED and EINTR, the placement; `parse_raw`'s
+  accepted and refused texts.
+- `iio_alloc_test.cpp` (`scada-io-iio-alloc-test`, not in the sanitizer
+  builds): 10,000 reads of an `iio` channel allocate nothing, with failed,
+  interrupted and invalid reads among them.
 - `gpio_backend_test.cpp`: the `gpio` backend on a made-up kernel
   (`gpio_fake_kernel.h`; no test machine has a GPIO chip): the chip found by
   its label, each line's settings in its request, the split into requests,
@@ -155,13 +239,24 @@ ctest --preset integration -R scada-io-sim
   line, the reads; a refused debounce retried with 0 (a debounce left on
   the controller cleared), then with none, the decode's record, a bouncing
   line filtered, the reset of a failed read, one clock read per read.
+- `gpio_output_test.cpp`: the backend's outputs on the same kernel: the
+  level each open gives and what it does to the line on the way, a held
+  line, the requests, an open that fails at each step, the writes, a chip
+  that goes at each write.
 - `gpio_alloc_test.cpp` (`scada-io-gpio-alloc-test`, not in the sanitizer
   builds): 10,000 reads of a `gpio` channel allocate nothing, also with
-  lines debounced in the decode.
+  lines debounced in the decode, nor do 10,000 cycles of writes.
+- `scada-io-gpio-sim-hal-root-test` (`tests/integration/`, labels `root` and
+  `board`): the backend's outputs on `gpio-sim`, with no process.
 - `scada-io-gpio-sim-root-test` (`tests/integration/`, labels `root` and
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is
   reported as not run without it (`tests/README.md`).
+- `scada-io-iio-dummy-root-test` (`tests/integration/`, labels `root` and
+  `board`): `scada-io` against a device of the kernel's IIO dummy driver,
+  `iio_dummy`, made through configfs: values, a device that appears later,
+  a channel not on the device, a processed-only channel, and the device
+  removed while it is read (`tests/README.md`).
 - `sim_layout_test.cpp`, `sim_state_test.cpp`: the state's layout, each
   refused open, positions checked at each use, the ring, refused attempts
   and writers, a slot changed by something other than a writer, the lock.
@@ -180,5 +275,6 @@ ctest --preset integration -R scada-io-sim
 The fuzz targets (`fuzz/`): `io_describe_fuzz` runs the compile over
 expanded files, with the corpus's `io.json` files as seeds;
 `io_sim_command_fuzz` runs the tool's command parser; `io_sim_header_fuzz`
-runs the state header's check. Build it with the `fuzz`
+runs the state header's check; `io_iio_raw_fuzz` runs the parse of an IIO
+`_raw` value. Build it with the `fuzz`
 preset (see the top-level `README.md`, "Testing").

@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.56 |
+| Contract version | 0.MM |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -770,9 +770,23 @@ channel's largest. The sample that would pass the bound, and every later
 STRING VALUE sample of that answer, is DEVICE_INVALID, BAD with
 OUT_OF_RANGE. The answer is not BROKEN.
 
+**The kind of a sample.** A VALUE sample's raw number has a kind: bool,
+signed, unsigned, float, string or time. The point's raw type (CS 4.7,
+annex A) fixes the kind its samples have. A VALUE sample of another kind
+is a protocol fault and is never converted by its own kind. It is written
+BAD with OUT_OF_RANGE, the value kept, as for rules the compile step
+refuses: no marker, exponent, scale, hold or companion applies, and the
+time is the receive time with LOCAL_TIME (5.8). It is counted
+(`sys.dev.<device>.invalid`). The check is one comparison inside the
+real-time processing. The log record is written once per device (11.3),
+outside the real-time step (D-376). Only the kind is compared: a sample of
+the right kind and another width is converted as before.
+
 Golden vectors (conformance test 5) fix this arithmetic: raw bytes plus a
 binding give value bits, quality and flags, bit-identical on both
-architectures. The vectors are shared by #104, #105 and the simulators.
+architectures. Each vector names the point's raw type (`raw_type=`), and
+vectors of a sample of another kind fix its refusal (D-376). The vectors
+are shared by #104, #105 and the simulators.
 
 ### 5.2 Outcomes
 
@@ -1050,6 +1064,21 @@ outside every `side_effect`, `exclusive` and `no_read` range. It is a
 protocol request; TCP keep-alive probes are not used in its place (a device
 that counts protocol requests for its idle timer ignores them). Phase 2.
 
+The keep-alive request (#136 D-8; D-135 E1, D-383):
+
+- It is the shortest planned request outside every `side_effect`,
+  `exclusive` and `no_read` range and outside every chain (6.6), so that
+  it never reads a value without its companion. It is never a request of
+  a chain.
+- When every planned request is in a chain or reads such a range, it is a
+  request of its own: the shortest part of a chain whose clusters are whole
+  and that reads no side effect.
+- Otherwise the device has none, and no keep-alive is sent to it. The
+  framework's compile names such a device when `keepalive` is on with
+  CW-641 (17.1), at stage 7; not for a disabled device. In `IDENTITY` (3.6)
+  the device's identity request keeps it alive; once `RUNNING`, nothing
+  does.
+
 ### 6.6 Side effects and exclusive sequences
 
 - A `side_effect` range (CS `read:`: a read clears flags, moves a pointer or
@@ -1095,7 +1124,11 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   plus `timeout` has timed out. Once the first byte has arrived, the rest
   must arrive within the frame time of the longest answer the request
   allows (`EncodeResult.expected_max`) plus the margin; otherwise the answer
-  is broken.
+  is broken. On `rtu_over_tcp` the rest has the request's time-out
+  (`timeout`, or `write_timeout` with its per-value part for a write)
+  when that is longer: a gateway forwards the serial line's answer as it
+  arrives, in pieces that can be further apart than the margin (D-372;
+  0.50). `tcp` and serial lines keep the frame time plus the margin.
 - **Frame time** at the channel's bit rate, with the bits of each character
   from its format: 1 start bit, the data bits, the parity bit if any, the
   stop bits. On TCP the frame time is 0.
@@ -1108,7 +1141,8 @@ Decision D-96. CS 4.11 defines the key; this is the behaviour.
   2.34 s plus the margin after its first byte.
 - On `rtu_over_tcp` the serial line behind the gateway is not seen: the
   user's `timeout` must cover the gateway's line time and forwarding (CS
-  4.11).
+  4.11), and covers the rest of the answer as above. The worker's stall
+  limit (2.6) and a channel's stop budget (CF-645) count the same wait.
 - CS warns (CW-608) when the requests of a poll group cannot fit its period
   at the channel's bit rate.
 - A poll, keep-alive or identity read that times out, or on `rtu` and
@@ -1212,27 +1246,40 @@ were ruled by the product owner on 2026-11-23 (R-15, R-17).
   answer that it could not reach the unit is a valid answer and no loss.
   Keep clear-on-read devices off plain serial lines where the flags matter
   (`docs/install.md`).
-- **Consecutive read timeouts** (`tcp` only; R-15). The worker keeps one
-  run per connection. A read request that times out after its retries (a
-  planned read of a poll group or a keep-alive) adds one to the run and
-  records its unit id; identity reads, `READ_NOW` and probes neither add to
-  the run nor reset it. Any other valid answer from any unit (a poll's, a
-  keep-alive's, a write's), an exception answer included, empties the run;
-  a probe's never does (#136 D-15; D-140, R10). The **eligible** unit ids
-  are those of the channel that have at least one device with at least one
-  poll group in state `RUNNING`, or `INITIALISING` with no identity check
-  pending (3.6): a device whose check is pending sends only identity reads,
-  which add nothing to the run (#136 c34.3; D-147, S8). So on a `tcp`
-  channel whose devices all have a check pending the run never loses the
-  connection: their failed identity reads demote them (7.4), and a dead
-  path ends by `TCP_USER_TIMEOUT`. After each addition, and before
-  the timed-out device's own demotion count is applied, the connection is
-  lost when the run holds at least `lost_after_timeouts` requests and its
-  unit ids include every eligible unit id (with none eligible, the run's
-  length alone decides; #136 D-10, D-139). A reconnect empties the run; a
-  second close before any valid answer reconnects with the `reconnect`
-  back-off, not at once. A unit polled rarely (a group of an hour) delays
-  the detection; `TCP_USER_TIMEOUT` still ends a dead path.
+- **Consecutive read timeouts** (`tcp` only; R-15). The worker keeps one run
+  per connection. A read request that times out after its retries (a planned
+  read of a poll group or a keep-alive) adds one to the run and records its
+  unit id; identity reads and `READ_NOW` neither add to the run nor reset
+  it. A probe of a demoted or refusing device counts exactly where its
+  time-out would: while no unit id is eligible (below), a probe that ends
+  with no byte of an answer by its time-out adds one, and a probe answered,
+  with data or by a gateway's exception, empties the run and is the
+  connection's valid answer for the `reconnect` back-off (below); while some
+  unit id is eligible, a probe neither adds to the run, nor empties it, nor
+  counts for the back-off (D-375, which amends D-140 R10; 0.52). Any other
+  valid answer from any unit (a poll's, a keep-alive's, a write's), an
+  exception answer included, empties the run (#136 D-15). The **eligible**
+  unit ids are those of the channel that have at least one device with at
+  least one poll group in state `RUNNING`, or `INITIALISING` with no
+  identity check pending (3.6): a device whose check is pending sends only
+  identity reads, which add nothing to the run (#136 c34.3; D-147, S8). So
+  on a `tcp` channel whose devices all have a check pending the run never
+  loses the connection: their failed identity reads demote them (7.4), and a
+  dead path ends by `TCP_USER_TIMEOUT`. After each addition, and before the
+  timed-out device's own demotion count is applied, the connection is lost
+  when the run holds at least `lost_after_timeouts` requests and its unit
+  ids include every eligible unit id (with none eligible, the run's length
+  alone decides; #136 D-10, D-139). A reconnect empties the run; a second
+  close before any valid answer reconnects with the `reconnect` back-off,
+  not at once. A unit polled rarely (a group of an hour) delays the
+  detection; `TCP_USER_TIMEOUT` still ends a dead path. A channel whose
+  every unit is demoted is closed after `lost_after_timeouts` of its probes
+  time out (with one unit and the defaults about 70 s: the probes come 10 s,
+  20 s and 40 s apart as the back-off doubles, 7.4; sooner with several
+  units), so a gateway that accepts the connection and forwards nothing is
+  reconnected. A probe that loses the connection does not double its
+  device's back-off, as the read that loses it counts toward no demotion:
+  that device is probed again as soon as the new connection is up.
 - **How long the run takes** (ruled by the product owner on 2026-12-14,
   #382; D-290). A retry waits its turn behind the other due polls (6.2,
   D-138), so when every unit falls silent at once the attempts go round
@@ -2006,7 +2053,7 @@ keys; that refusal ends when the protocol writes the output.
      written, whatever the write's result). Such a request proves that its
      controller was alive and acting, so no grace covers the level it may
      have set. A refused request, and one of an operator or a remote
-     client, do not count (0.56, D-380);
+     client, do not count (0.MM, D-380);
    - `control_attach_grace` (CS, default 60 s) has passed since the
      writer's own attach.
 
@@ -2070,6 +2117,9 @@ one.
 | PENDING | The write times out, or the device is not usable (`CONNECTING`, `DEMOTED`, `REFUSING`) | PENDING | Sends again by the rules of 8.13.4 |
 | PENDING | The write is refused `failsafe_max_refusals` times (CS, default 3), or a write limit is spent | FAILED | Stops writing; journals the change; logs it |
 | APPLIED | The output's local channel goes away (GONE, 13.5; 0.42) | PENDING | Journals `level_unknown`: the level is no longer known; sends nothing while the channel is gone, then at once when it is open again, with no refusal counted |
+| FAILED | Its local channel is opened again after it went away (a REOPEN that succeeded, 13.5; 0.51) | PENDING | Journals the change; its refusals start again, since the device may be a new one |
+| PENDING | That reopen requested the output at its safe value, and the row's action is that value (0.51) | APPLIED | Journals `reopen`: the open was the row's write; sends nothing again |
+| Any other | That reopen requested the output at its safe value (0.56) | The same | Journals `reopen`: the open set the level. NONE still claims nothing; a `release` is sent at the return; a row whose output ends (13.5) has its one write still |
 | PENDING, APPLIED, FAILED | The condition ends (8.13.2) | NONE | Cancels any pending write at once; journals the change; writes nothing |
 | PENDING, APPLIED, FAILED | The writer stops | (process ends) | `on_shutdown` applies first (8.13.1) |
 | Any | The writer restarts or reattaches | NONE | Evaluates the conditions afresh after its attach, with the grace of 8.13.2 rule 3 |
@@ -2537,6 +2587,12 @@ log at configure), counts per exception code (the log:
   `REFUSING`), serving again (NOTICE, on leaving it), connection lost,
   connection refused, connection closed by the driver, identity mismatch, point absent (summary per connection),
   decoded text over the device's bound (once per device, 5.1),
+  sample of another kind than the raw type (WARNING,
+  `driver-sample-kind`: a VALUE sample of DEVICE whose kind was not its
+  point's raw type, refused BAD (5.1); once per device, the first, with
+  no COUNT; POINT the point, KIND the sample's kind and RAW_TYPE the
+  point's raw type, each `bool`, `signed`, `unsigned`, `float`, `string`
+  or `time`; 0.53, D-376),
   write echo mismatch (WARNING, `driver-write-echo-mismatch`: a write's
   answer decoded ECHO_MISMATCH, 2.2; SENT and ECHO give the address, value
   and quantity sent and echoed, of the latest one, and COUNT the device's
@@ -2626,6 +2682,10 @@ log at configure), counts per exception code (the log:
     three stops the start.
   - `io-scan-retimed`: NOTICE, once per live re-time of the scan
     (13.1, 12; 0.31): OLD_PERIOD_NS and NEW_PERIOD_NS.
+  - `io-iio-channel-not-opened` (WARNING, 0.57): an `iio` channel's open
+    was FAILED or ABSENT (13.5, "The `iio` backend"): CHANNEL, REASON and,
+    when the reason concerns points, POINTS; once per change of the reason
+    and points, not per retry, and forgotten when the channel opens.
   - `io-simulated`: WARNING at every start, one per channel of
     `backend: simulator`, with CHANNEL: simulated, its inputs are not read
     from and its outputs are not written to hardware, so a command to one
@@ -2672,8 +2732,15 @@ log at configure), counts per exception code (the log:
   - `io-slow-calls` (WARNING, 0.38): a channel's HAL calls on the scan
     thread above 1 ms, counted and not moved (the normal scheduler, or an
     explicit `every_cycle`): CHANNEL, SLOW_CALLS and CYCLES since the last
-    record; per channel the first at once, then at most one summary per
-    10 s.
+    record, and MAX_US, the slowest of them in microseconds (0.62); per
+    channel the first at once, then at most one summary per 10 s. Only
+    the scan thread's calls: a helper's are never counted toward it. A
+    channel whose rule is armed has the record too until the move is
+    built (0.62; D-410).
+  - `io-realtime-assumed` (WARNING, 0.62; D-410): once at the scan's
+    start, no fields, when a test's command line armed 13.1's slow-call
+    rule without `SCHED_FIFO` (`scada-drv-scan-test --assume-realtime`).
+    No production program logs it.
   - `io-device-demoted` (WARNING) and `io-device-recovered` (NOTICE): a
     device of an open channel became DEMOTED after a failed HAL call, or
     RUNNING again (3.5, 13.5; 0.36): CHANNEL, DEVICE, and EPISODES, the
@@ -2683,16 +2750,60 @@ log at configure), counts per exception code (the log:
     10 s carrying the events held since, so a device that flaps for ever
     writes at most two of each kind per 10 s, and the EPISODES of each kind
     add up to its events.
+  - `io-sample-kind` (WARNING, 0.53): a VALUE sample whose kind was not
+    its point's raw type, refused BAD (5.1; D-376), once per device, the
+    first: CHANNEL, DEVICE, POINT, KIND and RAW_TYPE, as
+    `driver-sample-kind`'s. The scan thread keeps the device's first one;
+    the main thread logs it at its next look, and at a later look if the
+    queue refuses it.
   - `io-failsafe`: a fail-safe action, a state change of the table, or a
     late or refused one (8.13.5): OUTPUT, EVENT, CONDITION, FROM and TO
     for a state change, CONTROL for a control loss, MONO_NS. EVENT
     `level_unknown` (WARNING, FROM `applied`, TO `pending`; 0.42): the
     output's channel went away, so the level its fail-safe write set is no
-    longer known, and the write is sent again at the reopen (13.5).
+    longer known, and the write is sent again at the reopen (13.5). EVENT
+    `reopen` (NOTICE; 0.51, for every such output since 0.56): the
+    output's level was set by its channel's reopen, which requested it at
+    its safe value (13.5). One record per output and reopen, FROM the
+    row's state, TO `applied` where the open was the row's fail-safe
+    write, else TO the same state (`none` in normal control). It is not
+    rate-limited: a channel writes at most one return per reconnect
+    back-off times its outputs with a safe value. EVENT `replaced`
+    (NOTICE; 0.59): a hand-over requested the output's new line, a REPLACE
+    or a new line, at its safe value by its `at_start` (13.5). One record
+    per such output and hand-over, FROM and TO the row's state, which does
+    not change.
     `uncontrolled` (NOTICE; 0.44): the output is no longer served and holds
     its level (8.13.1): OUTPUT, LEVEL.
+  - `io-output-reconfigured` (INFO, CHANNEL, OUTPUT; 0.55): a hand-over
+    reconfigured the output's line in place, at the level it held (13.5).
+  - `io-channel-handover-failed` (WARNING, CHANNEL, REASON, COUNT; 0.55):
+    `reconfigure_channel` answered FAILED, and the channel was closed and
+    opened as a REOPEN (13.5). COUNT is the process's total of such
+    fallbacks.
+  - `io-channel-reopened` (NOTICE, CHANNEL, REASON; 0.59): a hand-over
+    closed the channel and opened it as a REOPEN because its lines cannot
+    be reconfigured (`reconfigures` false; 13.5): its backend changed under
+    the same name, or does not reconfigure yet (`iio`), not a
+    fallback, and not counted.
+  - `io-output-level-uncertain` (WARNING, CHANNEL, OUTPUT, LEVEL,
+    EPISODES; 0.51): a local output's channel was opened again after it
+    went away, with the output requested as it was (it has no safe value),
+    so its level is not one this process set until its next OK write
+    (13.5). LEVEL (0.64) is the line's level that the last such open found,
+    `high` or `low`, or `unknown`. A START gives no record. Per output, the
+    first at once and then at most one summary per 10 s, as
+    `io-device-demoted`.
     `io-failsafe-unjournalled` (WARNING): COUNT and NEW records the full
-    journal lost. `io-hal-disagrees`: CHANNEL and STATE `start`
+    journal lost. The journal holds at least 64 records and four for each
+    output (0.56), and the main thread moves them to its log queue only as
+    far as that has room, the rest at its next look, so a reopen of every
+    output at once loses none. At a stop or a channel end the wait for room
+    is bounded, and the log queue may then drop records (0.56): the
+    logger's own record "log records dropped: the queue was full", with
+    QUEUE `main` and DROPPED above zero, may include `io-failsafe` records.
+    After such a drop, the absence of an `io-failsafe` record is no proof
+    that no fail-safe action happened. `io-hal-disagrees`: CHANNEL and STATE `start`
     (WARNING, a write was not written although the channel read usable)
     or `end` (NOTICE).
   - At the orderly stop (13.4): `io-failsafe-not-applied` (WARNING,
@@ -2819,7 +2930,9 @@ log at configure), counts per exception code (the log:
     "side-effect lost"); a name that does not fit the message's 384 bytes
     is counted as ", and <n> more", never cut, and no count is lost. With
     the seventeen kinds of 0.33 every name fits: 377 bytes at the stop,
-    379 at a reload. It waits
+    379 at a reload. The eighteenth, `driver-sample-kind`'s "wrong sample
+    kind" (0.53), does not: with every kind held, the last two names are
+    counted, 368 bytes at the stop and 370 at a reload. It waits
     for room in the queue as the stop waits (D-148), a reload's record
     first; the last flush drops what is left and counts it in
     `log_dropped`.
@@ -2910,6 +3023,7 @@ reference 5.5.
 | Any other device enabled or disabled | Live, that device | Disabled: its selections end, its points are written BAD with NOT_INIT and `state` 0; enabled: `CONNECTING`. Its tags exist either way |
 | `scada-io`'s scan period alone (`process_settings.scan_period`, CS 13.3; D-317) | Live, the scan thread (a re-time, 13.1) | At a cycle boundary through the swap: the next wake is the last plus the new period, with no skipped cycle and no burst. The straddling cycle's watchdog is 3 × max(old, new) + 1 s. No channel ends, no line moves, nothing is written. Fail-safe and order states, tag values, qualities and flags carry over. Logged at NOTICE (`io-scan-retimed`) |
 | A channel enabled or disabled, or one a protocol can no longer run or now can (`not_run`, 11.3) | The detach and reattach (the owner's (b); D-222) | Its worker's loop changes (an engine or none), which a live reload does not carry: the running configuration is detached and the new one attached, and every channel starts again (9.1), an unaltered one on its kept connection (D-226). Disabled: it is never connected, its points are written BAD with NOT_INIT and `state` 0; enabled: `CONNECTING`. Its tags exist either way |
+| Any change of `scada-io`'s file that keeps the tag set, the rows above that name the detach included (0.55; D-404) | Live, by the hand-over of 13.5: no detach | The orders in flight are answered first, as at a generation change. An output that is gone or whose line is REPLACE ends by its `on_shutdown`; a new or REPLACE line is requested by its `at_start`; every other line is kept, unwritten. An output's fail-safe row is carried whole (its condition, attempts, refusals and journal state); one APPLIED at a safe value or action that changed goes back to PENDING and the new value is written once, journalled. The attach grace does not start again. A selection or refresh on an output whose keys changed ends; one on an output not changed is kept |
 | Points, devices or channels added or removed; a tag type changed | Generation change | Section 9 |
 | The protocol's code or the framework's version | Process restart | 9.3 |
 
@@ -3009,9 +3123,22 @@ CS annex B.
   channel to a helper until `scada-io` next starts, with a log record and
   the channel's state; under the normal scheduler (the fallback mode, every
   test runner) and for an explicit `every_cycle`, they are counted and
-  alarmed, never moved, so that one preemption does not change the
-  behaviour of a tree. Validation never depends on the hardware present:
-  whether a chip exists is a run-time state of the channel (CS B.1).
+  alarmed (`io-slow-calls`, 11.3), never moved, so that one preemption does
+  not change the behaviour of a tree. Until the move is built (D-410), a
+  channel whose rule is armed is alarmed the same way (0.62; D-410):
+  - Each call counts, two in one cycle as two, of any of the three calls
+    (`read_inputs`, `write_outputs`, `set_safe_state`), on a channel the
+    scan thread serves; a helper's calls are not counted toward it.
+  - The rule holds when the oldest of the last 3 slow calls is within
+    1,000 scan cycles of the newest (999 cycles apart at most): a window
+    that slides with each slow call.
+  - A test can arm the rule without `SCHED_FIFO` (D-410); no production
+    command line can, and the scheduling itself is not changed:
+    `io-scan-realtime` and the system tags report the real policy, and
+    `io-realtime-assumed` (11.3) is logged.
+
+  Validation never depends on the hardware present: whether a chip exists
+  is a run-time state of the channel (CS B.1).
 - A helper reads and writes its channels at their own period and hands
   samples to the scan thread through the bounded queue of 2.7; orders and
   safe states of those channels go through the helper too, one helper cycle
@@ -3038,7 +3165,8 @@ CS annex B.
     count toward `failsafe_max_refusals`;
   - a late result is applied with its own times and counts by what it
     says, and the devices are RUNNING again after 10 OK `read_inputs`
-    calls in a row.
+    calls in a row; a late result with a call that answered GONE ends the
+    channel (13.5; 0.60, D-406).
 - **A helper stuck at a stop or a channel end** (0.38; the product
   owner's ruling of 2026-12-24 on #107, C2). An orderly stop, and a
   reload or generation change that ends a helper's channel, wait for the
@@ -3128,7 +3256,9 @@ Opening lines, reload and detach run outside the cycle.
   repeats what the stop did) and a failed start. It reads the expanded
   file of the configuration `scada-io` last served (below); requests the
   lines of outputs whose `on_shutdown` is `safe` or `release`; writes that
-  value; and releases them. It does not run on a power cut, a kernel fault
+  value; and releases them. The line of any other output is not requested
+  (0.64): one that a reset left as an input stays an input. It does not run
+  on a power cut, a kernel fault
   or a watchdog reset, which are the hardware default's cases (CS B.4).
 - **The configuration last served** (0.39). `scada-io` records its
   `config_id`, `config_hash` and generation in a file in its runtime
@@ -3201,7 +3331,18 @@ namespace scada::driver {
 // never compiled from a file: the framework sets it, with `start_level`, a
 // RawValue as in HalWrite, for the open that follows a generation change
 // (below; 0.44).
-enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE, LEVEL };
+// NOT_REQUESTED (0.64; D-411) is the stop step's alone: the line is not
+// looked for, not requested and not written, as a disabled device's.
+enum class AtStart : std::uint8_t {
+    NOT_COMPILED = 0,
+    HOLD,
+    SAFE,
+    LEVEL,
+    NOT_REQUESTED
+};
+
+// The level found on an output's line, as a HalWrite's (0.64; D-411).
+enum class LineLevel : std::uint8_t { NOT_KNOWN = 0, LOW, HIGH };
 
 // The outcome of a HAL call for one channel.
 enum class HalStatus : std::uint8_t {
@@ -3220,7 +3361,8 @@ enum class HalStatus : std::uint8_t {
              // is ended at once and opened again as ABSENT (below). A
              // write call that answers GONE still sets each result: OK for
              // the writes of the line requests that went before the
-             // failing one, NOT_WRITTEN for the rest (D-351)
+             // failing one, NOT_WRITTEN for the rest (D-351). One that
+             // answers FAILED sets each too (0.61; D-411)
 };
 
 // One write of an output line: the raw value, after the conversion of 8.4.
@@ -3279,6 +3421,32 @@ struct HalPlacement {
 // budget is fixed (13.4).
 inline constexpr std::int64_t MAX_CALL_BOUND_NS = 5'000'000'000;
 
+// Why a channel is opened (0.51; #525, D-351). START: the first open, and
+// every open of the stop step; each output is requested by its `at_start`.
+// REOPEN: an open after the channel's device went away (GONE), until one
+// succeeds; each output with a safe value is requested at it, whatever
+// its `at_start`, and every other output as it is (hold).
+enum class OpenKind : std::uint8_t { START = 1, REOPEN };
+
+// Whether an open of `kind` requests `output` at its safe value: at START
+// its `at_start` is `safe`; at REOPEN it has a safe value. An output the
+// backend holds (W1) never is. The one rule for every backend and for the
+// framework, which takes the open's safe level as the output's fail-safe
+// write.
+[[nodiscard]] inline bool opens_at_safe(const CompiledOutput& output,
+                                        OpenKind kind) noexcept;
+
+// What a line of a channel's new configuration keeps of the old one
+// (0.55; D-404): `kind` SAME, RECONFIGURE (the same physical line and
+// electrical meaning, other settings) or REPLACE; `old_point`, the index
+// of the old point on the same physical line, or NO_POINT for a new line.
+enum class LineChangeKind : std::uint8_t { SAME = 1, RECONFIGURE, REPLACE };
+struct LineChange {
+    static constexpr std::uint32_t NO_POINT = UINT32_MAX;
+    LineChangeKind kind = LineChangeKind::REPLACE;
+    std::uint32_t old_point = NO_POINT;
+};
+
 // A channel's open lines: the backend's state, a class derived from this.
 // Created by open_channel on the main thread and owned by the framework,
 // which destroys it after close_channel. The cycle calls no read_inputs,
@@ -3323,17 +3491,17 @@ public:
     // Main thread, outside the cycle. Finds each device by its stable
     // identity (a GPIO chip's label, an IIO device's name), never by its
     // number, so a device plugged back in under another number is found
-    // again (13.5). Requests the lines of `channel`,
-    // inputs as inputs and each output by its `at_start` (13.4), and on OK
-    // sets `state`. An output is requested with its `at_start` level in the
-    // line request itself (the level read for `hold`, the safe value for
-    // `safe`, `start_level` for LEVEL), so the line never takes another
-    // level on the way.
-    // Allocates. Strong guarantee: on FAILED or ABSENT every
-    // line it requested is released, `state` stays empty, and no
-    // close_channel follows.
+    // again (13.5). Requests the lines of `channel`, inputs as inputs and
+    // each output by `kind` (0.51): at its safe value where opens_at_safe
+    // says so; at START, an output whose `at_start` is LEVEL at
+    // `start_level` (0.44); else as it is (hold). A REOPEN never uses
+    // LEVEL. An output is requested at its level in the line request
+    // itself (the level read for hold, the safe value, `start_level`), so
+    // the line never takes another level on the way. Allocates. Strong
+    // guarantee: on FAILED or ABSENT every line it requested is released,
+    // `state` stays empty, and no close_channel follows.
     [[nodiscard]] virtual HalStatus open_channel(
-        const CompiledChannel& channel,
+        const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept = 0;
 
     // Main thread, outside the cycle, on a state open_channel set: after
@@ -3353,6 +3521,69 @@ public:
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
 
+    // Main thread, as `placement`: after an OK open_channel, or an OK
+    // reconfigure_channel, on `state`, before the state is handed over
+    // (0.64; D-411). `out[i]`, for the point `i` of `channel`, gets the level
+    // that call found on an output line it requested as it was (hold), and
+    // keeps it at; NOT_KNOWN for any other point, and where the backend
+    // could not read it. The caller sizes `out` to the channel's points.
+    // Makes no system call and allocates nothing: what it gives was read by
+    // the call and kept in `state`.
+    virtual void found_levels(const CompiledChannel& channel,
+                              const HalChannelState& state,
+                              std::span<LineLevel> out) const noexcept = 0;
+
+    // Loader or main thread (0.55; D-404). What each line of `next` keeps
+    // of `old`, the same channel in two configurations: `out` has one
+    // entry per point of `next`, sized by the caller; an `out` of another
+    // size gets every entry REPLACE with no old point. Run as soon as
+    // `next` is loaded, before the old outputs end (13.5's order). Compares the
+    // backend's own bindings (the line identity of 13.5's hand-over), so
+    // that the framework needs no canonical form of them. Makes no system
+    // call and allocates nothing.
+    virtual void classify_change(const CompiledChannel& old,
+                                 const CompiledChannel& next,
+                                 std::span<LineChange> out) const noexcept = 0;
+
+    // Main thread, outside the cycle, after the scan thread and the
+    // channel's helper are joined (0.63; D-404): the first half of a
+    // hand-over. Makes ready in `state` all that reconfigure_channel needs,
+    // `changes` being as classify_change gave them; then releases every line
+    // of `state`, opened for `old`, that `next` does not keep in place.
+    // Requests and writes no line, and touches none that is SAME or
+    // RECONFIGURE (but for inputs that share a line request, below). What is
+    // made ready is `state`'s own: no pointer into `old`, `next` or
+    // `changes` stays. OK: reconfigure_channel with the same arguments may
+    // follow, once; or close_channel. FAILED: no line was released, and only
+    // close_channel may follow.
+    [[nodiscard]] virtual HalStatus release_lines(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept = 0;
+
+    // Main thread, as release_lines: the second half (0.55; D-404), after
+    // release_lines answered OK on every channel that is handed over.
+    // RECONFIGURE lines are reconfigured in their line request at the level
+    // they hold, never released; then the lines released by release_lines
+    // or added by `next` are requested, an output by its `at_start`. Without
+    // an OK release_lines on this `state` since its open, or a second time
+    // after one: FAILED. OK: `state` serves `next` only. FAILED: `state` is
+    // valid only for close_channel, which releases every line it still
+    // holds, kept or requested here, and the levels of its output lines are
+    // not known.
+    [[nodiscard]] virtual HalStatus reconfigure_channel(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept = 0;
+    // Any thread (0.59; the pair since 0.63). Whether a state of `old` can
+    // be reconfigured to `next` at all: one backend, which reconfigures,
+    // serves both. False: neither release_lines nor reconfigure_channel is
+    // made for it, and a hand-over closes it and opens it as a REOPEN
+    // (io-channel-reopened, NOTICE).
+    [[nodiscard]] virtual bool reconfigures(
+        const CompiledChannel& old,
+        const CompiledChannel& next) const noexcept = 0;
+
     // Scan thread, or the channel's helper (13.1). Reads every input point
     // of `channel` once, one sample each, into `out`; a sample's `point`
     // is the point's index within the channel, as HalWrite's. Allocates
@@ -3370,7 +3601,9 @@ public:
     // Allocates nothing; bounded as read_inputs. GONE as read_inputs': the
     // framework ends the channel; the results are still set, OK for the
     // writes of the line requests that went before the failing one,
-    // NOT_WRITTEN for the rest (D-351).
+    // NOT_WRITTEN for the rest (D-351). FAILED: the results are set too, as
+    // each line has it (D-411); a write whose result the backend does not
+    // set is NOT_WRITTEN, which the framework sets before the call.
     SCADA_RT [[nodiscard]] virtual HalStatus write_outputs(
         const CompiledChannel& channel, HalChannelState& state,
         std::span<const HalWrite> writes,
@@ -3432,6 +3665,13 @@ public:
     REFUSED and UNKNOWN count toward `failsafe_max_refusals`; UNKNOWN is
     never APPLIED, it stays PENDING and is repeated; NOT_WRITTEN stays
     PENDING and is repeated.
+  - A write call that answers FAILED (0.61; D-411): each write keeps the
+    result that the backend set for its line, and the two rules above apply
+    to each. So an order whose line took its value is answered OK, though
+    another line of the call failed. A write whose result the backend did
+    not set is NOT_WRITTEN. The call is still a failed call: its devices
+    are DEMOTED (below). Before 0.61 every write of a FAILED call was taken
+    as NOT_WRITTEN.
 - **A disabled device of an enabled channel** (3.5; D-334). `open_channel`
   is given the whole channel, so the backend leaves out the lines of a
   device with `enabled: false`: they are not looked for and not requested,
@@ -3481,16 +3721,50 @@ public:
   - `open_channel` finds a device by a stable identity (a GPIO chip's
     label, an IIO device's name), not by its number, so a device plugged
     back in under another number is found again.
+- **The `iio` backend (0.57; #107 107-h1, D-403).** Analog inputs only,
+  single values, read from the IIO bus of the system file system
+  (`/sys/bus/iio/devices`); buffered capture and outputs are reserved (13.1).
+  - `open_channel` finds the device by its `name` attribute and opens each
+    point's `<channel>_raw` attribute, read-only, one descriptor per point
+    held until `close_channel`; a disabled device's points are not opened
+    (3.5). Any kind opens the same way: the channel has no output.
+  - It is ABSENT when the kernel has no IIO bus, no device has the name, a
+    point's channel is not on the device (neither `_raw` nor `_input`), or
+    an open answers ENOENT or ENODEV (the device went away).
+  - It is FAILED when two devices have the name; when a device's name
+    could not be read and none matched (it might be the one); for a channel
+    with only `_input`, "channel {c} has no `_raw` (only `_input`); not
+    supported"; for a channel name that is not an attribute name (only
+    letters, digits, `_` and `-`, at most 64 bytes with the suffix, so a
+    differential channel such as `in_voltage1-voltage2` is one); and for
+    EACCES and every other error. Each failed open is logged as
+    `io-iio-channel-not-opened` (11.3).
+  - `placement`: a helper, reason `IIO`, call bound 1 s, fixed, with no
+    key. A site whose converter is slower needs a per-channel key, which
+    the configuration schemas contract rules when one appears.
+  - `read_inputs`: one `pread` at offset 0 per point, on the descriptors of
+    the open (13.3), which makes the driver take a new value; a read that
+    answers EINTR is made once more. ENODEV is GONE (on a helper, a failed
+    call until 107-f2); any other error is FAILED; both give no sample.
+    Otherwise there is one sample per point: VALUE with the converter's
+    integer as a FLOAT sample of 64 bits, or DEVICE_INVALID for a text
+    that is not an optional `-`, 1 to 16 decimal digits of at most 2^53 in
+    magnitude, and an optional newline. `scale` (CS 4.7) makes the value;
+    `filter` and `clamp` are not applied by the backend, and validation
+    refuses them until then (configuration schemas CF-670, D-405); the
+    decode applies them in 107-h3.
+  - `write_outputs` and `set_safe_state`: FAILED; an `iio` channel has no
+    output (CS B.1).
 - **A channel whose device is gone (0.37, 0.42; #525, D-346, D-351).** A
   device can go away after the open (an I2C or USB expander unplugged):
   its line requests stay, and every call on them fails with ENODEV. The
   backend then answers GONE, from `read_inputs`, `write_outputs` or
   `set_safe_state` (the last two from 0.42).
   - Any channel is ended, with or without outputs (0.42; in 0.37 GONE on
-    a channel with outputs was a FAILED call). On a channel served by a
-    helper, GONE is a failed call until 107-f2 (D-359). The call that answers GONE
-    is the channel's last: no other call is made on its state in that
-    cycle. A write call that answers GONE still sets each result, per
+    a channel with outputs was a FAILED call), a channel served by a helper
+    too (0.60; D-406; until then a helper's GONE was a FAILED call). The
+    call that answers GONE is the channel's last: no other call is made on
+    its state in that cycle, or in the helper's request. A write call that answers GONE still sets each result, per
     line request: OK for the writes of the requests that went before the
     failing one, which keep their results and their orders' answers;
     NOT_WRITTEN for the failing request and those after it.
@@ -3524,23 +3798,85 @@ public:
     no state to write and leaves them PENDING, NOT_APPLIED, not FAILED.
   - The scan hands the state back to the main thread with one release
     store, after its last use of it; the main thread reads it with
-    acquire and takes no lock the cycle takes. The main thread then calls
+    acquire and takes no lock the cycle takes.
+  - On a channel served by a helper (0.60; D-406): the helper makes no
+    further call in that request, lets the state go (one release store)
+    and then publishes its answer; a write call it did not make reads as
+    NOT_WRITTEN. The scan, which takes the answer with acquire, ends the
+    channel as above and hands the state back; the helper is handed the
+    reopened state as any. A GONE in a late answer, after a stall (13.1),
+    ends the channel when the answer is taken. A helper given up on
+    (13.1) does neither: its state is never closed.
+  - A GONE the scan never took (0.60; D-406): when the scan is joined
+    before it takes a helper's answer (a generation change), the main
+    thread takes that answer after the scan and the helpers are joined
+    and before any line is held. A channel whose answer holds a GONE is
+    held as gone. So is a channel ended as gone and not yet taken back at
+    a generation change, on the scan thread or a helper: it is held gone
+    and opened as a REOPEN. A channel held gone gets no call but its
+    close, and is opened under the next configuration as a REOPEN, as one
+    gone while held, never at LEVEL, and taken over as one. The main thread then calls
     `close_channel`, with no `set_safe_state` (its device cannot be
     written), and retries `open_channel` as for
     ABSENT, at the channel's maximum back-off. A retry that answers ABSENT
     is no change to log; one that answers FAILED is, and is retried at
     the channel's back-off.
   - The reopen is an open: its state is handed over and taken over as
-    any, and each output is requested by its `at_start` as at the first
-    open (the rule for outputs at the reopen, the committee's rule 2, is
-    #525's second part's next step, D-351). Each point's input state starts again, as at an attach (9.1):
+    any. Each input point's state starts again, as at an attach (9.1):
     filters and STALE timers; a debounce in the decode (D-350) is the
-    backend's and starts again with the new state. Its points stay as the end left them, ABSENT, until the
-    reopened channel's first `read_inputs`, which writes them as any read
-    does. `connects` counts the reopen.
+    backend's and starts again with the new state. Its input points stay
+    as the end left them, ABSENT, until the reopened channel's first
+    `read_inputs`, which writes them as any read does. `connects` counts
+    the reopen.
+  - Its outputs at the reopen (0.51; the committee's rule 2 and its
+    answers on #525, D-351). Every try after a GONE, until one succeeds,
+    is an open of kind REOPEN: the device that came back may be a new or
+    a reset one. Each output with a safe value is requested at it in the
+    line request itself, whatever its `at_start`; every other output is
+    requested as it is (hold).
+    - The open at the safe value is the output's fail-safe write: in the
+      cycle that takes the state over, a FAILED row starts again as
+      PENDING, its refusals reset and journalled (only at a reopen that
+      succeeded); then a PENDING row whose action is that safe value is
+      APPLIED and is not sent again at the device's return. A row whose
+      action is another value (`release`) is sent at the return, as any
+      PENDING row. Whatever its row's state, the output is journalled
+      `reopen` once ("level set by the reopen", 11.3; 0.56): the open
+      moved the line, and in normal control nothing else says so. Its
+      target shows the safe value as an OK write's would (UNCERTAIN,
+      LOCAL_TIME).
+    - An output requested as it is: after a device reset its level is
+      likely the chip's power-on default, not what was last written, so no
+      old level is shown. Its target shows the level that the open found
+      (0.64, "The level found" below), or, where the backend could not read
+      it, BAD with NOT_INIT, as before any write, until its next OK write. Each such reopen is
+      logged once (`io-output-level-uncertain`, 11.3). No earlier order is
+      written again: a requester asks again.
+    - At a generation change (D-355): a channel whose device answered GONE
+      while its lines were held, or before they were held (0.60; D-406), is
+      opened as a REOPEN, its outputs
+      requested as a reopen requests them (the safe value, else as found),
+      never at LEVEL; and a channel with an output at LEVEL whose open
+      fails (ABSENT or FAILED) is retried as a REOPEN, since its device may
+      have gone and come back meanwhile.
+    - The take-over follows the open's kind as the main thread handed it
+      over, never the scan's own record of a GONE: every open that was a
+      REOPEN, on either path above or after a GONE, is taken over as a
+      reopen (the `reopen` record for a safe output, and APPLIED if its
+      row was PENDING at that value; the level found, or NOT_INIT, and
+      `io-output-level-uncertain` for one with no safe value).
   - The end and the return are logged (11.3, `io-channel-open` STATE
     `gone`, then STATE `open` WAS `gone`), limited per channel as
     `io-device-demoted`.
+- **The level found** (0.64; the committee's Q2 on 107-g3, D-411). An open
+  that requests an output as it is, at START or REOPEN, reads the line's
+  level and holds it there (13.4). `found_levels` gives it, and the take-over
+  shows it as the output's target: UNCERTAIN with LOCAL_TIME, as after an OK
+  write, never GOOD. It is not a level that this process wrote: no record of
+  a write, no change of a fail-safe row, and nothing to open at LEVEL later.
+  An output that the open gave a level (`at_start: safe`, a safe value at a
+  REOPEN, LEVEL) has none found. After a hand-over the same holds for an
+  output that is new; one that was kept shows what it showed.
 - **A generation change with local outputs** (0.44; the committee's ruling
   on 107-c2b-3). **Review by a person.**
   - At G3 the loader thread reads the new version's expanded file, with
@@ -3549,18 +3885,105 @@ public:
     line may have changed counts as not served.
   - The wait for the file is bounded. If the file is not read in that time or
     cannot be used, every output takes its `on_shutdown`.
-  - The scan thread is then joined. The main thread alone holds the lines of
-    the outputs that stay, open, until the new configuration is ready. If
-    the limit of G6 passes first, it writes their safe values with
-    `set_safe_state` itself, once, journalled and logged as any fail-safe
-    action.
-  - Then it closes and opens the lines back to back. An output that stays is
-    requested at the level this process wrote last (LEVEL), or as `hold` when
-    it wrote none or the result of its last write is not known; never by
-    `at_start`.
-  - Between that close and open the line has no holder. The rules of a crash
-    hold for this gap (13.4), and it is not free of glitches: some
-    controllers turn a released pin into an input.
+  - The scan thread and the helpers are then joined. The main thread alone
+    holds the lines of the outputs that stay, open, until the new
+    configuration is ready. If the limit of G6 passes first, it writes their
+    safe values with `set_safe_state` itself, once, journalled and logged as
+    any fail-safe action. A helper given up on (13.1) means no hand-over:
+    the process ends as a stall.
+  - Then the lines are handed over (0.55; D-404), as below. No line that
+    the hand-over keeps is released or requested again, and none is
+    written.
+- **The hand-over of a channel's lines** (0.55; the committee's rulings on
+  #107 107-d2, D-404), at a generation change and at every reload of
+  `scada-io` (12). **Review by a person.**
+  - `classify_change` gives, for each line of the new channel, what it
+    keeps of the old one: SAME, RECONFIGURE or REPLACE, and the index of the
+    old point on the same physical line, or none (a new line). The backend
+    compares its own bindings: the chip or device, the line, its direction,
+    `active_low`, `bias` where the line is an output or a feedback input
+    (0.58), and any drive-mode key (push-pull, open-drain, open-source) if
+    one is added. A change of any of these, or of what the electrical level
+    means, is REPLACE, never RECONFIGURE.
+    A point renamed or moved within the channel is matched by its line, so
+    it is SAME or RECONFIGURE. The correspondence carries each output's
+    level last written and each point's per-point state (an input's
+    debounce, an output's fail-safe row at a reload) to the new point.
+  - An output whose line has no correspondence, or is REPLACE, is a new
+    output: the old line writes its old `on_shutdown` once and is
+    released, and the new line is requested by its `at_start`, both
+    journalled: the end as any end, and the new line, where its `at_start`
+    set it to its safe value, by one `replaced` record at the take-over
+    (11.3; 0.59); `hold` sets nothing and records nothing. An old point
+    with no new line ends as an output that is no longer served (8.13.1).
+  - **Release, then request** (0.63; D-404). After the joins the lines are
+    handed over in two steps over all the channels, so that a line that
+    moves between two of them is free when its new channel requests it:
+    1. Each channel that is handed over: `release_lines`, which makes ready
+       all that the second step needs and then releases the lines that the
+       new channel does not keep in place. A channel that is not handed over
+       is closed in this step: one with no channel in the new
+       configuration, one whose device went away while it was held or just
+       before (0.60; a state given back by then was closed already), one
+       whose backend does not reconfigure, and one whose `release_lines`
+       answered FAILED, which takes the fallback.
+    2. Each channel whose `release_lines` answered OK:
+       `reconfigure_channel`. SAME lines are untouched; RECONFIGURE lines
+       are reconfigured in the line request, at the level they hold, never
+       released (logged `io-output-reconfigured` for an output, 11.3); the
+       REPLACE and new lines are requested. On OK the state serves the new
+       channel only. On FAILED it is good only for `close_channel`, and the
+       levels of its output lines are not known.
+    `close_channel` after either step releases every line the state holds,
+    exactly once. A line that moves between two channels is a new output of
+    the second: its old output writes its `on_shutdown`, the new one takes
+    its `at_start`.
+  - The handed state is the channel's open: no `open_channel` follows. It
+    is handed to the new scan as an open is, and taken over as HANDED:
+    each output's target keeps its value, quality and flags exactly as
+    they were (0.59); nothing is written or journalled. After an OK write
+    that is UNCERTAIN with LOCAL_TIME (8.10), after a write of unknown
+    result BAD with COMM_FAIL, and NOT_INIT if it was never written: a
+    hand-over adds no doubt and takes none away. `placement` is asked again
+    on the handed state.
+  - **A backend that does not reconfigure** (`reconfigures` false for the
+    old and the new version of the channel, its backend changed under the
+    same name included; 0.59): no `reconfigure_channel` is made; the channel is closed, once, and
+    opened as a REOPEN, as the fallback is, but logged
+    `io-channel-reopened` (NOTICE) and not counted: the expected path of
+    another backend, or of one whose reconfiguration is not written yet
+    (`iio`), not a defect.
+  - **The fallback**, only when `reconfigure_channel` answers FAILED: the
+    channel is closed, once, and opened as a REOPEN (every output with a
+    safe value at it, every other as found, never LEVEL), counted and
+    logged `io-channel-handover-failed` (WARNING, with its reason). A
+    fallback is a defect of the backend or the unit, not an expected path.
+    The rules of a crash hold between that close and open (13.4).
+  - A channel whose device answered GONE while its lines were held is not
+    handed over: it is closed and opened as a REOPEN, as before.
+  - **The order** (D-354): `classify_change` as soon as the new
+    configuration is loaded; then the ended outputs' `on_shutdown`, under
+    the running record of the old version: those no longer served, those
+    whose line is REPLACE, and the old outputs no new line corresponds to;
+    the joins; the running record of the new version; then the two steps
+    above, which only release and request again the lines not kept, whose
+    old outputs have already ended. So up to the new
+    record every old line not kept has had its `on_shutdown` written, and
+    no crash leaves one undriven by the stop step (13.4). If the record
+    cannot be written, nothing of the new version takes effect and the
+    lines stay held.
+  - **Line requests.** A backend requests each output line in a line
+    request of its own, so that an output's line is reconfigured or
+    replaced without touching another's. Inputs may share a request. At a
+    hand-over (0.65; D-411), a request whose input lines are all SAME is
+    kept; one with any changed, new or gone input is released and requested
+    again whole; its kernel debounce starts again; outputs are never in
+    such a request.
+  - **Glitch-free.** A backend is free of glitches at a hand-over only if
+    it keeps a SAME line's request, reconfigures a RECONFIGURE line's
+    request in place, and requests each output line alone. The `gpio`
+    backend meets this (0.65); until 107-g3's last slice it serves no
+    output.
 - **Stop, reload and crash (13.4).**
   - An orderly stop, and a reload or detach that ends a channel, run
     `set_safe_state` with the outputs' `on_shutdown` values, then
@@ -3568,12 +3991,16 @@ public:
   - An end while the process goes on writes once (0.44): the journal
     follows the write, and the lines are released after both, whatever the
     write answered. A write not answered OK is `io-failsafe-end-failed`.
-  - A reload that is not applied live sends every output to its end state
-    and opens it again by its `at_start`: a visible move of the output.
+  - A reload of `scada-io` is applied live by the hand-over (0.55): only
+    an output that is gone or REPLACE moves, by its `on_shutdown` and then,
+    if served, its `at_start`. Before 0.55 a reload that was not of an
+    identical file sent every output to its end state and opened it again.
   - The stop step `scada-io-safe` uses the same backend calls within its
-    5 s bound: `open_channel` with every output as `hold`; `set_safe_state`
-    with the values of the same fail-safe table, from the expanded file of
-    13.4; `close_channel`. An open that answers ABSENT is final and no
+    5 s bound: `open_channel` with each output it writes as `hold`, and
+    every other NOT_REQUESTED (0.64; D-411), so that the line of an
+    `on_shutdown: hold` is not touched; `set_safe_state` with the values of
+    the same fail-safe table, from the expanded file of 13.4;
+    `close_channel`. An open that answers ABSENT is final and no
     failure: no device of the channel is on the unit, so no line of it is
     left to drive (0.42; D-351). One that answers FAILED is tried again
     within the bound (13.4).
@@ -3991,10 +4418,11 @@ places it: at the device instance, with the template's line in a note.
 | CF-642 | A key the framework needs and does not default is missing: `period` or `priority` of a written poll group, `storage` of an `rw` or `wo` point | `{key} is missing` |
 | CF-643 | A fail-safe entry its output cannot express (CS 7.4, 8.13), never the interim of R-22, which refuses no tree | `output {name}: {action} cannot be carried out` |
 | CF-644 | A reference to something that is not on this driver (a target, a poll group, an enumeration, an area) | `{key}: {name} is not on this driver` |
-| CF-645 | An enabled channel of a frame protocol whose stop budget (10) exceeds 62 s; placed at the channel | `channel {name}: stop budget {b} ms exceeds 62000 ms ({parts})`, where `{parts}` is `lists of several writes: {device} {ms} ms, ...` (each unit by its first device), `longest single write: {device} {ms} ms`, or both separated by `; `; milliseconds rounded up |
+| CF-645 | An enabled channel of a frame protocol whose stop budget (10) exceeds 62 s; placed at the channel | `channel {name}: stop budget {b} ms exceeds 62000 ms ({parts})`, where `{parts}` is `lists of several writes: {device} {ms} ms, ...` (each unit by its first device), `longest single write: {device} {ms} ms`, or both separated by `; `; milliseconds rounded up. On `rtu_over_tcp` it ends `; on rtu_over_tcp the rest of a forwarded answer has the time-out again` (7.1; 0.50) |
 | CF-646 | An output whose target point has `invert: true` and an explicit write encoding (CS A.5: `value`, `values`, `on` and `off`, `mask`), on a frame protocol; placed at the output's `target` (0.41; #136 c69, D-363) | `output {name}: target {point} has invert: true and an explicit write encoding; give one or the other` |
+| CW-641 | A warning: an enabled device of a frame protocol with `keepalive` on whose plan has no keep-alive request (6.5), so none is ever sent; placed at the device, given once the devices are planned (stage 7) (0.54; #136 D-8, D-383) | `device {name}: keepalive cannot be served: every request reads a side_effect or exclusive range or is part of a chain that cannot be read alone; no keep-alive is sent` |
 
-CF-647 to CF-649 and CW-641 to CW-649 stay reserved. A code is added here,
+CF-647 to CF-649 and CW-642 to CW-649 stay reserved. A code is added here,
 with a minor version, before the framework emits it.
 
 ## 18. Rulings of the product owner, 2026-11-23
@@ -4171,7 +4599,23 @@ match, so these are no longer differences from the reference in force.
 | 0.47 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c44.T4 and c47.5, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-367), with configuration schemas contract 0.36. 8.13.1: the local-output defaults `on_shutdown: safe` and `on_control_loss: { safe, after: 0s }` are for a `single`, `double` or `setpoint`; a `step`, `pulse` or `trigger` and a dangerous target default to `hold`, as CS 7.2 says. **Migration:** no behaviour changes; `scada-conf` writes these defaults into the expanded file, and has given these outputs `hold` since D-124. The former row read as `safe` for every local output. |
 | 0.48 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 1, c8.1, https://github.com/Malekkz/MBox/issues/136#issuecomment-8047669101; #565, D-366). 7.4: what a probe reads. A probe never reads a `side_effect` or `exclusive` range: a device whose only probe was one whole poll cycle that read such a range (D-138's R8) is no longer probed. It stays `DEMOTED` or `REFUSING` until a reconnect after a lost connection, which now polls it again, or a restart; configuration schemas CW-609 names such a device. 8.14 now says what the code has done since D-183: a point that only a chain reads is refused `NOT_SUPPORTED`, so a device left without a probe has no `READ_NOW` either. **Migration:** a device whose every read is a `side_effect` or `exclusive` range (or that reads nothing) was probed by a whole poll cycle each back-off, so its flags were read and cleared once per back-off while it was demoted; it is now not read at all until a reconnect or a restart, and its points stay BAD with COMM_FAIL meanwhile. A site that needs such a device back without a reconnect adds a readable point outside every range (a probe) or an identity check. A reconnect after a lost connection now makes such a device `INITIALISING`, where it kept `DEMOTED`. No key, default, tag or `config_hash` changes. |
 | 0.49 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, DI-R2, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-370). 3.6: an answered identity read empties the unit's failure count, makes no device `RUNNING` and resets no back-off (c34.4, D-147). 5.2: a value the device reports as forced stays room (c27). 5.5: only a companion that one of the point's rules reads makes the sample BAD (c12.3, D-131). 6.2: under overload groups are served by priority and a lower one can starve (c80, D-136, D-338); a probe past its floor goes ahead of step 3 (D-14, D-138). 7.1: the retry rule: a broken answer is retried on `rtu` and `rtu_over_tcp`, a probe, a `READ_NOW` and an exception answer never (D-12, D-140); the early verdict of a timed-out read (c12.1, D-140 J2). 7.2: a pseudo-terminal keeps no parity setting (c17.4, D-141). 7.3: a probe's answer neither empties the run nor resets the reconnect back-off (D-15, D-140); a device with its identity check pending is not eligible (c34.3, D-147 S8); with none eligible the run's length decides (D-10, D-139); a reconnect keeps counts and demotion (D-16, D-139); `TCP_USER_TIMEOUT` counts `timeout` and `write_timeout`, not `write_timeout_per_value`, and bounds unacknowledged data (c17.3, D-141). 7.4: one probe per unit; the probe back-off, its reset by an answered poll and its doubling after a probe's recovery (D-15, c12.5, D-147 G6); units recover independently (c8.5); the probe budget: window, floor and floor spacing (D-14, D-9, c12.6, D-138); a dead block of a live device rests (c8.6, D-140 G8). 7.6: `decreases` fires on a counter's wrap too (c36.1, D-147 M6). **Migration:** text aligned to existing behaviour; no behaviour change. No key, default, tag or `config_hash` changes. |
-| 0.56 | 2026-12-26 | 0.50 to 0.55 are other changes'. Ruled by the committee (SCADA) on the plan of #612 (https://github.com/Malekkz/MBox/issues/612#issuecomment-8092968852; D-380), with configuration schemas contract 0.NN. 8.13.2, rule 3: the grace of an output also ends at the first AUTO request accepted for it in the generation. Before, an output moved by a `scada-control` that started and died between two looks of the writer at its region (one a second) kept that level for up to `control_attach_grace`. The superseding's hold still applies, and an output that no AUTO request moved keeps the full grace. Test 37. **Migration:** no key, default, tag or `config_hash` changes. An output in AUTO whose controller is not read up takes its `on_control_loss` action once the hold of its last AUTO request has passed (the longer of `after` and the owner's `heartbeat_timeout_ms`), where it waited for the grace. |
+| 0.50 | 2026-12-26 | Ruled by the committee under the owner's delegation (#136 batch 2, D-17 option B, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591; D-372). 7.1: on `rtu_over_tcp`, once the first byte of an answer is in, the rest has the request's time-out (`timeout`, or the write's time-out with its per-value part) when that is longer than the frame time plus the margin; `tcp` and serial lines are unchanged. The stall limit (2.6) and the stop budget (CF-645) count the same wait. **Migration:** on `rtu_over_tcp` a long answer that a serial gateway forwards in pieces more than 20 ms apart, within the time-out, is now accepted. A read of it is GOOD where it was COMM_FAIL; a write's result is the device's answer where it was TIMEOUT `NO_RESPONSE` with the connection closed, which matters to command results. A request whose answer stops partway now waits up to its time-out after its first byte before it is broken, where it waited 20 ms: on `rtu_over_tcp` one request can take about twice its time-out, once for the first byte and once for the rest (with the default `timeout` of 1 s, about 2 s). Each write step of an `rtu_over_tcp` channel counts its write time-out a second time in the stop budget, so a channel whose budget was near CF-645's 62 s may now be refused, and CF-645's message then names the cause: lower `write_timeout` or split the channel. The stall limit grows the same way. No key, default, tag or `config_hash` changes. |
+| 0.51 | 2026-12-26 | Ruled by the committee at the owner's delegation (#525: its rule 2, https://github.com/Malekkz/MBox/issues/525#issuecomment-8025768498; and its answers on #525's second part, given to the lead on 2026-12-25 with the SCADA and systems reviewers' concurrence; D-351), #525's second part, its second step; 0.43 to 0.50 are other changes'. 13.5: `OpenKind` and `opens_at_safe`; `open_channel` takes the kind. Every open after a GONE, until one succeeds, is a REOPEN: each output with a safe value is requested at it, whatever its `at_start`, and every other output as it is. At the take-over of a reopened state a FAILED row starts again as PENDING, its refusals reset, and a PENDING row whose action is the safe value the open set is APPLIED, journalled `reopen`, and not sent again; an output requested as it is reads BAD with NOT_INIT until its next OK write (no old level is shown), and no earlier order is written again. 8.13.3: the FAILED to PENDING and PENDING to APPLIED rows of a reopen. 11.3: `io-failsafe` EVENT `reopen` (NOTICE); `io-output-level-uncertain` (WARNING, CHANNEL, OUTPUT, EPISODES), limited as `io-device-demoted`. A REOPEN never uses 0.44's `at_start: LEVEL`, which is the open after a generation change: the device that came back replays nothing. At a generation change, a channel gone while its lines were held is opened as a REOPEN, and a channel opening at LEVEL whose open fails is retried as a REOPEN. The scan's take-over follows the open's kind as handed over, so every REOPEN journals its `reopen` records and counts its uncertain outputs. **Migration:** every backend's `open_channel` takes `OpenKind` and requests its outputs by `opens_at_safe(output, kind)` in place of `at_start` alone; at START this is what it did. The `gpio` backend runs no channel with an output yet: its REOPEN line request (the output flag and an output-values attribute, counted in the request's attribute slots) comes with its outputs, in the `gpio` write path's own pull request. `scada-io` serves no output yet (D-305), so no process writes differently until then. A consumer of the `io-failsafe` records sees the new EVENT `reopen`, and `io-output-level-uncertain` is new. No key, default, tag or `config_hash` changes. |
+| 0.52 | 2026-12-26 | Ruled by the committee under the owner's delegation (#136 batch 2, c8.4 option A with the systems conditions, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591; D-375). 7.3: on `tcp`, while no unit id is eligible (every polled unit demoted, refusing or in MISMATCH), a probe that ends with no byte of an answer by its time-out adds one to the run of consecutive time-outs, so the connection is lost after `lost_after_timeouts` of them, and the reconnect follows the existing back-off. A probe's answer, with data or by a gateway's exception (0x0A, 0x0B), empties the run exactly when its time-out would have added to it, while no unit id is eligible, and then also counts as the connection's valid answer for the `reconnect` back-off. While some unit id is eligible a probe neither adds, nor empties, nor counts for the back-off, as before (D-140 R10, which D-375 amends in part). A probe cut short to its window, a broken answer, one not sent, and an operator's `READ_NOW` sent as a probe never count. 7.3's run paragraph keeps the revision DI-R2 made to it (0.49). The probe that loses the connection does not double its device's back-off (as D-139), so that device is probed again as soon as the new connection is up. `rtu_over_tcp` and serial lines have no run and are unchanged. **Migration:** a `tcp` channel whose every unit is demoted, behind a gateway that accepts the connection and forwards nothing, is now closed and reconnected after `lost_after_timeouts` probe time-outs (with one unit and the defaults of 3 and 10 s, about 70 s after its demotion, the probes 10 s, 20 s and 40 s apart; sooner with several units), where only a peer close or `TCP_USER_TIMEOUT` reconnected it; the devices stay DEMOTED across it (7.4), and with #136 batch 1's c8.1 a reconnect also polls a probeless device again. A gateway that drops its session now and then while every device is demoted, answering a probe in each session, is reconnected at the `reconnect` minimum each time, where it climbed to the maximum. A channel with any unit still polled, and one whose gateway answers the probes and keeps its session, are unchanged. No key, default, tag or `config_hash` changes. |
+| 0.53 | 2026-12-27 | Ruled by the committee at the owner's delegation on 2026-12-25 (#136 batch 2, c32, option A; #591; D-376). 5.1: a VALUE sample whose kind is not its point's raw type is a protocol fault: BAD with OUT_OF_RANGE, the value kept, never converted by its own kind, with the receive time and LOCAL_TIME, and counted in `sys.dev.<device>.invalid`; only the kind is compared, not the width. 11.3: `driver-sample-kind` (WARNING; CHANNEL, DEVICE, POINT, KIND, RAW_TYPE; once per device) and `scada-io`'s `io-sample-kind` (the same fields, once per device, from the main thread); the stop record's eighteenth kind name, "wrong sample kind", does not fit with all the others, so with every kind held the last two names are counted. Conformance test 5's vectors name each point's raw type (`raw_type=`) and fix the refusal. **Migration:** a protocol that delivered a sample of another kind than the point's raw type, which was converted by the sample's own kind, now has that point BAD with OUT_OF_RANGE and one WARNING record per device. Neither in-tree protocol, the Modbus driver or `scada-io`'s backends, does: Modbus decodes each point to its raw type (its decode fuzz target checks it), and the backends deliver a bool for a digital point and a float for an analog one. A protocol built outside this repository must deliver each VALUE in its point's raw type. No key, default, tag or `config_hash` changes. |
+| 0.54 | 2026-12-26 | Ruled by the committee under the product owner's delegation (#136 batch 2, D-8 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-383). 6.5 states E1 of D-135: the keep-alive request is the shortest planned request outside every `side_effect`, `exclusive` and `no_read` range and every chain, never a chained one; else a request of its own from a whole chain part with no side effect; else none. 17.1: CW-641, the framework's warning for an enabled device with `keepalive` on and no keep-alive request. Migration: none; a tree that compiled before compiles the same, with a new warning for such a device. |
+| 0.55 | 2026-12-27 | The committee's rulings on the plan of #107 107-d2, under the owner's delegation (D-404). **Review by a person: fail-safe output behaviour, restart behaviour.** 13.5: the hand-over of a channel's lines at a generation change and at every reload of `scada-io`: `classify_change` (SAME, RECONFIGURE or REPLACE per line, and the old point on the same physical line) and `reconfigure_channel` (in place; on FAILED the state is good only for `close_channel`); the handed state taken over with nothing written; the fallback to a close and a REOPEN; one line request per output line; what glitch-free means. 12: a reload of `scada-io` is live by the hand-over, its fail-safe rows carried. 13.4: the reload no longer moves every output. 11.3: `io-output-reconfigured`, `io-channel-handover-failed`. **Migration:** every `Hal` backend implements `classify_change` and `reconfigure_channel`; a backend that cannot reconfigure answers FAILED, which takes the fallback. A consumer of `io-failsafe` records sees no record for a line kept by a hand-over, and an `io-failsafe` record of the carried row only where its value changed. |
+| 0.56 | 2026-12-27 | Ruled by the committee (SCADA, with systems on the journal) on #640 and its plan (D-399), on what 0.51 added. Every output that a REOPEN requests at its safe value has one `io-failsafe` EVENT `reopen` record, whatever its row's state; 0.51 wrote it only for a row PENDING at that value, so an output in normal control, and every output after a generation change, moved with no record of its own. 8.13.3: the row for every other state. 11.3: FROM and TO of `reopen`, its bound (no rate limit), the journal's size (at least 64 records and four for each output) and the drain, which takes only what the log queue has room for; and that a drop on queue `main` at a stop or a channel end may include `io-failsafe` records, so that an absent one then proves nothing. 13.5: the same in the reopen's bullets. **Migration:** a consumer of the `io-failsafe` records sees EVENT `reopen` also with FROM and TO `none` (CONDITION `none`), for an output in normal control or after a generation change, and with FROM and TO `pending`, for a `release` still due or an output that ends. One that read `reopen` as "a fail-safe action was taken" must test that TO is `applied`. The text of the record changed. What an output does is unchanged. No key, default, tag, layout or `config_hash` changes. |
+| 0.57 | 2026-12-28 | #107 107-h1 (D-403; the SCADA reviewer's rulings on the 107-h1 plan, relayed by the lead on 2026-12-27). 13.5: the `iio` backend, analog inputs read one value at a time from the system file system's IIO bus: its device found by its `name`, one `_raw` attribute held open per point, its outcomes at the open (ABSENT, or FAILED, with a channel that has only `_input` FAILED, "channel {c} has no `_raw` (only `_input`); not supported"), its placement (a helper, `IIO`, a fixed call bound of 1 s, with no key), and its read (GONE on ENODEV, FAILED on any other error, DEVICE_INVALID for a value that is not one). 11.3: `io-iio-channel-not-opened` (WARNING; CHANNEL, REASON, POINTS). **Migration:** an `iio` channel was compiled and not run (11.3, `driver-channel-not-run`); it is now opened and read on a helper, and its points take values where they were BAD with NOT_INIT. A tree whose `iio` device or channel is not on the unit sees its channel ABSENT, with the new record, in place of not run. `filter` and `clamp` are not applied, and configuration schemas 0.58 refuses a tree that sets them (CF-670, D-405) until 107-h3 applies them. No key, default, tag or `config_hash` changes. |
+| 0.58 | 2026-12-28 | The reviews of PR 655 (#107 107-d2b; D-404). **Review by a person: fail-safe output behaviour.** 13.5: the line identity `classify_change` compares includes the direction, the `bias` of an output line as well as of a feedback input (an output's pull defines "off" where the line is open-drain or keeps its bias in output mode), and any drive-mode key if one is added. **Migration:** a stricter classification only: a line that 0.55 called RECONFIGURE for its `bias` may now be REPLACE; no line moves the other way, and no call or type changes. |
+| 0.59 | 2026-12-28 | SCADA's ruling on 107-d2c (D-404). **Review by a person: fail-safe output behaviour.** 13.5: a HANDED take-over keeps each output's target value, quality and flags exactly as they were; nothing is written or journalled. **Migration:** wording only: 0.55's "UNCERTAIN only where the result of its last write was not known" said the same less exactly; no behaviour changes. Also the SCADA review of PR 663: 8.13.1 and 11.3 add EVENT `replaced` (NOTICE), one record at a HANDED take-over for each new or REPLACE output whose `at_start` set its line to its safe value, as 0.55's 13.5 promised ("both journalled"). **Migration:** a journal reader accepts the new EVENT value; no other record changes. And the C++ review of PR 663: `Hal::reconfigures(channel)`, and 11.3's `io-channel-reopened` (NOTICE): a hand-over of a channel whose backend does not reconfigure (`gpio` and `iio` until 107-g3) closes it and opens it as a REOPEN with no WARNING; a FAILED from a backend that reconfigures stays the fallback's WARNING. **Migration:** every `Hal` backend implements `reconfigures`; a journal or log reader accepts the new EVENT value and message. |
+| 0.60 | 2026-12-28 | #107, 107-f2a: the plan approved by the lead with its blocker and two conditions (D-406), under D-359's slices and the committee's rulings on #525 (D-351). 13.5: GONE ends a channel served by a helper as it ends one on the scan thread, where it was a FAILED call. The helper makes no further call in the request after the call that answered GONE (a write call not made reads as NOT_WRITTEN), lets the state go, then publishes its answer; the scan takes it, ends the channel and hands the state back; a late GONE after a stall ends it too; a helper given up on does neither. A GONE the scan never took because it was joined first (a generation change) is taken by the main thread before any line is held: the channel is held gone, closed with no call, and reopened as a REOPEN, never at LEVEL. A channel ended as gone and not yet taken back at a generation change, on the scan thread or a helper, is held gone and opened as a REOPEN; before, it was not held, and the next configuration opened it at START with its own `at_start`. A fail-safe row's attempt moves at `level_unknown` and at a reopen's APPLIED too, each still with its one record, so a helper's answer to a write sent before is late (LATE_WRITE). 13.1: a late result with a GONE ends the channel. **Migration:** no backend changes: a backend already answers GONE as 0.42 has it. A helper channel whose device goes away now reads 5.2's ABSENT with its devices CONNECTING, closed and opened again as ABSENT, where it read COMM_FAIL with its devices DEMOTED; a consumer keyed on COMM_FAIL for such a channel sees ABSENT. `scada-io` places no channel on a helper on real hardware until 107-f3, so no process behaves differently until then. No key, default, tag or `config_hash` changes. |
+| 0.61 | 2026-12-28 | Ruled by the committee on the plan of #107 107-g3, its question Q1, under the owner's delegation (D-411). **Review by a person: fail-safe output behaviour.** 13.5: the framework keeps each write's result of a `write_outputs` or `set_safe_state` call that answers FAILED, as it does for GONE since 0.42, so that an order whose line took its value is not answered as not sent. **Migration:** a FAILED call's per-line results are now kept; before, all were NOT_WRITTEN. A backend that answers FAILED must set each result as its line has it, or leave it as given (NOT_WRITTEN). An order of such a call may be answered OK, DEVICE_ERROR `DEVICE_FAULT` or TIMEOUT `NO_RESPONSE` where it was REJECTED `COMM_FAIL`, and a fail-safe output may be APPLIED, or count a refusal. The device is DEMOTED as before. No key, default, tag, layout or `config_hash` changes. |
+| 0.62 | 2026-12-28 | #107, 107-f2b-1: the committee's ruling on the 107-f2b plan (D-410), under D-359's slices. 13.1: the slow-call window stated: every slow call counts, of any of the three calls on a scan-thread channel; the rule holds when the oldest of the last 3 is within 1,000 cycles of the newest; a test may arm it without `SCHED_FIFO`, the scheduling unchanged. 11.3: `io-slow-calls` counts the scan thread's calls only, never a helper's, and gains MAX_US, the slowest call it stands for; until the move is built it is logged for a channel whose rule is armed too, so that a unit under `SCHED_FIFO` is never silent; new `io-realtime-assumed` (WARNING), a test's only. The move itself is 107-f2b-2's. **Migration:** none for a backend. `scada-io` now logs `io-slow-calls` (DI 0.38 named it; no build logged it before): a channel whose HAL calls on the scan thread take over 1 ms under the normal scheduler, or with `scan: every_cycle`, now writes a WARNING, at most two per 10 s per channel, and so does one under `SCHED_FIFO` until the move is built. A helper channel never does. No key, default, tag or `config_hash` changes. |
+| 0.63 | 2026-12-28 | Ruled by the committee (C++ and SCADA) on the plan of #107 107-g3c, under the owner's delegation (D-404). **Review by a person: fail-safe output behaviour, restart behaviour.** 13.5: a new `Hal` call, `release_lines`, and `reconfigure_channel` after it: a hand-over releases the lines given up on every channel, and closes every channel that is not handed over, before any line is requested. Before, each channel released and requested in turn, so a line that moved between two channels met its old holder (EBUSY) and its new channel took the fallback, which moved every output of it that has a safe value. **Migration:** every `Hal` backend implements `release_lines`: it moves there the checks, the allocations and the releases of its `reconfigure_channel`, which answers FAILED without it. `reconfigures(channel)` becomes `reconfigures(old, next)`, true only where one backend that reconfigures serves both: asked of each version alone, it could not tell a channel whose backend changed under the same name once two backends reconfigure. REASON of `io-channel-handover-failed` names the call that failed. A line given up has no holder while the other channels release theirs. No key, default, tag, layout or `config_hash` changes. |
+| 0.64 | 2026-12-28 | Ruled by the committee on the plan of #107 107-g3, its questions Q2 and Q3, under the owner's delegation (D-411). **Review by a person: fail-safe output behaviour, shutdown and restart behaviour.** 13.5: a new `Hal` call, `found_levels`, and `LineLevel`: the level that an open found on an output it requested as it was, shown as the output's target UNCERTAIN with LOCAL_TIME, at a START as after a REOPEN. 11.3: LEVEL of `io-output-level-uncertain`, still a REOPEN's alone. 13.4 and 13.5: `AtStart::NOT_REQUESTED`: the stop step requests only the lines it writes. **Migration:** every `Hal` backend implements `found_levels` (all NOT_KNOWN if it cannot read a line back) and leaves out the line of an output that is NOT_REQUESTED. An output with `at_start: hold`, and one with no safe value after a REOPEN, reads UNCERTAIN with the level found where it read BAD with NOT_INIT until its first write. The LEVEL of `io-output-uncontrolled` may be a level found. A line whose output has `on_shutdown: hold` keeps its direction after a crash; before, the stop step made it an output. No key, default, tag, layout or `config_hash` changes. |
+| 0.65 | 2026-12-28 | #107 107-g3c-2 (D-411; the committee's rulings on the 107-g3 and 107-g3c plans). **Review by a person: fail-safe output behaviour, restart behaviour.** 13.5: the `gpio` backend hands its lines over: a SAME output stays in its line request, and a line request of inputs is kept whole or made again whole. 11.3: `io-channel-reopened` is no longer for it. **Migration:** no call or type changes. A `gpio` channel of inputs is no longer closed and opened at a generation change or a reload: it logs no `io-channel-reopened`, and an input request with no change keeps its kernel debounce. No key, default, tag, layout or `config_hash` changes. |
+| 0.MM | 2026-12-26 | Ruled by the committee (SCADA) on the plan of #612 (https://github.com/Malekkz/MBox/issues/612#issuecomment-8092968852; D-380), with configuration schemas contract 0.NN. 8.13.2, rule 3: the grace of an output also ends at the first AUTO request accepted for it in the generation. Before, an output moved by a `scada-control` that started and died between two looks of the writer at its region (one a second) kept that level for up to `control_attach_grace`. The superseding's hold still applies, and an output that no AUTO request moved keeps the full grace. Test 37. **Migration:** no key, default, tag or `config_hash` changes. An output in AUTO whose controller is not read up takes its `on_control_loss` action once the hold of its last AUTO request has passed (the longer of `after` and the owner's `heartbeat_timeout_ms`), where it waited for the grace. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

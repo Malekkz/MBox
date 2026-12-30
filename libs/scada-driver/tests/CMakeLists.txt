@@ -29,6 +29,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_test.cpp
     failure_test.cpp
     hal_test.cpp
+    hand_over_order_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
     helper_mailbox_test.cpp
@@ -37,6 +38,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_worker_test.cpp
     scan_fail_safe_test.cpp
     scan_open_test.cpp
+    scan_slow_call_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
     channel_end_test.cpp
@@ -329,7 +331,7 @@ if(NOT SCADA_SANITIZER)
     SOURCES
       scan_alloc_test.cpp
       test_hal.cpp
-    DEPENDS scada::driver)
+    DEPENDS scada::driver scada::test-support)
   target_include_directories(scada-driver-scan-alloc-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   target_link_options(scada-driver-scan-alloc-test PRIVATE

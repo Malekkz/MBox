@@ -84,7 +84,7 @@ std::optional<int> check_mode(std::span<const char* const> argv) {
         arguments.emplace_back(argument == nullptr ? "" : argument);
     }
     const driver::SystemClock clock;
-    const IoHal hal(clock, nullptr);
+    const IoHal hal(clock, IoHal::CHECK);
     return driver::run_check(arguments, hal, &io_process);
 }
 

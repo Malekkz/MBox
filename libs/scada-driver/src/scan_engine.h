@@ -29,6 +29,8 @@
 #include "helper_mailbox.h"
 #include "system_tags.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +44,12 @@ namespace scada::driver::detail {
 
 // A HAL call longer than this is counted as slow (13.1).
 inline constexpr std::int64_t SLOW_HAL_CALL_NS = 1'000'000;
+// 13.1's slow-call rule (D-359, D-410): this many slow calls of one
+// scan-thread channel within SLOW_WINDOW_CYCLES scan cycles move it to a
+// helper, where the rule is armed (SCHED_FIFO, and not an explicit
+// `every_cycle`).
+inline constexpr std::size_t SLOW_CALLS_TO_MOVE = 3;
+inline constexpr std::uint64_t SLOW_WINDOW_CYCLES = 1'000;
 // What a helper channel's exchange may take past its call bound before it
 // is a stall (13.1, 0.38; D-359): the bound plus 1 s, at most 6 s.
 inline constexpr std::int64_t HELPER_STALL_MARGIN_NS = 1'000'000'000;
@@ -123,18 +131,32 @@ struct ScanChannel {
 // again.
 inline constexpr std::uint32_t RECOVERY_CYCLES = 10;
 
-// The fail-safe journal's default capacity in records (D-272).
+// The fail-safe journal's least capacity in records (D-272).
 inline constexpr std::size_t FAIL_SAFE_JOURNAL_CAPACITY = 64;
 
+// The most records one row can add in the cycle that takes a reopen over:
+// the reopen's, and a condition that starts, its first write and its answer
+// (#640, D-399).
+inline constexpr std::size_t FAIL_SAFE_RECORDS_PER_ROW = 4;
+
+// The journal's capacity for `rows` rows: every output of the process may
+// be reopened in one cycle, and none of their records may be lost.
+[[nodiscard]] constexpr std::size_t fail_safe_journal_capacity(
+    std::size_t rows) noexcept {
+    return std::max(FAIL_SAFE_JOURNAL_CAPACITY,
+                    rows * FAIL_SAFE_RECORDS_PER_ROW);
+}
+
 // The fail-safe table's settings (8.13; D-272): `control_attach_grace`
-// (8.13.2 rule 3) and the records its journal ring holds.
+// (8.13.2 rule 3) and the records its journal ring holds, 0 for
+// `fail_safe_journal_capacity` of the engine's rows.
 // `budgets` holds the write budget of every row whose target has
 // `write_limits`, shared with the command thread (D-272); built for the
 // scanned channels in their order, it must outlive the engine. A row with
 // such a target and no budget is refused at create().
 struct FailSafeSettings {
     std::int64_t grace_ns = 0;
-    std::size_t journal_capacity = FAIL_SAFE_JOURNAL_CAPACITY;
+    std::size_t journal_capacity = 0;
     FailSafeBudgets* budgets = nullptr;
 };
 
@@ -156,6 +178,9 @@ struct ScanCounts {
     std::uint64_t reads = 0;          // read_inputs calls
     std::uint64_t read_failures = 0;  // of them FAILED
     std::uint64_t slow_calls = 0;     // HAL calls above SLOW_HAL_CALL_NS
+    // Of them, the scan thread's own: a helper's calls may sleep on a bus,
+    // and are neither 13.1's window nor `io-slow-calls` (D-410).
+    std::uint64_t scan_slow_calls = 0;
     // Samples naming no input point (out of range, or an output's point),
     // and samples beyond the buffer, which the sink dropped.
     std::uint64_t stray_samples = 0;
@@ -175,6 +200,16 @@ struct ScanCounts {
     // and whether the exchange out now is one.
     std::uint64_t helper_stalls = 0;
     bool helper_stalled = false;
+    // The scan's cycles so far, every channel's alike (13.1's window and
+    // `io-slow-calls`' CYCLES; D-410).
+    std::uint64_t cycles = 0;
+    // 13.1's slow-call rule held for this channel, armed (D-410): it is to
+    // move to a helper (107-f2b-2). Set once, never cleared.
+    bool move_wanted = false;
+    // The rule is armed for this channel: SCHED_FIFO (or the tests'
+    // assumption of it), and a placement that is not an explicit
+    // `every_cycle`. Unarmed, slow calls are counted and alarmed only.
+    bool slow_rule_armed = false;
 };
 
 // One device's demotions (D-344), for the main thread's records: DEMOTED
@@ -182,6 +217,14 @@ struct ScanCounts {
 struct Demotions {
     bool demoted = false;
     std::uint64_t count = 0;
+};
+
+// A device's first VALUE sample whose kind was not its point's raw type, a
+// protocol fault refused BAD (5.1, D-376), for the main thread's one record:
+// the point's index within the device and the sample's kind.
+struct SampleKindFault {
+    std::uint32_t point = 0;
+    RawKind kind = RawKind::UNSIGNED;
 };
 
 class ScanEngine {
@@ -243,6 +286,25 @@ public:
     [[nodiscard]] Demotions demotions(std::size_t index,
                                       std::size_t device) const noexcept;
 
+    // The first sample of another kind than its point's raw type of device
+    // `device` of channel `index` (D-376); none before one, or out of
+    // range. Any thread.
+    [[nodiscard]] std::optional<SampleKindFault> sample_kind(
+        std::size_t index, std::size_t device) const noexcept;
+
+    // The outputs of channel `index`, each device's in order (none out of
+    // range), and the reopens of output `output` among them at hold: its
+    // level not known, so its target BAD NOT_INIT until its next OK write
+    // (the committee on #525, D-351). Any thread.
+    [[nodiscard]] std::size_t output_count(std::size_t index) const noexcept {
+        return index < channels_.size() ? channels_[index].row_of.size() : 0;
+    }
+    [[nodiscard]] std::uint64_t uncertain_reopens(
+        std::size_t index, std::size_t output) const noexcept;
+    // The name of that output; empty out of range. Any thread.
+    [[nodiscard]] std::string_view output_name(
+        std::size_t index, std::size_t output) const noexcept;
+
     // The diagnostics of channel `index` (#518, D-344), for its system
     // tags; null for an index out of range. The scan thread only, between
     // its scans, or once the scan has ended.
@@ -264,6 +326,15 @@ public:
     void request_fail_safe_shutdown() noexcept {
         shutdown_requested_.store(true, std::memory_order_release);
     }
+    // The scan thread, before its first cycle: 13.1's slow-call rule is
+    // armed (SCHED_FIFO applied, or assumed by a test; D-410). Unarmed,
+    // slow calls are counted only.
+    void arm_slow_rule(bool armed) noexcept { slow_rule_armed_ = armed; }
+    // Main thread: the slowest of channel `index`'s slow calls on the scan
+    // thread since the last take, in ns, 0 if none; then 0 again (D-410).
+    [[nodiscard]] std::int64_t take_slow_max_ns(std::size_t index) noexcept;
+    // Main thread: `slowest` taken and not logged, kept for the next take.
+    void keep_slow_max_ns(std::size_t index, std::int64_t slowest) noexcept;
     void request_generation_limit() noexcept {
         generation_requested_.store(true, std::memory_order_release);
     }
@@ -278,13 +349,18 @@ public:
         const OutputAt& place) const noexcept;
     // Main thread, after the scan thread has ended: the last level known of
     // that output's line, which is never read back (13.2): the value last
-    // written OK. Nothing before a write, or after one whose result is not
-    // known.
+    // written OK, or before a write the level its open found (D-411). Nothing
+    // when neither is known, or after a write whose result is not.
     [[nodiscard]] std::optional<TagValue> last_level(
         const OutputAt& place) const noexcept;
     // The same as the HAL got it: what the next generation requests the line
     // at (AtStart::LEVEL).
     [[nodiscard]] std::optional<RawValue> last_written(
+        const OutputAt& place) const noexcept;
+
+    // Main thread, after the scan thread has ended: output `place`'s seed;
+    // none out of range.
+    [[nodiscard]] std::optional<OutputSeed> output_seed(
         const OutputAt& place) const noexcept;
 
     // The channels and the name of channel `index` (empty out of range);
@@ -387,13 +463,24 @@ private:
         std::atomic<std::uint64_t> helper_stalls{0};
         std::atomic<bool> helper_stalled{false};
         std::atomic<bool> disagrees{false};
+        std::atomic<bool> move_wanted{false};
+        std::atomic<bool> slow_rule_armed{false};
+        std::atomic<std::uint64_t> scan_slow_calls{0};
+        // The slowest of the scan thread's slow calls since the main thread
+        // last took it (`io-slow-calls`' MAX_US; D-410).
+        std::atomic<std::int64_t> slow_max_ns{0};
     };
 
     // One device's demotions, written by the scan thread and read by any.
     struct DeviceHealth {
         std::atomic<bool> demoted{false};
         std::atomic<std::uint64_t> count{0};
+        // The first sample of another kind (D-376), set once: the point's
+        // index plus 1, shifted by KIND_BITS, with the sample's kind in the
+        // low bits, so that one load reads both; 0 before one.
+        std::atomic<std::uint64_t> first_kind{0};
     };
+    static constexpr unsigned KIND_BITS = 8;
 
     struct Channel {
         ScanChannel served{};
@@ -406,6 +493,10 @@ private:
         // none after a write whose result is not known (D-355).
         std::vector<std::optional<RawValue>> written;
         std::uint64_t scans = 0;
+        // 13.1's window (D-410): the cycles of the channel's last slow calls
+        // on the scan thread, oldest first, and how many of them are set.
+        std::array<std::uint64_t, SLOW_CALLS_TO_MOVE> slow_at{};
+        std::size_t slow_seen = 0;
         Counters* counters = nullptr;
         // The orders (D-265): the first point of each device by its index
         // within the channel, the orders taken and not yet ended in the
@@ -435,6 +526,9 @@ private:
         // (13.1; D-359), cleared when its result is taken.
         std::int64_t stall_after_ns = 0;
         bool stalled = false;
+        // Its placement may move (not an explicit `every_cycle`), read from
+        // the slot at the take-over (13.1; D-410).
+        bool movable = false;
         // The fail-safe rows (D-272): the first output of each device by
         // its index within the channel, each output's row or
         // NO_FAIL_SAFE_ROW, the channel's rows, and one set_safe_state
@@ -472,6 +566,8 @@ private:
         // (D-344).
         bool demoted = false;
         std::uint32_t ok_streak = 0;
+        // The index of the channel's first output in `uncertain_`.
+        std::size_t first_uncertain = 0;
         // The channel was ended as GONE and its state handed back: the
         // state taken over next is a reopen, whose points start again
         // (13.5).
@@ -531,18 +627,25 @@ private:
     // and the read, posted at `now`.
     SCADA_RT void post_request(Channel& channel, std::int64_t now) noexcept;
     // Whether `status`, the answer of a HAL call on the open `channel`,
-    // ends it: GONE, on a scan-thread channel whose state came through its
-    // slot. A helper channel's GONE is 107-f2's (D-359): until then it reads
-    // as a failed call, and the helper keeps the state.
+    // ends it: GONE, on a channel whose state came through its slot, a
+    // helper's included (D-406), whose helper let the state go before the
+    // answer the scan took.
     SCADA_RT [[nodiscard]] static bool ends_gone(const Channel& channel,
                                                  HalStatus status) noexcept;
     // A HAL call that answered GONE (ends_gone; 13.5; D-346, D-351): its
     // devices CONNECTING, a new epoch each, its points 5.2's ABSENT, each
     // APPLIED fail-safe row PENDING again (`level_unknown`), no HAL call
     // from now on, and the state handed back to the main thread; then a
-    // READ_NOW held is answered (`reads`, those kept before the call). True
-    // when it posted an outcome.
+    // READ_NOW held is answered (`reads`, the first so many held: every
+    // one, since none can reach the device now). True when it posted an
+    // outcome.
     SCADA_RT bool end_gone(Channel& channel, std::size_t reads) noexcept;
+    // A HAL call of `channel` that took `duration_ns`: above
+    // SLOW_HAL_CALL_NS it is counted, and on a scan-thread channel whose
+    // rule is armed it enters 13.1's window, which sets `move_wanted` once
+    // SLOW_CALLS_TO_MOVE of them fall within SLOW_WINDOW_CYCLES (D-410).
+    SCADA_RT void note_call(Channel& channel,
+                            std::int64_t duration_ns) noexcept;
     // scan_engine_fail_safe.cpp. The requests of the stop and the
     // generation limit; the cycle's fail-safe part; the target's tag and
     // `<output>.failsafe` after it.
@@ -588,6 +691,30 @@ private:
     // through its slot, or writes its points BAD at a change of the slot's
     // status (13.5; D-254).
     SCADA_RT void adopt(Channel& channel) noexcept;
+    // At the take-over of a reopened state (13.5; the committee on #525,
+    // D-351): each output's row told of the reopen (FailSafeTable::
+    // reopened), the target of an output the open requested at its safe
+    // value shown as that write's, and that of any other output at the level
+    // the open found (D-411), or BAD with NOT_INIT when it is not known,
+    // with its reopen counted for the main thread.
+    SCADA_RT void reopen_outputs(Channel& channel,
+                                 const ChannelSlot& slot) noexcept;
+    // At any other take-over: each output whose level the open found, and
+    // holds, shown at it (D-411); every other target is left as it is.
+    SCADA_RT void show_found(Channel& channel,
+                             const ChannelSlot& slot) noexcept;
+    // The target of `output` of `device` at the level the open found; false,
+    // with nothing written, when none was found or no value stands for it.
+    SCADA_RT bool show_level(Channel& channel, const ChannelSlot& slot,
+                             std::uint32_t device,
+                             const CompiledOutput& output) noexcept;
+    // The HANDED take-over (D-404): each output seeded shows its target as
+    // the previous generation left it; the seeds are taken.
+    SCADA_RT void show_seeds(Channel& channel, ChannelSlot& slot) noexcept;
+    // Writes the target `point_index` of `device` BAD with NOT_INIT, as
+    // before any write: a level not known (reopen_outputs).
+    SCADA_RT void show_not_init(Channel& channel, std::uint32_t device,
+                                std::uint32_t point_index) noexcept;
     SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
     SCADA_RT void publish_stop() noexcept;
@@ -688,9 +815,14 @@ private:
     FailSafeBudgets* budgets_ = nullptr;
     std::vector<std::uint32_t> slot_of_row_;
     bool budget_asked_ = false;
+    bool slow_rule_armed_ = false;
+    std::atomic<std::uint64_t> cycles_{0};
     std::vector<std::uint8_t> shown_;
     // Sized once in create() and never resized: atomics cannot move.
     std::vector<std::atomic<std::uint8_t>> published_;
+    // Each output's reopens at hold (uncertain_reopens), every channel's
+    // outputs in turn from its `first_uncertain`; sized once in create().
+    std::vector<std::atomic<std::uint64_t>> uncertain_;
     std::atomic<std::uint64_t> failures_{0};
     std::atomic<bool> shutdown_requested_{false};
     std::atomic<bool> generation_requested_{false};

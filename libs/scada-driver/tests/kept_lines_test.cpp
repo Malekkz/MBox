@@ -4,6 +4,7 @@
 
 #include "kept_lines.h"
 
+#include "channel_end.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/common/log.h"
@@ -33,7 +34,9 @@
 namespace scada::driver {
 namespace {
 
+using detail::gone_lines;
 using detail::KeptLines;
+using detail::LineHandOver;
 using test::compile_with;
 using test::HalCompiled;
 using test::StepClock;
@@ -144,13 +147,16 @@ protected:
 
     // The channel open with both lines high, held with both outputs, the
     // value last written being `written`; without `own` the configuration
-    // stays `left_`'s, as between the driver's `keep` and `own`.
-    void hold(const std::optional<RawValue>& written = HIGH, bool own = true) {
+    // stays `left_`'s, as between the driver's `keep` and `own`. `gone`:
+    // held as gone (D-406).
+    void hold(const std::optional<RawValue>& written = HIGH, bool own = true,
+              bool gone = false) {
         auto left = std::make_unique<CompiledConfig>(compiled());
         ASSERT_EQ(left->channels.size(), 1U);
         std::unique_ptr<HalChannelState> state;
-        ASSERT_EQ(hal_.open_channel(left->channels.front(), state),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(left->channels.front(), OpenKind::START, state),
+            HalStatus::OK);
         lines_.lines[LAMP_LINE].level = true;
         lines_.lines[HORN_LINE].level = true;
         lines_.lines[LAMP_LINE].safe_writes = 0;
@@ -158,14 +164,26 @@ protected:
         kept_->plan(*left, staying);
         ASSERT_TRUE(kept_->plans(0));
         ASSERT_FALSE(kept_->plans(1));
-        kept_->hold(0, std::move(state));
+        kept_->hold(0, std::move(state), gone);
         kept_->written([&written](const OutputAt&) { return written; });
+        // Each output's target as the scan left it: its seed (D-404).
+        kept_->seeds([](const OutputAt&) {
+            return std::optional<detail::OutputSeed>(detail::OutputSeed{});
+        });
         kept_->drop_not_held();
         left_ = std::move(left);
         ASSERT_FALSE(kept_->empty());
         if (own) {
             kept_->own(std::move(left_));
         }
+    }
+
+    // The lines the next configuration (the same file) takes over, as the
+    // driver gives them at the load (D-404).
+    void correspond() {
+        std::vector<LineHandOver> handovers;
+        EXPECT_TRUE(gone_lines(next_, next_, hal_, handovers).empty());
+        kept_->correspond(std::move(handovers));
     }
 
     [[nodiscard]] const OutputFailSafe& next_keys(const OutputAt& place) const {
@@ -187,30 +205,109 @@ protected:
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 };
 
-// Held and closed again, no line is written, whatever `at_start` says.
-TEST_F(KeptLinesTest, AnOutputThatStaysIsReopenedAtItsLevel) {
+// Handed over (D-404): the state goes to the next generation's channel,
+// with nothing written, closed or released, and no `at_start` set.
+TEST_F(KeptLinesTest, AChannelThatStaysIsHandedOverAtItsLevels) {
     hold();
+    correspond();
     kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::LEVEL);
-    EXPECT_EQ(next_keys(LAMP).start_level.pattern, 1U);
-    EXPECT_EQ(next_keys(HORN).at_start, AtStart::LEVEL);
+    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::SAFE);  // as compiled
+    EXPECT_TRUE(kept_->reopens().empty());
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 1U);
+    std::vector<KeptLines::Handed> handed = kept_->take_handed();
+    ASSERT_EQ(handed.size(), 1U);
+    EXPECT_EQ(handed.front().index, 0U);
+    ASSERT_NE(handed.front().state, nullptr);
     kept_->close();
-    EXPECT_EQ(lines_.closes, 1U);
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 0U);  // the next generation's now
     EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    EXPECT_TRUE(lines_.lines[HORN_LINE].level);
+    hal_.close_channel(next_.channels.at(0), *handed.front().state);
+    EXPECT_EQ(lines_.closes, 1U);
+}
+
+// The fallback (D-404): the state is closed once, nothing is written, and
+// the channel is opened as a reopen; counted and logged.
+TEST_F(KeptLinesTest, AFailedHandOverClosesOnceAndReopens) {
+    log();
+    hold();
+    correspond();
+    lines_.failing_reconfigure = true;
+    kept_->hand_over(next_);
+    std::uint64_t failures = 4;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 5U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    EXPECT_EQ(kept_->reopens().front(), 0U);
+    EXPECT_EQ(lines_.closes, 1U);
+    kept_->close();
     kept_.reset();
     EXPECT_EQ(lines_.closes, 1U);  // once
+    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-channel-handover-failed|",
+                                    "CHANNEL=", "COUNT=5"}),
+              1U);
 }
 
-// Nothing was written: the line is left as it is, never its `at_start`.
-TEST_F(KeptLinesTest, AnOutputNeverWrittenIsReopenedWithHold) {
-    hold(std::nullopt);
+// The same from the first half (D-404): nothing was released, and no line is
+// requested by the second. The record names the call.
+TEST_F(KeptLinesTest, AFailedReleaseClosesOnceAndReopens) {
+    log();
+    hold();
+    correspond();
+    lines_.failing_release_of = "c1";
     kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 1U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    EXPECT_TRUE(kept_->take_seeds().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    EXPECT_EQ(lines_.lines[LAMP_LINE].releases, 1U);  // by the close
+    kept_->close();
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-channel-handover-failed|",
+                                    "REASON=release_lines"}),
+              1U);
 }
 
-// G6: safe once, whatever on_shutdown and on_generation_change say, and the
-// reopen is at the safe level.
+// A channel that nothing takes over after all is ended and closed by the
+// first half (D-404): each output not ended before writes its `on_shutdown`
+// once, journalled, and then its lines are released.
+TEST_F(KeptLinesTest, AChannelNotTakenOverIsEndedOnceByTheHandOver) {
+    log();
+    hold();
+    kept_->hand_over(next_);  // no correspondence
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_LT(lines_.last_safe_call, lines_.last_close_call);
+    EXPECT_TRUE(kept_->reopens().empty());
+    kept_->close();
+    kept_.reset();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 1U);  // none twice
+    EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 0U);  // hold
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-failsafe|",
+                                    "OUTPUT=lamp_cmd", "TO=applied"}),
+              1U);
+}
+
+// G6: safe once, whatever on_shutdown and on_generation_change say, and
+// the line handed over stays at the safe level, written no more.
 TEST_F(KeptLinesTest, TheLimitWritesTheSafeValueOnce) {
     hold();
     kept_->limit_passed();
@@ -218,9 +315,13 @@ TEST_F(KeptLinesTest, TheLimitWritesTheSafeValueOnce) {
     EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 1U);
     EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 1U);
     EXPECT_FALSE(lines_.lines[HORN_LINE].level);
+    correspond();
     kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(HORN).at_start, AtStart::LEVEL);
-    EXPECT_EQ(next_keys(HORN).start_level.pattern, 0U);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(kept_->take_handed().size(), 1U);
+    EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 1U);
+    EXPECT_FALSE(lines_.lines[HORN_LINE].level);
 }
 
 // The limit passed while the scan still had the lines: what it did not get
@@ -241,19 +342,6 @@ TEST_F(KeptLinesTest, ALimitPassedBeforeTheHoldWritesNothingTwice) {
 
 // A configuration that no longer has an output after all: it ends before
 // its line is released, the others are not written.
-TEST_F(KeptLinesTest, AnOutputGoneAfterAllEndsAtTheClose) {
-    hold();
-    next_.channels.at(0).devices.at(0).outputs.erase(
-        next_.channels.at(0).devices.at(0).outputs.begin());
-    kept_->hand_over(next_);
-    kept_->close();
-    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 1U);
-    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
-    EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 0U);
-    EXPECT_LT(lines_.last_safe_call, lines_.last_close_call);
-    EXPECT_EQ(lines_.calls_after_close, 0U);
-}
-
 // No configuration follows: each output takes its on_shutdown, then the
 // lines are released.
 TEST_F(KeptLinesTest, TheDestructorEndsEveryOutput) {
@@ -294,9 +382,6 @@ TEST_F(KeptLinesTest, AWriteOfUnknownResultLeavesNoLevel) {
     hold();
     lines_.unknown_writes = 2;
     kept_->limit_passed();
-    kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
-    EXPECT_EQ(next_keys(HORN).at_start, AtStart::HOLD);
     kept_->end();
     // The horn's on_shutdown is hold.
     EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-output-uncontrolled|",
@@ -304,21 +389,76 @@ TEST_F(KeptLinesTest, AWriteOfUnknownResultLeavesNoLevel) {
               1U);
 }
 
+// The same from a call that answers FAILED, as a `gpio` line's does (D-411).
+TEST_F(KeptLinesTest, AFailedWriteOfUnknownResultLeavesNoLevel) {
+    log();
+    hold();
+    lines_.unknown_writes = 2;
+    lines_.unknown_fails = true;
+    kept_->limit_passed();
+    kept_->end();
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-output-uncontrolled|",
+                                    "OUTPUT=horn_cmd", "LEVEL=unknown"}),
+              1U);
+}
+
+// A write call that fails before it touches the line, and sets no result, is
+// journalled failed (D-411).
+TEST_F(KeptLinesTest, AFailedCallWithNoResultIsNotApplied) {
+    log();
+    hold();
+    lines_.failing_safe = 1;
+    kept_->limit_passed();
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"OUTPUT=lamp_cmd", "TO=failed"}), 1U);
+    EXPECT_EQ(count_with(lines, {"OUTPUT=lamp_cmd", "TO=applied"}), 0U);
+}
+
 // The device goes away while its lines are held (D-351): the first write
 // finds it, nothing more is sent to it but the close, and each line is
-// opened again as it is then found.
+// opened again as a reopen requests it: at its safe value (both have one,
+// off), never at the level written last.
 TEST_F(KeptLinesTest, AChannelGoneWhileHeldIsNotWrittenAgain) {
     hold();
     const std::uint32_t calls = lines_.calls;
     lines_.gone.store(true);
     kept_->limit_passed();
     EXPECT_EQ(lines_.calls, calls + 1);
+    correspond();
     kept_->hand_over(next_);
-    EXPECT_EQ(next_keys(LAMP).at_start, AtStart::HOLD);
-    EXPECT_EQ(next_keys(HORN).at_start, AtStart::HOLD);
+    // Not handed (D-404): its channel's opens are reopens, so that the
+    // scan's take-over is a reopen's (the SCADA review of PR 596): named
+    // once; each line at its safe value, by the reopen's own rule.
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    EXPECT_EQ(kept_->reopens().front(), 0U);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_TRUE(kept_->take_handed().empty());
     kept_->close();
     EXPECT_EQ(lines_.closes, 1U);
     EXPECT_EQ(lines_.calls_after_close, 0U);
+}
+
+// A channel held gone (D-406: a GONE the scan never took, at the join): no
+// call is made on it but its close, its opens are reopens, and an output
+// left with nothing in control of it reports its level unknown, not the
+// one written before the device went away.
+TEST_F(KeptLinesTest, AChannelHeldGoneIsOnlyClosedAndItsLevelIsUnknown) {
+    log();
+    hold(HIGH, true, true);
+    const std::uint32_t calls = lines_.calls;
+    kept_->limit_passed();
+    EXPECT_EQ(lines_.calls, calls);
+    kept_->end();
+    // The lamp's on_shutdown is safe: not written to a gone line.
+    EXPECT_EQ(lines_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(lines_.calls_after_close, 0U);
+    EXPECT_EQ(count_with(logged(), {"MESSAGE_ID=io-output-uncontrolled|",
+                                    "OUTPUT=horn_cmd", "LEVEL=unknown"}),
+              1U);
 }
 
 // A channel that was not open has no line to hold.
@@ -334,4 +474,108 @@ TEST_F(KeptLinesTest, AChannelNeverOpenIsNotHeld) {
 }
 
 }  // namespace
+// `seeded` is the safe value G6 wrote, as the line holds it.
+void expect_safe_seed(const KeptLines::SeedAt& seeded, const TestLines& lines) {
+    EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::SAFE);
+    EXPECT_TRUE(seeded.seed.written.has_value());
+    const std::uint32_t line =
+        seeded.place.output == LAMP.output ? LAMP_LINE : HORN_LINE;
+    EXPECT_EQ(seeded.seed.written.value_or(RawValue{}).pattern,
+              lines.lines.at(line).level ? 1U : 0U);
+}
+
+// The C++ review of PR 663 (M7): G6 wrote each output's safe value while
+// the lines were held; the hand-over seeds it as that safe value, shown as
+// an OK write, its level last written being that value.
+TEST_F(KeptLinesTest, ALimitWriteIsSeededAsTheSafeValue) {
+    hold();
+    kept_->limit_passed();
+    correspond();
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    const std::vector<KeptLines::SeedAt> seeds = kept_->take_seeds();
+    ASSERT_EQ(seeds.size(), 2U);
+    for (const KeptLines::SeedAt& seeded : seeds) {
+        expect_safe_seed(seeded, lines_);
+    }
+    for (KeptLines::Handed& handed : kept_->take_handed()) {
+        hal_.close_channel(next_.channels.at(handed.index), *handed.state);
+    }
+}
+
+// M9: that write's result was not known: no level is known, so the target
+// is shown BAD with NOT_INIT, never the old value.
+TEST_F(KeptLinesTest, AnUnknownLimitWriteIsSeededAsNotKnown) {
+    hold();
+    lines_.unknown_writes = 2;
+    kept_->limit_passed();
+    correspond();
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    const std::vector<KeptLines::SeedAt> seeds = kept_->take_seeds();
+    ASSERT_EQ(seeds.size(), 2U);
+    for (const KeptLines::SeedAt& seeded : seeds) {
+        EXPECT_EQ(seeded.seed.shown, detail::OutputSeed::Shown::NOT_KNOWN);
+        EXPECT_FALSE(seeded.seed.written.has_value());
+    }
+    for (KeptLines::Handed& handed : kept_->take_handed()) {
+        hal_.close_channel(next_.channels.at(handed.index), *handed.state);
+    }
+}
+
+// The C++ review of PR 663: a backend that does not reconfigure yet (`iio`)
+// is no defect: no `reconfigure_channel`, the state
+// closed once and the channel opened as a reopen, logged at NOTICE, not
+// counted as a failed hand-over.
+TEST_F(KeptLinesTest, ABackendThatDoesNotReconfigureIsReopenedQuietly) {
+    log();
+    hold();
+    correspond();
+    lines_.not_reconfiguring = true;
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-reopened|"}), 1U);
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-handover-failed|"}),
+              0U);
+}
+
+// A channel that keeps its name and changes its backend, each of the two
+// one that reconfigures its own channels: asked of the pair, `reconfigures`
+// is false, and the channel is reopened quietly too, not a counted fallback
+// (the C++ review of PR 663; the lead's ruling on 107-g3c-2).
+TEST_F(KeptLinesTest, ABackendChangedUnderTheSameNameIsReopenedQuietly) {
+    lines_.other_backend = &next_.channels.at(0);
+    // Each version alone would answer true.
+    ASSERT_TRUE(hal_.reconfigures(next_.channels.at(0), next_.channels.at(0)));
+    const CompiledChannel before;
+    ASSERT_TRUE(hal_.reconfigures(before, before));
+    log();
+    hold();
+    correspond();
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-reopened|"}), 1U);
+    EXPECT_EQ(count_with(lines, {"MESSAGE_ID=io-channel-handover-failed|"}),
+              0U);
+}
+
 }  // namespace scada::driver

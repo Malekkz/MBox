@@ -1,0 +1,4 @@
+alarms:
+  - { name: site.fast, type: expression, expr: "rate(site.flow, T#500ms) > 1", priority: high, area: site }
+  - { name: site.ok, type: expression, expr: "moving_avg(site.flow, T#1d) > 1", priority: high, area: site }
+  - { tag: site.flow, type: high, limit: 4, priority: high, area: site, suppress_when: "totalise(site.flow, T#2d) > 1" }

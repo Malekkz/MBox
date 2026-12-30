@@ -66,8 +66,6 @@ constexpr std::string_view GPIO_NOT_RUN =
 constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
     "outputs on a helper thread (scan: helper) are not served in this build "
     "yet (#107)";
-constexpr std::string_view IIO_NOT_RUN =
-    "the iio backend is not in this build yet (#107)";
 
 // The keys each profile type takes besides `type` (B.3), and which of them
 // it requires.
@@ -446,6 +444,12 @@ Scan scan_of(Describer& describer, NodeId map, const std::string& name) {
     return Scan::AUTO;
 }
 
+// A chip label or line name the kernel's field cannot hold: counted in
+// bytes, as the `gpio` backend counts them at open (D-345, D-387).
+bool too_long_for_gpio(std::string_view name) {
+    return name.size() >= GPIO_NAME_BYTES;
+}
+
 // `gpiochipN` or `/dev/...`: a chip named by its number or a path, not by
 // its label; either can change between boots (B.1; CF-666).
 bool not_a_label(std::string_view chip) {
@@ -491,6 +495,13 @@ void describe_channel(Describer& describer, NodeId item,
             "channel " + channel.name + ": chip " + binding->chip +
                 ": name the chip by its label, not by number or path");
     }
+    if (*backend == Backend::GPIO && too_long_for_gpio(binding->chip)) {
+        describer.refuse(
+            CF_NAME_TOO_LONG, describer.child(*map, "chip").value_or(*map),
+            "channel " + channel.name + ": chip " +
+                conf::quote_text(binding->chip) + " is longer than " +
+                std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
+    }
     binding->device =
         backend_text(describer, *map, "device", *backend == Backend::IIO);
     binding->scan = scan_of(describer, *map, channel.name);
@@ -499,9 +510,6 @@ void describe_channel(Describer& describer, NodeId item,
                        "channel " + channel.name +
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
-    } else if (*backend == Backend::IIO && channel.enabled &&
-               channel.not_run.empty()) {
-        channel.not_run = std::string(IIO_NOT_RUN);
     }
 #if !SCADA_IO_GPIO_V2
     if (*backend == Backend::GPIO && channel.enabled &&
@@ -647,9 +655,72 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
-// One point's address (B.2, B.3).
+// `filter` and `clamp` of an analog input: compiled, and applied by neither
+// backend's decode yet, so a tree that sets one would run without it.
+// Refused (CF-670, D-405) rather than accepted and ignored; `filter: 0ms`,
+// the default, changes nothing and stays accepted. A bad value is CF-641
+// alone (`read_analog`), so it gets no second code here.
+void refuse_not_applied(Describer& describer, NodeId address,
+                        const PointBinding& point, std::string_view name) {
+    if (point.digital) {
+        return;
+    }
+    if (const std::optional<NodeId> filter = describer.child(address, "filter");
+        filter && point.filter_ns != 0) {
+        describer.refuse(CF_NOT_APPLIED, *filter,
+                         "point " + std::string(name) +
+                             ": filter is not applied in this version");
+    }
+    if (const std::optional<NodeId> clamp = describer.child(address, "clamp");
+        clamp && point.clamp_min.has_value()) {
+        describer.refuse(CF_NOT_APPLIED, *clamp,
+                         "point " + std::string(name) +
+                             ": clamp is not applied in this version");
+    }
+}
+
+// `invert: true` at `node` (a point, or one of its `bits`): CF-672 at the
+// key, with `name` in the message.
+void refuse_inverted(Describer& describer, NodeId node, std::string_view name) {
+    const std::optional<NodeId> invert = describer.child(node, "invert");
+    if (!invert) {
+        return;
+    }
+    const Result<bool> read = conf::to_bool(describer.document(), *invert);
+    if (read.ok() && read.value()) {
+        describer.refuse(CF_INVERT_ON_IO_LINE, *invert,
+                         std::string(name) +
+                             ": invert is not used on scada-io lines; use "
+                             "active_low");
+    }
+}
+
+// `invert: true` on a scada-io point, input or output, or on one of its
+// `bits` (CF-672, #664): the framework compiles both for every protocol
+// (CS 4.7, 5.4), but a local line's inversion is `active_low`. `invert:
+// false`, the default, changes nothing and is accepted; a value that is not
+// a bool is the framework's CF-641.
+void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+    refuse_inverted(describer, node, name);
+    const std::optional<NodeId> bits = describer.child(node, "bits");
+    if (!bits || describer.document().kind(*bits) != NodeKind::MAP) {
+        return;
+    }
+    for (const conf::Entry& bit : describer.document().entries(*bits)) {
+        if (describer.document().kind(bit.value) != NodeKind::MAP) {
+            continue;  // a bare name: no `invert`
+        }
+        const std::optional<NodeId> bit_name =
+            describer.child(bit.value, "name");
+        refuse_inverted(describer, bit.value,
+                        bit_name ? describer.scalar(*bit_name) : name);
+    }
+}
+
+// One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
-                    CompiledPoint& out) {
+                    std::string_view channel_name, CompiledPoint& out) {
+    refuse_invert(describer, node, out.name);
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
@@ -658,6 +729,15 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     auto binding = std::make_unique<PointBinding>();
     if (!read_place(describer, *address, backend, *binding)) {
         return;
+    }
+    refuse_not_applied(describer, *address, *binding, out.name);
+    if (backend == Backend::GPIO && too_long_for_gpio(binding->line_name)) {
+        describer.refuse(CF_NAME_TOO_LONG,
+                         describer.child(*address, "line").value_or(*address),
+                         "channel " + std::string(channel_name) + ": line " +
+                             conf::quote_text(binding->line_name) +
+                             " is longer than " +
+                             std::to_string(GPIO_NAME_BYTES - 1) + " bytes");
     }
     if (const std::optional<NodeId> at_start =
             describer.child(*address, "at_start");
@@ -888,10 +968,56 @@ void check_size(Describer& describer, NodeId root,
     }
 }
 
+// Stage 7's refusal of each output on a `gpio` or `iio` channel, or on a
+// simulator channel with `scan: helper`, at its target line (CF-671; D-305,
+// D-355): no build serves those outputs yet, so such a tree is not
+// committed. A run-time compile does not refuse it: a tree
+// active before an upgrade runs with that channel not run. Only an output
+// whose target is a digital output line, which `describe_outputs` let
+// stand: any other target is refused there already, once.
+void refuse_unserved_outputs(Describer& describer, const std::string& channel,
+                             const ChannelBinding& binding,
+                             std::span<const NodeId> point_nodes,
+                             const CompiledDevice& device) {
+    // Why this build serves no output of the channel, or empty if it does.
+    std::string why;
+    if (binding.backend == Backend::GPIO) {
+        why = "a gpio channel serves no outputs yet";
+    } else if (binding.backend == Backend::IIO) {
+        why = "an iio channel serves no outputs yet";
+    } else if (binding.scan == Scan::HELPER) {
+        why =
+            "outputs on a helper channel are not served by this build "
+            "(D-355)";
+    }
+    if (why.empty()) {
+        return;
+    }
+    for (const CompiledOutput& output : device.outputs) {
+        if (output.point >= point_nodes.size() ||
+            output.point >= device.points.size()) {
+            continue;
+        }
+        const PointBinding* line = point_binding(device.points[output.point]);
+        if (line == nullptr || !line->digital ||
+            line->direction != Direction::OUTPUT) {
+            continue;
+        }
+        std::string message = "channel ";
+        message.append(channel)
+            .append(": output ")
+            .append(output.name)
+            .append(": ")
+            .append(why);
+        describer.refuse(CF_OUTPUT_NOT_SERVED, point_nodes[output.point],
+                         std::move(message));
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
-                driver::ConfigErrors& errors) {
+                driver::ConfigErrors& errors, bool checking) {
     Describer describer(*config.document, config.tree, errors);
     LineUse lines;
     std::size_t channel_index = 0;
@@ -919,11 +1045,15 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                  index < points.size() && index < device.points.size();
                  ++index) {
                 describe_point(describer, points[index], binding->backend,
-                               device.points[index]);
+                               channel.name, device.points[index]);
                 lines.claim(describer, *binding, channel_index, points[index],
                             device.points[index]);
             }
             describe_outputs(describer, points, device);
+            if (checking) {
+                refuse_unserved_outputs(describer, channel.name, *binding,
+                                        points, device);
+            }
         }
         refuse_gpio_outputs(channel);
         refuse_helper_outputs(channel);

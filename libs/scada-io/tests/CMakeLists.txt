@@ -1,3 +1,15 @@
+# The conformance index (conformance.md) against DI 15 and the sources, by
+# the framework's checker (D-231; #107, acceptance box 1).
+add_test(NAME scada-io-conformance-index
+  COMMAND ${CMAKE_COMMAND}
+    "-DCONTRACT=${PROJECT_SOURCE_DIR}/docs/contracts/driver-interface.md"
+    "-DINDEX=${CMAKE_CURRENT_SOURCE_DIR}/../conformance.md"
+    "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DINDEX_NAME=scada-io"
+    -P "${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/conformance_index_check.cmake")
+set_tests_properties(scada-io-conformance-index PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-io-unit-test KIND unit
   SOURCES
     check_mode_test.cpp
@@ -5,6 +17,8 @@ scada_add_test(scada-io-unit-test KIND unit
     debounce_test.cpp
     describe_test.cpp
     hal_test.cpp
+    handover_test.cpp
+    iio_backend_test.cpp
     process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
@@ -16,7 +30,8 @@ scada_add_test(scada-io-unit-test KIND unit
   DEPENDS scada::io scada::driver scada::conf scada::test-support)
 # The `gpio` backend's tests, where it is built (D-345).
 if(scada_io_gpio_built)
-  target_sources(scada-io-unit-test PRIVATE gpio_backend_test.cpp)
+  target_sources(scada-io-unit-test PRIVATE
+    gpio_backend_test.cpp gpio_handover_test.cpp gpio_output_test.cpp)
 endif()
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
 # expanded file; `src/` holds the simulator's test hook (simulator.h).
@@ -53,6 +68,19 @@ if(scada_io_gpio_built AND NOT SCADA_SANITIZER)
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
     ${CMAKE_CURRENT_SOURCE_DIR}/../src)
   target_link_options(scada-io-gpio-alloc-test PRIVATE
+    "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
+endif()
+
+# The `iio` backend's read allocates nothing (conformance test 3 for an
+# `iio` channel; #107 slice 107-h1, D-403), counted as for `gpio` above.
+if(NOT SCADA_SANITIZER)
+  scada_add_test(scada-io-iio-alloc-test KIND unit
+    SOURCES iio_alloc_test.cpp
+    DEPENDS scada::io scada::driver scada::conf scada::test-support)
+  target_include_directories(scada-io-iio-alloc-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_options(scada-io-iio-alloc-test PRIVATE
     "LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap")
 endif()
 

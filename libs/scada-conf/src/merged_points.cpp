@@ -554,6 +554,9 @@ private:
     void check_point(NodeId point) {
         check_completeness(point);
         check_enumeration(point);
+        if (!check_code_value_type(point)) {
+            return;
+        }
         const std::optional<NodeId> address = child_map(point, "address");
         std::string raw;
         std::string value_type = text_of(point, "value_type");
@@ -713,6 +716,28 @@ private:
         return modbus_raw_type(*document_, address);
     }
 
+    // CF-504 (4.7, 5.4; #136 c21.2, D-393): an enumeration and a double
+    // point are INT64 tags of the device's code, so a written `value_type`
+    // is `int64`. The driver's compile refuses another too (CF-641, the
+    // backstop). False if refused.
+    bool check_code_value_type(NodeId point) {
+        const std::optional<NodeId> given = child(point, "value_type");
+        if (!given || !is_code(point)) {
+            return true;
+        }
+        const std::string type = text_of(point, "value_type");
+        if (type == "int64") {
+            return true;
+        }
+        const std::string_view what = child(point, "enum").has_value()
+                                          ? "an enumeration"
+                                          : "a double point";
+        error(CF_VALUE_TYPE, *given,
+              quoted_tag() + ": value_type " + type + " cannot hold " +
+                  std::string(what) + "; use int64");
+        return false;
+    }
+
     [[nodiscard]] bool is_code(NodeId point) const {
         return child(point, "enum").has_value() ||
                text_of(point, "kind") == "double_point";
@@ -762,8 +787,10 @@ private:
     //   does;
     // - `int64` does not hold `uint64`, nor `uint64` a signed raw type,
     //   without a scaling (`check_scaling_range`).
-    // Other pairs (`epoch`, `datetime`, `mod10k`; `float64` on a 64-bit
-    // integer) are not refused here; they are on #136. False after a CF-504.
+    // - a device time (`epoch`, `datetime`) is held by `int64` only (D-396).
+    // `mod10k` is held as any integer its range fits (`check_scaling_range`),
+    // and `float64` on a 64-bit integer is accepted, exact to 2^53 (4.7;
+    // D-396). False after a CF-504.
     // validate_point_rules in libscada-driver refuses the string and bool
     // pairs and a counter on a floating raw too, for every protocol; the two
     // must change together (#169).
@@ -783,6 +810,11 @@ private:
             return refuse();
         }
         if (type == "bool" && raw != "bool") {
+            return refuse();
+        }
+        // A device time is an INT64 tag of nanoseconds (A.2; #136 c21.9 P5,
+        // D-396): the processing writes it into no other type.
+        if ((raw == "epoch" || raw == "datetime") && type != "int64") {
             return refuse();
         }
         const bool floating = raw == "float32" || raw == "float64";

@@ -23,6 +23,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/transport.h"
 #include "scada/tag/scada_tag.h"
@@ -60,6 +61,7 @@ namespace scada::driver::detail {
 namespace {
 
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_US = 1'000;
 
 // The thread's stack (13.1): 256 KiB, the build setting the protocol
 // workers and the scan worker share; the sanitizer builds give it more.
@@ -274,6 +276,47 @@ Demotions ScanThread::demotions(std::size_t index,
     return engine == nullptr ? Demotions{} : engine->demotions(index, device);
 }
 
+std::optional<SampleKindFault> ScanThread::sample_kind(
+    std::size_t index, std::size_t device) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? std::nullopt
+                             : engine->sample_kind(index, device);
+}
+
+std::size_t ScanThread::output_count(std::size_t index) const noexcept {
+    if (index >= channels_.size()) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        count += device.outputs.size();
+    }
+    return count;
+}
+
+std::string_view ScanThread::output_name(std::size_t index,
+                                         std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return {};
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        if (output < first + device.outputs.size()) {
+            return device.outputs[output - first].name;
+        }
+        first += device.outputs.size();
+    }
+    return {};
+}
+
+std::uint64_t ScanThread::uncertain_reopens(std::size_t index,
+                                            std::size_t output) const noexcept {
+    const ScanEngine* const engine =
+        engine_ready_.load(std::memory_order_acquire);
+    return engine == nullptr ? 0 : engine->uncertain_reopens(index, output);
+}
+
 std::string_view ScanThread::channel_name(std::size_t index) const noexcept {
     return index < channels_.size() ? std::string_view(channels_[index].name)
                                     : std::string_view();
@@ -366,6 +409,7 @@ Status ScanThread::build() noexcept {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the scan"};
     }
     worker_holder_->set_log(log_);
+    worker_holder_->assume_realtime_for_tests(assume_realtime_);
     worker_holder_->set_cycle_hook(&ScanThread::after_cycle, this);
     engine_ready_.store(engine_.get(), std::memory_order_release);
     return {};
@@ -483,8 +527,10 @@ void ScanThread::run() noexcept {
 std::unique_ptr<ChannelThread> ScanRunner::make_writer(
     scada_ctx* ctx, std::optional<std::uint16_t> owner, Clock& clock,
     TagWriteFn write) const {
-    return std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
-                                        period_ns_, wake_);
+    auto made = std::make_unique<ScanThread>(ctx, owner, clock, write, *hal_,
+                                             period_ns_, wake_);
+    made->assume_realtime_for_tests(assume_realtime_);
+    return made;
 }
 
 Status ScanRunner::assign(ChannelThread& thread,
@@ -509,13 +555,31 @@ Status ScanRunner::assign(ChannelThread& thread,
             }
         }
         demotions_.emplace(keys_.size());
+        kinds_logged_.assign(keys_.size(), false);
         stalls_.emplace(channels.size());
+        slow_.emplace(channels.size());
+        slow_records_.reserve(2 * channels.size());
+        slow_logged_cycles_.assign(channels.size(), 0);
         helpers_.clear();
         helpers_.resize(channels.size());
         // A look gives at most a record and a summary of each kind per
         // device.
         records_.reserve(4 * keys_.size());
         stall_records_.reserve(2 * channels.size());
+        output_keys_.clear();
+        for (std::size_t index = 0; index < channels.size(); ++index) {
+            std::size_t outputs = 0;
+            for (const CompiledDevice& device : channels[index].devices) {
+                outputs += device.outputs.size();
+            }
+            for (std::size_t output = 0; output < outputs; ++output) {
+                output_keys_.emplace_back(index, output);
+            }
+        }
+        uncertain_seen_.assign(output_keys_.size(), 0);
+        uncertain_limit_.emplace(1, output_keys_.size());
+        // A record and a summary per output at most.
+        uncertain_records_.reserve(2 * output_keys_.size());
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -553,6 +617,9 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     }
     log_demotions(now);
     log_stalls(now);
+    log_slow_calls(now);
+    log_sample_kinds();
+    log_uncertain(now);
     drain_journal();
     return next;
 }
@@ -565,7 +632,7 @@ void ScanRunner::feed_refusal(int code,
     }
 }
 
-void ScanRunner::drain_journal() noexcept {
+void ScanRunner::drain_journal(bool last) noexcept {
     ScanEngine* const engine = scan_ == nullptr ? nullptr : scan_->engine();
     if (engine == nullptr || engine->fail_safe_rows() == 0) {
         return;
@@ -579,7 +646,7 @@ void ScanRunner::drain_journal() noexcept {
         journal_ = std::move(made).value();
         journal_->set_log(log_);
     }
-    (void)journal_->drain(*engine);
+    (void)(last ? journal_->drain_last(*engine) : journal_->drain(*engine));
 }
 
 DemotionLog::DemotionLog(std::size_t devices)
@@ -643,6 +710,39 @@ void ScanRunner::log_demotions(std::int64_t now) noexcept {
         if (!log_record(record)) {
             demotions_->give_back(record);
         }
+    }
+}
+
+void ScanRunner::log_sample_kinds() noexcept {
+    if (scan_ == nullptr || log_ == nullptr || clock_ == nullptr) {
+        return;
+    }
+    for (std::size_t key = 0; key < keys_.size(); ++key) {
+        if (kinds_logged_[key]) {
+            continue;
+        }
+        const auto [index, device] = keys_[key];
+        const std::optional<SampleKindFault> fault =
+            scan_->sample_kind(index, device);
+        if (!fault.has_value() || index >= channels_.size() ||
+            device >= channels_[index].devices.size()) {
+            continue;
+        }
+        const auto& points = channels_[index].devices[device].points;
+        if (fault->point >= points.size()) {
+            continue;
+        }
+        const CompiledPoint& point = points[fault->point];
+        // A full queue refuses it: tried again at the next poll.
+        kinds_logged_[key] = log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a sample of another kind than the point's raw type was refused",
+            {{"MESSAGE_ID", "io-sample-kind"},
+             {"CHANNEL", scan_->channel_name(index)},
+             {"DEVICE", scan_->device_name(index, device)},
+             {"POINT", point.name},
+             {"KIND", raw_kind_name(fault->kind)},
+             {"RAW_TYPE", raw_kind_name(point.rules.raw_kind)}});
     }
 }
 
@@ -720,6 +820,67 @@ void ScanRunner::log_stalls(std::int64_t now) noexcept {
     }
 }
 
+void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !slow_.has_value()) {
+        return;
+    }
+    // Within the room reserved at the assign: no allocation.
+    slow_records_.clear();
+    try {
+        // The scan thread's slow calls only, armed or not (D-410): a
+        // helper's are not the scan thread's.
+        for (std::size_t index = 0; index < slow_logged_cycles_.size();
+             ++index) {
+            slow_->look(index, scan_->counts(index).scan_slow_calls, now,
+                        slow_records_);
+        }
+    } catch (const std::bad_alloc&) {
+        return;  // not reached: the room was reserved (above)
+    }
+    for (const StallLog::Record& record : slow_records_) {
+        if (!log_slow_call(record)) {
+            slow_->give_back(record);
+        }
+    }
+}
+
+bool ScanRunner::log_slow_call(const StallLog::Record& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr ||
+        record.channel >= slow_logged_cycles_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const std::uint64_t cycles = scan_->counts(record.channel).cycles;
+    ScanEngine* const engine = scan_->engine();
+    // The slowest since the channel's last record, kept again if this one
+    // is not logged.
+    const std::int64_t slowest =
+        engine != nullptr ? engine->take_slow_max_ns(record.channel) : 0;
+    bool pushed = false;
+    try {
+        const std::string count = std::to_string(record.episodes);
+        const std::string window =
+            std::to_string(cycles - slow_logged_cycles_[record.channel]);
+        const std::string max_us = std::to_string(slowest / NS_PER_US);
+        pushed = log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a local channel's HAL calls on the scan thread took longer than "
+            "1 ms: counted, not moved to a helper",
+            {{"MESSAGE_ID", "io-slow-calls"},
+             {"CHANNEL", scan_->channel_name(record.channel)},
+             {"SLOW_CALLS", count},
+             {"CYCLES", window},
+             {"MAX_US", max_us}});
+    } catch (const std::bad_alloc&) {
+        pushed = false;
+    }
+    if (pushed) {
+        slow_logged_cycles_[record.channel] = cycles;
+    } else if (engine != nullptr) {
+        engine->keep_slow_max_ns(record.channel, slowest);
+    }
+    return pushed;
+}
+
 bool ScanRunner::log_stall(const StallLog::Record& record) noexcept {
     if (log_ == nullptr || clock_ == nullptr || opener_ == nullptr ||
         record.channel >= channels_.size()) {
@@ -737,6 +898,77 @@ bool ScanRunner::log_stall(const StallLog::Record& record) noexcept {
                            {"CHANNEL", scan_->channel_name(record.channel)},
                            {"CALL_BOUND_NS", bound},
                            {"EPISODES", count}});
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+void ScanRunner::log_uncertain(std::int64_t now) noexcept {
+    if (scan_ == nullptr || !uncertain_limit_.has_value()) {
+        return;
+    }
+    // Within the room reserved at the assign: no allocation.
+    uncertain_records_.clear();
+    for (std::size_t key = 0; key < output_keys_.size(); ++key) {
+        const auto [index, output] = output_keys_[key];
+        const std::uint64_t reopens = scan_->uncertain_reopens(index, output);
+        const std::uint64_t added = reopens - uncertain_seen_[key];
+        uncertain_seen_[key] = reopens;
+        if (added > 0 && uncertain_limit_->admit(0, key, now, added)) {
+            uncertain_records_.push_back(
+                Uncertain{.key = key, .episodes = added});
+        }
+    }
+    LogSummary summary{};
+    while (uncertain_limit_->next_due(now, summary)) {
+        uncertain_records_.push_back(
+            Uncertain{.key = summary.key, .episodes = summary.count});
+    }
+    for (const Uncertain& record : uncertain_records_) {
+        if (!log_uncertain_record(record)) {
+            uncertain_limit_->give_back(0, record.key, record.episodes);
+        }
+    }
+}
+
+namespace {
+
+// LEVEL of `io-output-level-uncertain` (11.3; D-411): the line's level as a
+// write sets it, not the tag's value.
+std::string_view level_word(LineLevel level) noexcept {
+    switch (level) {
+        case LineLevel::LOW:
+            return "low";
+        case LineLevel::HIGH:
+            return "high";
+        case LineLevel::NOT_KNOWN:
+            break;
+    }
+    return "unknown";
+}
+
+}  // namespace
+
+bool ScanRunner::log_uncertain_record(const Uncertain& record) noexcept {
+    if (log_ == nullptr || clock_ == nullptr ||
+        record.key >= output_keys_.size()) {
+        return true;  // nowhere to log it: dropped, as any record is
+    }
+    const auto [index, output] = output_keys_[record.key];
+    try {
+        const std::string count = std::to_string(record.episodes);
+        return log_->push(
+            LogLevel::WARNING, clock_->realtime_ns(),
+            "a local output's channel was opened again with the output as "
+            "it was: its level is not one this process set, until its next "
+            "write",
+            {{"MESSAGE_ID", "io-output-level-uncertain"},
+             {"CHANNEL", scan_->channel_name(index)},
+             {"OUTPUT", scan_->output_name(index, output)},
+             {"LEVEL", level_word(opener_ != nullptr
+                                      ? opener_->found_level(index, output)
+                                      : LineLevel::NOT_KNOWN)},
+             {"EPISODES", count}});
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -788,6 +1020,14 @@ void ScanRunner::generation_limit() noexcept {
     }
 }
 
+void ScanRunner::seed(const OutputAt& place, const OutputSeed& seed) noexcept {
+    // In the channel's slot, not the engine: the scan thread may not have
+    // built its engine yet (D-404's hazard 5).
+    if (opener_) {
+        opener_->seed(place, seed);
+    }
+}
+
 void ScanRunner::keep(KeptLines& kept) noexcept {
     // No helper has a state any more that is held from here on (D-359).
     if (!join_helpers()) {
@@ -804,13 +1044,25 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
             if (!kept.plans(index)) {
                 continue;
             }
+            if (opener_->slot(index).status() == OpenStatus::GONE) {
+                // Given back and not taken back yet: the opener closes it,
+                // and the next configuration reopens it (D-351, D-406).
+                kept.hold(index, nullptr, true);
+                continue;
+            }
+            // A GONE answered after the scan's last cycle (D-406): before
+            // the state is held as live, its helper's result is taken.
+            const bool gone = untaken_gone(index);
             std::unique_ptr<HalChannelState> state = opener_->take_state(index);
             if (state != nullptr) {  // open: there is a line to hold
-                kept.hold(index, std::move(state));
+                kept.hold(index, std::move(state), gone);
             }
         }
         kept.written([engine](const OutputAt& place) {
             return engine->last_written(place);
+        });
+        kept.seeds([engine](const OutputAt& place) {
+            return engine->output_seed(place);
         });
     }
     kept.drop_not_held();
@@ -827,11 +1079,12 @@ std::size_t ScanRunner::close_all() noexcept {
         // Every row's end, then the journal, then the lines (13.5). The rows
         // still PENDING are journalled NOT_APPLIED there, a stuck helper's
         // included.
-        drain_journal();
+        drain_journal(true);
         return ending_
             ->finish([this](const FailSafeRecord& record) {
                 if (journal_ != nullptr && scan_ != nullptr &&
                     scan_->engine() != nullptr) {
+                    journal_->wait_for_room();
                     journal_->record(*scan_->engine(), record);
                 }
             })
@@ -848,8 +1101,24 @@ std::size_t ScanRunner::close_all() noexcept {
     }
     // The journal before the lines are released (the owner's ruling on
     // #528). It is best-effort and holds nothing back (8.13.5).
-    drain_journal();
+    drain_journal(true);
     return opener_->close_all();
+}
+
+bool ScanRunner::untaken_gone(std::size_t index) noexcept {
+    const ChannelSlot& slot = opener_->slot(index);
+    if (slot.status() != OpenStatus::OPEN || !slot.on_helper()) {
+        return false;
+    }
+    // The scan and the helper are joined: the mailbox is this thread's.
+    const HelperResult* const result = opener_->mailbox(index).take();
+    if (result == nullptr) {
+        return false;
+    }
+    const auto gone = [](const HelperCall& call) {
+        return call.made && call.status == HalStatus::GONE;
+    };
+    return gone(result->safe) || gone(result->write) || gone(result->read);
 }
 
 bool ScanRunner::give_to_helper(std::size_t index,
