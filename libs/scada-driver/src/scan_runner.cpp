@@ -2,6 +2,8 @@
 
 #include "scan_runner.h"
 
+#include "scada/driver/realtime_thread.h"
+
 #include "channel_end.h"
 #include "channel_opener.h"
 #include "channel_thread.h"
@@ -591,6 +593,11 @@ void ScanThread::serve() noexcept {
             phase_.store(Phase::DONE, std::memory_order_release);
             return;
         }
+        // The rebuild allocates under the normal scheduler, so that a large
+        // configuration starves neither the main nor the command thread;
+        // the new worker asks for SCHED_FIFO again, as at the start (C++
+        // (g)). Refused: the rebuild goes on, only less politely.
+        (void)leave_realtime();
         rebuild_.store(Rebuild::PAUSED, std::memory_order_release);
         if (!await_rebuild()) {
             // A stop while paused ends as a stop while running: the old

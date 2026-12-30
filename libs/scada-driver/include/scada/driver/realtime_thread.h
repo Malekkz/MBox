@@ -22,6 +22,12 @@ struct RealtimeOutcome {
 // on.
 [[nodiscard]] RealtimeOutcome try_realtime(int priority) noexcept;
 
+// Puts the calling thread back under the normal scheduler (SCHED_OTHER),
+// for work that allocates and must not starve the other threads: a scan
+// thread's rebuild in place (d2d-1; D-404), before its new worker asks for
+// SCHED_FIFO again. Returns 0, or the error of `pthread_setschedparam`.
+[[nodiscard]] int leave_realtime() noexcept;
+
 // Locks the process's memory, present and future, each page once it is
 // first touched (`mlockall` with MCL_CURRENT, MCL_FUTURE and MCL_ONFAULT;
 // D-312); 0, or the errno of the refusal (ENOMEM above RLIMIT_MEMLOCK,

@@ -22,6 +22,7 @@
 #include "test_hal.h"
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <chrono>
 #include <cstddef>
@@ -307,6 +308,50 @@ TEST_F(ScanThreadRebuild, ARebuildWritesNoNotInitAndCarriesEveryKeptPoint) {
     EXPECT_EQ(seen.link, old->link);
     EXPECT_EQ(seen.connects, old_connects);
     EXPECT_EQ(seen.requests, old_requests);
+}
+
+// The scan thread's policy, read on it during the rebuild.
+void policy_now(void* context) {
+    *static_cast<int*>(context) = ::sched_getscheduler(0);
+}
+
+// C++ (g), test 7: the rebuild runs under the normal scheduler, whatever
+// the old worker had (SCHED_FIFO here, where it can be had); the new
+// worker asks for SCHED_FIFO again, as at the start, and gets the same
+// outcome. Where SCHED_FIFO cannot be had, both read SCHED_OTHER and only
+// the outcomes are compared.
+TEST_F(ScanThreadRebuild, TheRebuildRunsUnderTheNormalScheduler) {
+    constexpr int PRIORITY = 1;
+    // A thread of its own, asking for SCHED_FIFO.
+    thread_->request_stop();
+    ASSERT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+    thread_ = std::make_unique<ScanThread>(nullptr, std::nullopt, clock_,
+                                           &scada_tag_write, hal_, PERIOD_NS);
+    ASSERT_TRUE(thread_->start().ok());
+    (void)first_opener_->close_all();
+    first_opener_ =
+        std::make_unique<ChannelOpener>(hal_, first_.config.channels, clock_);
+    thread_->assign(first_.config.channels, *first_opener_, PRIORITY, nullptr);
+    thread_->begin(one_channel_begin());
+    (void)first_opener_->poll(clock_.monotonic_ns());
+    bool first_applied = false;
+    ASSERT_TRUE(eventually([&] {
+        return ScanThread::realtime_decided(thread_.get(), first_applied);
+    }));
+    int during = -1;
+    thread_->set_rebuilt_hold(&policy_now, &during);
+    pause();
+    next_opener_ =
+        std::make_unique<ChannelOpener>(hal_, next_.config.channels, clock_);
+    ASSERT_TRUE(thread_->rebuild(next_.config.channels, *next_opener_, PRIORITY,
+                                 nullptr, one_channel_begin()));
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    EXPECT_EQ(during, SCHED_OTHER);
+    bool next_applied = !first_applied;
+    EXPECT_TRUE(eventually([&] {
+        return ScanThread::realtime_decided(thread_.get(), next_applied);
+    }));
+    EXPECT_EQ(next_applied, first_applied);
 }
 
 // Two channels of `tree()`'s device, c1 and c2: another channel count.
