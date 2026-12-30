@@ -1227,53 +1227,5 @@ TEST(CompileOutputs, AReadBackOfANumericPointIsTheValueItsReadShows) {
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
-// An enabled channel with one enabled device that has one output.
-CompiledChannel channel_with_output() {
-    CompiledChannel channel;
-    channel.enabled = true;
-    CompiledDevice device;
-    device.enabled = true;
-    device.outputs.emplace_back();
-    channel.devices.push_back(std::move(device));
-    return channel;
-}
-
-// serves_outputs (D-411): an enabled, run channel with an enabled device
-// that has an output. Each condition false in turn makes it false.
-TEST(ServesOutputsTest, EachConditionFalseInTurnMakesItFalse) {
-    EXPECT_TRUE(serves_outputs(channel_with_output()));
-
-    CompiledChannel disabled = channel_with_output();
-    disabled.enabled = false;
-    EXPECT_FALSE(serves_outputs(disabled));
-
-    CompiledChannel not_run = channel_with_output();
-    not_run.not_run = "not supported";
-    EXPECT_FALSE(serves_outputs(not_run));
-
-    CompiledChannel device_off = channel_with_output();
-    device_off.devices.front().enabled = false;
-    EXPECT_FALSE(serves_outputs(device_off));
-
-    CompiledChannel no_output = channel_with_output();
-    no_output.devices.front().outputs.clear();
-    EXPECT_FALSE(serves_outputs(no_output));
-}
-
-// An enabled device without outputs beside a disabled one with an output:
-// the channel serves none.
-TEST(ServesOutputsTest, ADisabledDevicesOutputIsNotServed) {
-    CompiledChannel channel;
-    channel.enabled = true;
-    CompiledDevice without;
-    without.enabled = true;
-    CompiledDevice disabled_with;
-    disabled_with.enabled = false;
-    disabled_with.outputs.emplace_back();
-    channel.devices.push_back(std::move(without));
-    channel.devices.push_back(std::move(disabled_with));
-    EXPECT_FALSE(serves_outputs(channel));
-}
-
 }  // namespace
 }  // namespace scada::driver

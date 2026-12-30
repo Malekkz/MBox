@@ -9,6 +9,7 @@
 #include "scada/test/temp_directory.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -84,6 +85,33 @@ private:
     TempDirectory item_;
     std::string device_name_;  // gpio-sim.N, once live
     std::vector<Bank> banks_;
+};
+
+// The kernel's own record of what is done to a line, through a chip opened
+// for it alone: each request, release and reconfiguration, by whomever.
+class LineWatch {
+public:
+    // `device`: a chip's character device, as `GpioSim::device` gives it.
+    LineWatch(const std::string& device, std::uint32_t offset);
+    ~LineWatch();
+    LineWatch(const LineWatch&) = delete;
+    LineWatch& operator=(const LineWatch&) = delete;
+    LineWatch(LineWatch&&) = delete;
+    LineWatch& operator=(LineWatch&&) = delete;
+
+    // False if the kernel refused the watch.
+    [[nodiscard]] bool watching() const { return watching_; }
+    // What was done, by the kernel's event type, in order, to the release
+    // numbered `releases`, or less when nothing more comes within 5 s. Since
+    // Linux 6.13 the kernel notes a change a little after it, in the order
+    // of the changes.
+    [[nodiscard]] std::vector<std::uint32_t> wait(int releases) const;
+    // Whether nothing was noted so far.
+    [[nodiscard]] bool nothing() const;
+
+private:
+    int chip_;
+    bool watching_ = false;
 };
 
 }  // namespace scada::test

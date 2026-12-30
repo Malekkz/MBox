@@ -2189,6 +2189,56 @@ TEST_F(IoProcess, AFileWithoutAPeriodAtAReloadLeavesTheScanRunning) {
     EXPECT_EQ(records_with(err, R"(CHANNEL="c1" STATE="open")"), 1U) << err;
 }
 
+// An analog input's `clamp` and `filter` (CS B.2; DI 5.1 step 4, D-412),
+// on the simulator's line 3: 150 is clamped to 100, UNCERTAIN with
+// OUT_OF_RANGE, and is the filter's first value; at 0 the tag is GOOD
+// again and falls through the values strictly between the bounds, which
+// no unfiltered sample takes, until it is below 50.
+constexpr std::string_view SIM_LEVEL =
+    "channels:\n"
+    "  - protocol: io\n"
+    "    file: drivers/io/c1.yaml\n"
+    "    channel: { name: c1, backend: simulator }\n"
+    "    devices:\n"
+    "      - name: d1\n"
+    "        points:\n"
+    "          - { name: level, value_type: float64, address: { channel: 3, "
+    "clamp: [0, 100], filter: 500ms } }\n";
+
+// A GOOD or UNCERTAIN float64 tag whose value `holds`, with OUT_OF_RANGE
+// set exactly when `clamped`.
+std::function<bool(const scada_value&)> level_so(
+    bool clamped, std::function<bool(double)> holds) {
+    return [clamped, holds = std::move(holds)](const scada_value& value) {
+        const bool flagged =
+            (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0;
+        const auto quality =
+            clamped ? SCADA_QUALITY_UNCERTAIN : SCADA_QUALITY_GOOD;
+        return value.quality == quality && flagged == clamped &&
+               holds(std::bit_cast<double>(value.value));
+    };
+}
+
+TEST_F(IoProcess, AnAnalogInputIsClampedThenFiltered) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "150"}));
+    ChannelTags level{.name = "c1", .tags = {}, .owner = "io.scan"};
+    level.typed_tags = {{"d1.level", "float64"}};
+    start_tagd({level});
+    add_active(1, ID_A, SIM_LEVEL, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    EXPECT_TRUE(reads_so(
+        "d1.level", level_so(true, [](double read) { return read == 100.0; })));
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads_so("d1.level", level_so(false, [](double read) {
+                             return read > 0.0 && read < 100.0;
+                         })));
+    EXPECT_TRUE(reads_so(
+        "d1.level", level_so(false, [](double read) { return read < 50.0; })));
+    EXPECT_TRUE(stops());
+}
+
 // j5. A digital input with `debounce` in scada-io, debounced in the decode
 // (the simulator has no kernel; D-350): a change set at t is never seen
 // before t + 1 s, also when a live re-time (50 ms to 20 ms) comes while it
@@ -3831,7 +3881,8 @@ protected:
 
     // The scan took the open over as a reopen (D-351): the lamp, opened at
     // its safe value, shows it as an OK write; the horn, requested as found,
-    // BAD with NOT_INIT and logged uncertain once. The rows of a new
+    // at the level found, high (D-411), and logged uncertain once with it.
+    // The rows of a new
     // generation have no condition, and the lamp has its one `reopen` record
     // all the same, since the open set its level (#640, D-399).
     void expect_taken_over_as_a_reopen() {
@@ -3839,7 +3890,8 @@ protected:
         ASSERT_TRUE(logs(driver(), REOPEN)) << driver().err();
         const std::string& err = driver().err();
         EXPECT_EQ(records_with(err, UNCERTAIN), 1U) << err;
-        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN})) << err;
+        EXPECT_TRUE(has_record(err, {UNCERTAIN, HORN, R"(LEVEL="high")"}))
+            << err;
         EXPECT_FALSE(has_record(err, {UNCERTAIN, LAMP})) << err;
         expect_one_reopen_record(err);
         expect_targets_after_a_reopen();
@@ -3854,11 +3906,13 @@ protected:
             << err;
     }
 
-    // The horn BAD with NOT_INIT, the lamp its safe value, not BAD.
+    // The horn at the level found, UNCERTAIN; the lamp its safe value, not
+    // BAD.
     void expect_targets_after_a_reopen() {
         EXPECT_TRUE(reads_so("d1.horn", [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_BAD &&
-                   (value.quality_flags & SCADA_FLAG_NOT_INIT) != 0;
+            return value.quality == SCADA_QUALITY_UNCERTAIN &&
+                   value.quality_flags == SCADA_FLAG_LOCAL_TIME &&
+                   value.value == 1;
         }));
         EXPECT_TRUE(reads_so("d1.lamp", [](const scada_value& value) {
             return value.quality != SCADA_QUALITY_BAD && value.value == 1;
@@ -6233,6 +6287,31 @@ TEST_F(IoIioDummy, TheInputsOfADummyDeviceReachTheirTags) {
         driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
                    R"(PLACEMENT="helper")", R"(WHY="iio")",
                    R"(CALL_BOUND_NS="1000000000")"}));
+    EXPECT_TRUE(stops());
+}
+
+// An analog input's clamp on the dummy (CS B.2; DI 5.1 step 4, D-412): an
+// upper bound 1 below the integer its `_raw` gives is the tag's value,
+// UNCERTAIN with OUT_OF_RANGE.
+TEST_F(IoIioDummy, AClampBelowTheDummysValueReadsTheBound) {
+    std::int64_t raw = 0;
+    const std::optional<std::string> text = dummy().raw("in_voltage0");
+    ASSERT_TRUE(text.has_value() && from_chars_whole(*text, raw))
+        << "the dummy gives no integer for in_voltage0_raw";
+    const std::int64_t high = raw - 1;
+    constexpr std::int64_t SPAN = 10;
+    ASSERT_TRUE(
+        start_io({"single"},
+                 "          - { name: single, value_type: float64, address: "
+                 "{ channel: in_voltage0, clamp: [" +
+                     std::to_string(high - SPAN) + ", " + std::to_string(high) +
+                     "] } }\n"));
+    const auto bound = static_cast<double>(high);
+    EXPECT_TRUE(reads_so("d1.single", [bound](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_UNCERTAIN &&
+               (value.quality_flags & SCADA_FLAG_OUT_OF_RANGE) != 0 &&
+               std::bit_cast<double>(value.value) == bound;
+    }));
     EXPECT_TRUE(stops());
 }
 

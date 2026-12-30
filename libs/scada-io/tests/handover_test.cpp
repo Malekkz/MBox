@@ -121,6 +121,24 @@ TEST(HandOverClassify, ActiveLowIsAlwaysReplace) {
     EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
 }
 
+// An analog input's `filter` or `clamp` changed: RECONFIGURE, its old
+// point named, never SAME, so that its filter state is not carried as if
+// nothing had changed (D-412's carry-over rule for 107-d2d).
+TEST(HandOverClassify, AFilterOrClampChangeIsNotSame) {
+    for (const char* level :
+         {"channel: level, filter: 2s", "channel: level, clamp: [0, 100]"}) {
+        SCOPED_TRACE(level);
+        Keys next;
+        next.level = level;
+        const std::array<LineChange, 3> out = classify({}, next);
+        EXPECT_TRUE(is(out[1], LineChangeKind::RECONFIGURE, 1));
+        EXPECT_TRUE(is(out[0], LineChangeKind::SAME, 0));
+        const Keys old = next;
+        const std::array<LineChange, 3> unchanged = classify(old, next);
+        EXPECT_TRUE(is(unchanged[1], LineChangeKind::SAME, 1));
+    }
+}
+
 // An output's `bias` defines "off" where its line is open-drain or keeps
 // its bias in output mode (SCADA's review of PR 655): REPLACE, its old
 // point named, never RECONFIGURE.
@@ -271,6 +289,18 @@ std::array<LineChange, 3> changes_of(const HandedOver& handed) {
     return out;
 }
 
+// Both halves of the hand-over, as the framework makes them (DI 13.5).
+HalStatus hand_over(const HandedOver& handed,
+                    std::span<const LineChange> changes) {
+    const CompiledChannel& old = handed.old->config.channels.at(0);
+    const CompiledChannel& next = handed.next->config.channels.at(0);
+    const HalStatus released =
+        handed.hal->release_lines(old, next, changes, *handed.state);
+    return released != HalStatus::OK ? released
+                                     : handed.hal->reconfigure_channel(
+                                           old, next, changes, *handed.state);
+}
+
 // A kept output keeps the level it was written, through a change elsewhere
 // and through a move within the channel; nothing is placed again.
 TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
@@ -281,10 +311,7 @@ TEST(HandOverReconfigure, AKeptOutputKeepsItsLevel) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
@@ -301,10 +328,7 @@ TEST(HandOverReconfigure, AKeptActiveLowOutputStaysInverted) {
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
     ASSERT_NE(changes[2].kind, LineChangeKind::REPLACE);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), false);
     const std::array<HalWrite, 1> writes{
         HalWrite{.point = 2, .value = driver::raw_bool(false)}};
@@ -342,14 +366,50 @@ TEST(HandOverReconfigure, AReplacedOutputIsPlacedByItsAtStart) {
         ASSERT_FALSE(HasFatalFailure());
         const std::array<LineChange, 3> changes = changes_of(handed);
         ASSERT_EQ(changes[2].kind, LineChangeKind::REPLACE);
-        ASSERT_EQ(
-            handed.hal->reconfigure_channel(handed.old->config.channels.at(0),
-                                            handed.next->config.channels.at(0),
-                                            changes, *handed.state),
-            HalStatus::OK);
+        ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
         EXPECT_EQ(detail::simulator_level(*handed.state, 2), each.wire)
             << each.next_lamp;
     }
+}
+
+// The lamp's level found at the open and then at the hand-over, for a lamp
+// held at both; `replaced` changes its polarity, which makes it a new output.
+void found_at_open_and_hand_over(bool replaced,
+                                 std::array<driver::LineLevel, 2>& out) {
+    HandedOver handed;
+    Keys old_keys;
+    old_keys.lamp = "line: 2, direction: output, at_start: hold";
+    Keys next = old_keys;
+    if (replaced) {
+        next.lamp += ", active_low: true";
+    }
+    open_and_write(handed, old_keys, next);
+    ASSERT_FALSE(testing::Test::HasFatalFailure());
+    std::array<driver::LineLevel, 3> found{};
+    handed.hal->found_levels(handed.old->config.channels.at(0), *handed.state,
+                             found);
+    out[0] = found[2];
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
+    handed.hal->found_levels(handed.next->config.channels.at(0), *handed.state,
+                             found);
+    out[1] = found[2];
+}
+
+// The levels found are the last call's (DI 13.5; D-411): after the open the
+// held lamp's; after a hand-over none for a lamp kept, and the fresh line's
+// for one that is new and held.
+TEST(HandOverReconfigure, TheLevelsFoundAreTheLastCalls) {
+    using driver::LineLevel;
+    std::array<LineLevel, 2> kept{};
+    found_at_open_and_hand_over(false, kept);
+    EXPECT_EQ(kept[0], LineLevel::LOW);
+    EXPECT_EQ(kept[1], LineLevel::NOT_KNOWN);
+    std::array<LineLevel, 2> replaced{};
+    found_at_open_and_hand_over(true, replaced);
+    EXPECT_EQ(replaced[0], LineLevel::LOW);
+    // The fresh line is low on the wire, which is on for `active_low`.
+    EXPECT_EQ(replaced[1], LineLevel::HIGH);
 }
 
 // FAILED leaves the state as it was, still good for its close: changes not
@@ -361,13 +421,55 @@ TEST(HandOverReconfigure, AFailedReconfigurationChangesNothing) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     std::array<LineChange, 3> changes = changes_of(handed);
-    EXPECT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0),
-                  std::span<const LineChange>(changes).first(2), *handed.state),
+    EXPECT_EQ(hand_over(handed, std::span<const LineChange>(changes).first(2)),
               HalStatus::FAILED);
     EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
     handed.hal->close_channel(handed.old->config.channels.at(0), *handed.state);
+}
+
+// The second half only after the first, and once (the C++ review of the
+// 107-g3c plan; D-404).
+TEST(HandOverReconfigure, TheSecondHalfNeedsTheFirstAndRunsOnce) {
+    HandedOver handed;
+    open_and_write(handed, {}, {});
+    ASSERT_FALSE(HasFatalFailure());
+    const std::array<LineChange, 3> changes = changes_of(handed);
+    const CompiledChannel& old = handed.old->config.channels.at(0);
+    const CompiledChannel& next = handed.next->config.channels.at(0);
+    EXPECT_EQ(
+        handed.hal->reconfigure_channel(old, next, changes, *handed.state),
+        HalStatus::FAILED);
+    EXPECT_EQ(hand_over(handed, changes), HalStatus::OK);
+    EXPECT_EQ(
+        handed.hal->reconfigure_channel(old, next, changes, *handed.state),
+        HalStatus::FAILED);
+    handed.hal->close_channel(next, *handed.state);
+}
+
+// What the first half makes ready is the state's own: `old`, `next` and the
+// changes it was given may all go, equal ones serving the second half (under
+// the address sanitizer).
+TEST(HandOverReconfigure, TheFirstHalfKeepsNoPointer) {
+    HandedOver handed;
+    Keys next;
+    next.button_first = false;
+    open_and_write(handed, {}, next);
+    ASSERT_FALSE(HasFatalFailure());
+    {
+        const std::array<LineChange, 3> changes = changes_of(handed);
+        ASSERT_EQ(handed.hal->release_lines(handed.old->config.channels.at(0),
+                                            handed.next->config.channels.at(0),
+                                            changes, *handed.state),
+                  HalStatus::OK);
+    }
+    handed.old = std::make_unique<IoCompiled>(compiled({}));
+    handed.next = std::make_unique<IoCompiled>(compiled(next));
+    const std::array<LineChange, 3> again = changes_of(handed);
+    EXPECT_EQ(handed.hal->reconfigure_channel(
+                  handed.old->config.channels.at(0),
+                  handed.next->config.channels.at(0), again, *handed.state),
+              HalStatus::OK);
+    EXPECT_EQ(detail::simulator_level(*handed.state, 2), true);
 }
 
 // After an OK reconfiguration the state refers to `next` only (C++ (d) 1 of
@@ -380,10 +482,7 @@ TEST(HandOverReconfigure, TheOldConfigurationMayGoOnceReconfigured) {
     open_and_write(handed, {}, next);
     ASSERT_FALSE(HasFatalFailure());
     const std::array<LineChange, 3> changes = changes_of(handed);
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     handed.old.reset();
     const CompiledChannel& channel = handed.next->config.channels.at(0);
     std::array<driver::DeliveredSample, 4> storage{};
@@ -454,10 +553,7 @@ void move_button(HandedOver& handed, LineChangeKind kind = LineChangeKind::SAME,
                  std::size_t point = 1) {
     const std::array<LineChange, 3> changes = changes_of(handed);
     ASSERT_TRUE(is(changes.at(point), kind, 0));
-    ASSERT_EQ(handed.hal->reconfigure_channel(
-                  handed.old->config.channels.at(0),
-                  handed.next->config.channels.at(0), changes, *handed.state),
-              HalStatus::OK);
+    ASSERT_EQ(hand_over(handed, changes), HalStatus::OK);
     handed.old.reset();
 }
 
@@ -510,10 +606,11 @@ TEST(HandOverReconfigure, ANewDebounceDurationKeepsAChangePending) {
     handed.hal->close_channel(channel, *handed.state);
 }
 
-// The C++ review of PR 663: the simulator reconfigures; `gpio` does not yet
-// (107-g3), so a hand-over reopens it quietly instead of calling
-// `reconfigure_channel`, which would answer FAILED.
-TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
+// Two channels of one backend that reconfigures: the simulator, and `gpio`
+// where it is built (107-g3). A channel whose backend changed under its name
+// is reopened quietly, never a counted fallback (the C++ review of PR 663),
+// and so is `iio`, which does not reconfigure yet.
+TEST(HandOverReconfigure, OnlyOneBackendsChannelsAreReconfigured) {
     const IoCompiled simulator = compiled({});
     Keys gpio_keys;
     gpio_keys.channel = "backend: gpio, chip: board";
@@ -521,10 +618,14 @@ TEST(HandOverReconfigure, OnlyTheSimulatorReconfiguresYet) {
     const IoCompiled gpio = compiled(gpio_keys);
     ASSERT_FALSE(simulator.config.channels.empty());
     ASSERT_FALSE(gpio.config.channels.empty());
+    const CompiledChannel& first = simulator.config.channels.at(0);
+    const CompiledChannel& second = gpio.config.channels.at(0);
     const TestClock clock;
     const IoHal hal(clock);
-    EXPECT_TRUE(hal.reconfigures(simulator.config.channels.at(0)));
-    EXPECT_FALSE(hal.reconfigures(gpio.config.channels.at(0)));
+    EXPECT_TRUE(hal.reconfigures(first, first));
+    EXPECT_FALSE(hal.reconfigures(first, second));
+    EXPECT_FALSE(hal.reconfigures(second, first));
+    EXPECT_EQ(hal.reconfigures(second, second), SCADA_IO_GPIO_V2 != 0);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

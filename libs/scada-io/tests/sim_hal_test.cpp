@@ -161,6 +161,14 @@ protected:
         compiled_.config.channels.at(0).devices.at(0).enabled = false;
     }
 
+    // The stop step's `at_start` for output `output`: not requested.
+    void leave_out(std::size_t output) {
+        compiled_.config.channels.at(0)
+            .devices.at(0)
+            .outputs.at(output)
+            .fail_safe.at_start = driver::AtStart::NOT_REQUESTED;
+    }
+
     [[nodiscard]] HalStatus open(
         driver::OpenKind kind = driver::OpenKind::START) {
         return hal_->open_channel(channel(), kind, state_);
@@ -286,6 +294,9 @@ TEST_F(IoSimHal, AReplacedOutputIsPlacedInTheSharedState) {
     std::array<driver::LineChange, 4> changes{};
     hal().classify_change(channel(), after, changes);
     ASSERT_EQ(changes.at(LAMP).kind, driver::LineChangeKind::REPLACE);
+    ASSERT_EQ(hal().release_lines(channel(), after, changes, *state()),
+              HalStatus::OK);
+    EXPECT_EQ(tool().levels(0).at(LAMP).level, std::nullopt);  // not yet
     ASSERT_EQ(hal().reconfigure_channel(channel(), after, changes, *state()),
               HalStatus::OK);
     const std::vector<sim::SimLevel> levels = tool().levels(0);
@@ -308,6 +319,37 @@ TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
     EXPECT_EQ(report.writes[0].line, HORN);
     EXPECT_EQ(report.writes[0].call, Call::SAFE);
     EXPECT_TRUE(report.writes[0].value);
+}
+
+// The level found on a held line is the shared state's, and low where
+// nothing wrote it; a line placed by the open has none (D-411).
+TEST_F(IoSimHal, TheLevelFoundOnAHeldLineIsTheSharedStates) {
+    using driver::LineLevel;
+    const auto found = [this] {
+        std::vector<LineLevel> levels(4, LineLevel::NOT_KNOWN);
+        hal().found_levels(channel(), *state(), levels);
+        return levels;
+    };
+    ASSERT_EQ(open(), HalStatus::OK);
+    std::vector<LineLevel> expected(4, LineLevel::NOT_KNOWN);
+    expected[LAMP] = LineLevel::LOW;
+    EXPECT_EQ(found(), expected);
+    ASSERT_EQ(write(LAMP, true), HalWriteResult::OK);
+    hal().close_channel(channel(), *state());
+    state().reset();
+    ASSERT_EQ(open(), HalStatus::OK);
+    expected[LAMP] = LineLevel::HIGH;
+    EXPECT_EQ(found(), expected);
+}
+
+// The stop step's NOT_REQUESTED: the line is not looked for, and a write
+// that names it is refused (13.4; D-411).
+TEST_F(IoSimHal, AnOutputNotRequestedIsLeftOut) {
+    leave_out(1);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_TRUE(tool().report(0).writes.empty());  // no safe level placed
+    EXPECT_EQ(write(HORN, true, Call::SAFE), HalWriteResult::REFUSED);
+    EXPECT_EQ(write(LAMP, true, Call::SAFE), HalWriteResult::OK);
 }
 
 // DI 3.5: nothing is sent to a disabled device. The open places no safe

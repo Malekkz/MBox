@@ -139,6 +139,9 @@ public:
     [[nodiscard]] HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept override;
+    void found_levels(const CompiledChannel& channel,
+                      const HalChannelState& state,
+                      std::span<LineLevel> out) const noexcept override;
     // A hand-over (D-404): a point of `next` is SAME as the point of `old`
     // of its device's name and its own; every other is REPLACE with no old
     // point. No reconfiguration: FAILED, the framework's fallback; counted.
@@ -167,6 +170,13 @@ public:
             }
         }
     }
+    // Nothing to release: the fallback comes with the second call.
+    [[nodiscard]] HalStatus release_lines(
+        const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
+        std::span<const LineChange> /*changes*/,
+        HalChannelState& /*state*/) const noexcept override {
+        return HalStatus::OK;
+    }
     [[nodiscard]] HalStatus reconfigure_channel(
         const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
         std::span<const LineChange> /*changes*/,
@@ -177,7 +187,8 @@ public:
     // It claims to reconfigure, so that its FAILED is the fallback's WARNING
     // path (D-404), not the quiet reopen of a backend that does not.
     [[nodiscard]] bool reconfigures(
-        const CompiledChannel& /*channel*/) const noexcept override {
+        const CompiledChannel& /*old*/,
+        const CompiledChannel& /*next*/) const noexcept override {
         return true;
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(

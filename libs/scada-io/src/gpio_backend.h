@@ -40,6 +40,10 @@ struct GpioOpened {
     std::string decode_reason;
     std::string decode_periods;
     bool decode_below_scan = false;
+    // Set when the channel is refused because it serves outputs and needs a
+    // helper thread, which serves none (DI 13.1, D-411): its first output,
+    // for the ERROR record `io-outputs-not-served`.
+    std::string unserved_output;
 };
 
 // Main thread, outside the cycle (DI 13.5). Finds the chip by its label,
@@ -55,15 +59,49 @@ struct GpioOpened {
 // own reason. Then the output lines, each in a request of its own (DI 13.5,
 // D-411): at the level an open of `kind` gives it in the request itself, or
 // for `hold` as it is, its level read and the line made an output at that
-// level. The lines whose level an open sets come last, so that a line
-// refused moves none of them where it can be known before. On OK sets `state`;
-// on FAILED or ABSENT every line it requested is released and `state` stays
-// empty. FAILED for a channel that needs a helper thread (13.1), which this
-// build has not. Allocates.
+// level, which `gpio_found` then gives. An output whose `at_start` is
+// NOT_REQUESTED is left out, its line not looked for. The lines whose level an
+// open sets come last, so that a line refused moves none of them where it can
+// be known before. On OK sets `state`; on FAILED or ABSENT every line it
+// requested is released and `state` stays empty. FAILED for a channel that
+// needs a helper thread (13.1), which this build has not; if it serves outputs
+// (`driver::serves_outputs`), with `unserved_output` set. Allocates.
 [[nodiscard]] GpioOpened gpio_open(
     const gpio::Kernel& kernel, const driver::CompiledChannel& channel,
     driver::OpenKind kind,
     std::unique_ptr<driver::HalChannelState>& state) noexcept;
+
+// Main thread, after an OK `gpio_open`: by the point's index, the level read
+// of each output line held as it was (DI 13.5, D-411), NOT_KNOWN for every
+// other point; empty for a state of another backend. Valid with `state`.
+[[nodiscard]] std::span<const driver::LineLevel> gpio_found(
+    const driver::HalChannelState& state) noexcept;
+
+// Main thread, after the joins: the first half of a hand-over (DI 13.5,
+// D-404) of a state of `gpio_open` to `next`, `changes` as classify_change
+// gave them. Finds the chip and every line of `next` and builds its
+// requests; then releases each output line that is REPLACE or gone, and
+// each input request but those whose lines are all SAME and are one request
+// of `next` too, which keep their kernel's debounce. The state is changed in
+// place, and refers to neither configuration. Not OK, with nothing released:
+// what `gpio_open` refuses before its requests; an output that is
+// RECONFIGURE and whose level is not known, its last write's result being
+// UNKNOWN; `changes` that do not fit; a second call before gpio_reconfigure.
+[[nodiscard]] GpioOpened gpio_release(
+    const driver::CompiledChannel& next,
+    std::span<const driver::LineChange> changes,
+    driver::HalChannelState& state) noexcept;
+
+// Main thread, once after an OK `gpio_release`: the second half. Each
+// RECONFIGURE output configured in its request at the level it was written
+// last; then the output lines released or new, as `gpio_open` requests them
+// at a START; the input requests last, as there, debounces refused included:
+// a line then debounced in the decode goes on from what the decode knew of
+// it. On OK the state is `next`'s, and `gpio_found` has the lines requested
+// here for `hold`. Not OK: the state is good for `gpio_close` only, which
+// releases every line it holds.
+[[nodiscard]] GpioOpened gpio_reconfigure(
+    driver::HalChannelState& state) noexcept;
 
 // Main thread: releases the lines of a state `gpio_open` set.
 void gpio_close(driver::HalChannelState& state) noexcept;

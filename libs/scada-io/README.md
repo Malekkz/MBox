@@ -25,9 +25,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   - CF-669: a `gpio` chip label or line name of 32 bytes or more, which the
     kernel's field cannot hold (D-387). The backend still refuses one at
     open, for a tree validated before this code (D-345).
-  - CF-670: an analog input's `filter` other than `0ms`, or its `clamp`,
-    which neither backend applies yet (D-405); lifted when the decode
-    applies them (#107, 107-h3).
+  - CF-670 is withdrawn (D-412): an analog input's `filter` and `clamp`
+    are compiled to the framework's analog rule, which clamps the scaled
+    value and then filters it (DI 5.1 step 4).
   - CF-671, in the check mode only: an output on a `gpio` or `iio`
     channel, or on a simulator channel with `scan: helper`, which no build
     serves yet (D-355); `scada-io`'s start runs such a channel as not run
@@ -89,6 +89,16 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     - Name a line the same way in every version, by its offset or by its
       name: a change from one to the other is taken as another line, so the
       output takes its `on_shutdown` and then its `at_start` (D-404, D-411).
+    - A generation change or a reload hands the lines over (D-404, D-411):
+      an output whose line is the same stays in its request, untouched. A
+      request of inputs is kept when none of its lines changes, else made
+      again whole, and the kernel's debounce of its lines starts again. A
+      hand-over that fails is one WARNING, "gpio channel not handed over"
+      (MESSAGE_ID `io-gpio-channel-not-handed-over`), with CHANNEL, REASON
+      and POINTS; the channel is then closed and opened again, each
+      output that has a safe value at it.
+    - The level found at a `hold` open is shown as the output's target,
+      UNCERTAIN, until the first write (D-411).
     - `hold` needs a controller that can read back an output line; where it
       cannot, use `at_start: safe`.
   - The open finds the chip by its label among the chips' character
@@ -112,6 +122,10 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     opened" (MESSAGE_ID `io-gpio-channel-not-opened`), with CHANNEL, REASON
     and POINTS, each time the reason changes. The simulator backend's
     refusal is `io-sim-channel-not-opened`.
+  - A channel with outputs that needs a helper thread is refused for them,
+    before any line is requested: a helper serves no output (DI 13.1,
+    D-411). The record is `io-outputs-not-served` at ERROR, with CHANNEL,
+    OUTPUT and REASON, once per reason.
   - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
     A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
     line gives the kernel no interrupt) is made again with a debounce of 0

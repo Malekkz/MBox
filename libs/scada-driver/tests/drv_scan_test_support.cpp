@@ -467,6 +467,15 @@ HalPlacement ScriptedHal::placement(
                : inner_.placement(channel, *scripted->inner);
 }
 
+void ScriptedHal::found_levels(const CompiledChannel& channel,
+                               const HalChannelState& state,
+                               std::span<LineLevel> out) const noexcept {
+    if (const auto* const scripted =
+            dynamic_cast<const ScriptedState*>(&state)) {
+        inner_.found_levels(channel, *scripted->inner, out);
+    }
+}
+
 SCADA_RT HalChannelState& ScriptedHal::inner_of(
     HalChannelState& state) const noexcept {
     // Counted by the HAL's own counts too, before the state is touched: a

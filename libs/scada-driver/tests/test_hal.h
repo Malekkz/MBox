@@ -39,9 +39,11 @@ struct TestLines {
     struct Line {
         bool output = false;
         bool level = false;
+        double value = 0.0;  // an analog point's raw value (D-412)
         bool requested = false;
         std::uint32_t writes = 0;       // write_outputs that set it
         std::uint32_t safe_writes = 0;  // set_safe_state that set it
+        std::uint32_t releases = 0;     // releases by a close or a hand-over
     };
     std::array<Line, TEST_HAL_LINES> lines{};
     bool absent = false;        // open_channel answers ABSENT
@@ -49,8 +51,16 @@ struct TestLines {
     // reconfigure_channel answers FAILED (D-404's fallback); its calls.
     bool failing_reconfigure = false;
     bool not_reconfiguring = false;  // reconfigures() answers false
-    // reconfigures() answers false for this channel only, when set.
-    const CompiledChannel* not_reconfiguring_channel = nullptr;
+    // The channel, by its old name, whose release_lines or whose
+    // reconfigure_channel is FAILED; the latter after its first request.
+    std::string failing_release_of;
+    std::string failing_reconfigure_of;
+    // The main thread's calls "release c1", "request c1" and "close c1", in
+    // the order made.
+    std::vector<std::string> handover_calls;
+    // When set, this channel is another backend's, which reconfigures too:
+    // reconfigures() answers false for it with any other channel.
+    const CompiledChannel* other_backend = nullptr;
     std::uint32_t reconfigures = 0;
     std::uint32_t failing_opens = 0;  // the next N open_channel are FAILED
     // Called at the start of each open_channel when set, after `opens` is
@@ -137,6 +147,8 @@ struct TestLines {
     // The kind of each open_channel call, the last one's (D-351).
     std::optional<OpenKind> last_open_kind;
     std::uint32_t reopens = 0;  // open_channel calls of kind REOPEN
+    // found_levels gives no level, as a backend that cannot read one back.
+    bool finds_no_level = false;
     std::uint32_t closes = 0;
     std::uint32_t write_calls = 0;  // write_outputs calls
     // The order of the write calls: each takes the next number, and the
@@ -154,6 +166,9 @@ struct TestLines {
 struct TestHalPoint final : ProtocolData {
     std::uint32_t line = 0;
     bool output = false;
+    // `analog: true`: a float input that reads the line's `value`, with an
+    // analog rule from `filter_ms`, `clamp_min` and `clamp_max` (D-412).
+    bool analog = false;
 };
 
 class TestHal final : public Hal {
@@ -171,6 +186,9 @@ public:
     [[nodiscard]] HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept override;
+    void found_levels(const CompiledChannel& channel,
+                      const HalChannelState& state,
+                      std::span<LineLevel> out) const noexcept override;
     // A hand-over (D-404): a point of `next` is SAME as the point of `old`
     // of its device's name and its own; every other is REPLACE with no old
     // point. No reconfiguration yet: FAILED, the framework's fallback.
@@ -199,19 +217,25 @@ public:
             }
         }
     }
-    // As a backend that can hand its lines over: they stay requested at
-    // their levels (D-404), unless `failing_reconfigure`.
+    // As a backend that can hand its lines over (D-404): the lines
+    // kept stay requested at their levels; the others are released by the
+    // first call and requested by the second, which is FAILED for a line
+    // still requested, as the kernel's EBUSY. Each call, and close_channel,
+    // is noted in `handover_calls`.
+    [[nodiscard]] HalStatus release_lines(
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept override;
     [[nodiscard]] HalStatus reconfigure_channel(
-        const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
-        std::span<const LineChange> /*changes*/,
-        HalChannelState& /*state*/) const noexcept override {
-        ++lines_->reconfigures;
-        return lines_->failing_reconfigure ? HalStatus::FAILED : HalStatus::OK;
-    }
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
+        HalChannelState& state) const noexcept override;
     [[nodiscard]] bool reconfigures(
-        const CompiledChannel& channel) const noexcept override {
+        const CompiledChannel& old,
+        const CompiledChannel& next) const noexcept override {
         return !lines_->not_reconfiguring &&
-               &channel != lines_->not_reconfiguring_channel;
+               (&old == lines_->other_backend) ==
+                   (&next == lines_->other_backend);
     }
     SCADA_RT [[nodiscard]] HalStatus read_inputs(
         const CompiledChannel& channel, HalChannelState& state,

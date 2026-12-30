@@ -16,8 +16,10 @@
 #include "scada/test/skip.h"
 
 #include <gtest/gtest.h>
+#include <linux/gpio.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -25,6 +27,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace scada::io {
 namespace {
@@ -35,6 +38,7 @@ using driver::HalWriteResult;
 using driver::OpenKind;
 using scada::test::GpioSim;
 using scada::test::GpioSimBank;
+using scada::test::LineWatch;
 
 constexpr unsigned LAMP = 1;  // the line of the output, point 0
 
@@ -123,6 +127,7 @@ protected:
     }
 
     [[nodiscard]] GpioSim& sim() { return *sim_; }
+    [[nodiscard]] const IoHal& hal() const { return hal_; }
 
 private:
     [[nodiscard]] const driver::CompiledChannel& channel() const {
@@ -214,6 +219,94 @@ TEST_F(IoGpioSimHal, AnUnpluggedChipIsGoneAndReopensAtTheSafeState) {
     ASSERT_TRUE(sim().pull(0, LAMP, true));
     ASSERT_EQ(open(OpenKind::REOPEN), HalStatus::OK);
     EXPECT_EQ(sim().level(0, LAMP), false);
+}
+
+// A channel on the chip `label` whose outputs, each `at_start: hold` with no
+// feedback, are the lines `lines`.
+test::IoCompiled outputs_on(const std::string& label,
+                            const std::vector<unsigned>& lines) {
+    std::string points;
+    std::string outputs;
+    for (const unsigned line : lines) {
+        const std::string number = std::to_string(line);
+        points.append("          - { name: p")
+            .append(number)
+            .append(", access: rw, storage: volatile, address: { line: ")
+            .append(number)
+            .append(", direction: output, at_start: hold } }\n");
+        outputs.append("  - { name: o")
+            .append(number)
+            .append(", area: a, safe_state: off, kind: single, target: d1.p")
+            .append(number)
+            .append(", no_feedback: true }\n");
+    }
+    return test::compile_io(
+        test::io_tree("backend: gpio, chip: " + label, points, outputs));
+}
+
+// One channel, open, between two versions.
+struct HandOver {
+    test::IoCompiled old;
+    test::IoCompiled next;
+    std::vector<driver::LineChange> changes;
+    std::unique_ptr<driver::HalChannelState> state;
+};
+
+HandOver opened(const IoHal& hal, const std::string& label,
+                const std::vector<unsigned>& old_lines,
+                const std::vector<unsigned>& next_lines) {
+    HandOver out{.old = outputs_on(label, old_lines),
+                 .next = outputs_on(label, next_lines),
+                 .changes = std::vector<driver::LineChange>(next_lines.size()),
+                 .state = nullptr};
+    EXPECT_TRUE(out.old.status.ok()) << out.old.errors;
+    EXPECT_TRUE(out.next.status.ok()) << out.next.errors;
+    const driver::CompiledChannel& old = out.old.config.channels.at(0);
+    EXPECT_EQ(hal.open_channel(old, OpenKind::START, out.state), HalStatus::OK);
+    hal.classify_change(old, out.next.config.channels.at(0), out.changes);
+    return out;
+}
+
+HalStatus release(const IoHal& hal, const HandOver& each) {
+    return hal.release_lines(each.old.config.channels.at(0),
+                             each.next.config.channels.at(0), each.changes,
+                             *each.state);
+}
+
+HalStatus request(const IoHal& hal, const HandOver& each) {
+    return hal.reconfigure_channel(each.old.config.channels.at(0),
+                                   each.next.config.channels.at(0),
+                                   each.changes, *each.state);
+}
+
+// A line that moves between two channels of one chip (D-404): the real
+// kernel refuses it while its old channel holds it, so it is released before
+// it is requested. The output that stays keeps its level against its pull,
+// and the kernel notes nothing done to its line.
+TEST_F(IoGpioSimHal, ALineMovesBetweenChannelsAndItsNeighbourIsNotTouched) {
+    ASSERT_TRUE(sim().pull(0, 1, true));
+    const HandOver first = opened(hal(), sim().label(0), {1, 2}, {1});
+    const HandOver second = opened(hal(), sim().label(0), {3}, {3, 2});
+    ASSERT_TRUE(first.state != nullptr && second.state != nullptr);
+    ASSERT_TRUE(sim().pull(0, 1, false));
+    const LineWatch kept(sim().device(0), 1);
+    const LineWatch moved(sim().device(0), 2);
+    ASSERT_TRUE(kept.watching() && moved.watching());
+    EXPECT_EQ(release(hal(), second), HalStatus::OK);
+    EXPECT_EQ(release(hal(), first), HalStatus::OK);
+    EXPECT_EQ(sim().level(0, 1), true);
+    EXPECT_EQ(request(hal(), second), HalStatus::OK);
+    EXPECT_EQ(request(hal(), first), HalStatus::OK);
+    EXPECT_EQ(sim().level(0, 1), true);
+    hal().close_channel(second.next.config.channels.at(0), *second.state);
+    // The close is the last thing done to any line so far.
+    const std::vector<std::uint32_t> done = moved.wait(2);
+    ASSERT_GE(done.size(), 3U);
+    EXPECT_EQ(done[0], std::uint32_t{GPIO_V2_LINE_CHANGED_RELEASED});
+    EXPECT_EQ(done[1], std::uint32_t{GPIO_V2_LINE_CHANGED_REQUESTED});
+    EXPECT_EQ(done.back(), std::uint32_t{GPIO_V2_LINE_CHANGED_RELEASED});
+    EXPECT_TRUE(kept.nothing());
+    hal().close_channel(first.next.config.channels.at(0), *first.state);
 }
 
 }  // namespace

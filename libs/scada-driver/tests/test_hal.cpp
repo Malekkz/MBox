@@ -8,6 +8,7 @@
 #include "scada/driver/compiled.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace scada::driver::test {
 namespace {
@@ -45,6 +47,10 @@ TestLines::Line& line_of(TestLines& lines,
 // channel's set_safe_state).
 struct TestHalChannel final : HalChannelState {
     bool closed = false;
+    // By the point's index: the level found on each output line held.
+    std::vector<LineLevel> found;
+    std::vector<std::uint32_t> held;  // its lines requested
+    bool released = false;            // release_lines answered OK, once
 };
 
 // Counts a write call on a state already closed.
@@ -131,10 +137,48 @@ public:
         }
         binding->line = static_cast<std::uint32_t>(read.value());
         binding->output = text(*address, "direction") == "output";
-        // A digital line: one bit (CS B.2).
-        out.rules.raw_kind = RawKind::BOOL;
-        out.rules.raw_width = 1;
+        if (text(*address, "analog") == "true") {
+            binding->analog = true;
+            analog(*address, out);
+        } else {
+            // A digital line: one bit (CS B.2).
+            out.rules.raw_kind = RawKind::BOOL;
+            out.rules.raw_width = 1;
+        }
         out.protocol = std::move(binding);
+    }
+
+    // An analog input's raw type and rule, as `io` compiles one (D-412):
+    // `filter_ms` and both of `clamp_min` and `clamp_max`, each optional.
+    void analog(NodeId address, CompiledPoint& out) {
+        constexpr std::uint8_t FLOAT_WIDTH = 64;
+        constexpr std::int64_t NS_PER_MS = 1'000'000;
+        out.rules.raw_kind = RawKind::FLOAT;
+        out.rules.raw_width = FLOAT_WIDTH;
+        AnalogRule rule;
+        if (const std::optional<NodeId> filter = child(address, "filter_ms")) {
+            const Result<std::int64_t> milliseconds =
+                conf::to_int64(*document_, *filter);
+            if (!milliseconds.ok()) {
+                refuse(*filter, "filter_ms is not an integer");
+                return;
+            }
+            rule.filter_ns = milliseconds.value() * NS_PER_MS;
+        }
+        const std::optional<NodeId> low = child(address, "clamp_min");
+        const std::optional<NodeId> high = child(address, "clamp_max");
+        if (low && high) {
+            const Result<double> min = conf::to_decimal(*document_, *low);
+            const Result<double> max = conf::to_decimal(*document_, *high);
+            if (!min.ok() || !max.ok()) {
+                refuse(*low, "clamp_min and clamp_max are numbers");
+                return;
+            }
+            rule.clamp = true;
+            rule.min = min.value();
+            rule.max = max.value();
+        }
+        out.rules.analog = rule;
     }
 
     // An output's lists: one write of its target line, the order's value,
@@ -271,6 +315,89 @@ std::optional<bool> level_at_open(const CompiledOutput& output,
     return std::nullopt;
 }
 
+// The lines of `device` requested, and added to `held`, but for one that the
+// open leaves out (13.4; D-411).
+void request_lines(TestLines& lines, const CompiledDevice& device,
+                   std::vector<std::uint32_t>& held) noexcept {
+    for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+        const TestHalPoint* binding = binding_of(device.points[point]);
+        if (binding != nullptr && !leaves_line_out(device, point)) {
+            TestLines::Line& line = line_of(lines, *binding);
+            line.requested = true;
+            line.output = binding->output;
+            held.push_back(binding->line);
+        }
+    }
+}
+
+void release_line(TestLines& lines, std::uint32_t line) noexcept {
+    TestLines::Line& each = lines.lines.at(line);
+    each.requested = false;
+    ++each.releases;
+}
+
+// Each point's binding, by its index within the channel; null for one of a
+// disabled device, whose line is never requested.
+void points_of(const CompiledChannel& channel,
+               std::vector<const TestHalPoint*>& out) {
+    for (const CompiledDevice& device : channel.devices) {
+        for (const CompiledPoint& point : device.points) {
+            out.push_back(device.enabled ? binding_of(point) : nullptr);
+        }
+    }
+}
+
+// Each output of `device`, whose points start at `first`, placed where
+// level_at_open says so (START: `at_start: safe` or LEVEL; REOPEN: a safe
+// value); else the level found is kept (13.4, 13.5; D-351, D-355), into
+// `found`.
+void place_outputs(TestLines& lines, const CompiledDevice& device,
+                   OpenKind kind, std::size_t first,
+                   std::vector<LineLevel>& found) noexcept {
+    for (const CompiledOutput& output : device.outputs) {
+        const TestHalPoint* binding =
+            output.point < device.points.size()
+                ? binding_of(device.points[output.point])
+                : nullptr;
+        if (binding == nullptr || !requests_line(output)) {
+            continue;
+        }
+        TestLines::Line& line = line_of(lines, *binding);
+        if (const std::optional<bool> level = level_at_open(output, kind)) {
+            line.level = *level;
+        } else {
+            found[first + output.point] =
+                line.level ? LineLevel::HIGH : LineLevel::LOW;
+        }
+    }
+}
+
+// The line of point `point` of `device` requested as at a START, and an
+// output's level found, where it is not placed, into `found`; false if the
+// line is requested already.
+bool request_line(TestLines& lines, const TestHalPoint& binding,
+                  const CompiledDevice& device, std::uint32_t point,
+                  LineLevel& found) noexcept {
+    TestLines::Line& line = line_of(lines, binding);
+    if (line.requested) {
+        return false;
+    }
+    line.requested = true;
+    line.output = binding.output;
+    for (const CompiledOutput& output : device.outputs) {
+        if (output.point != point) {
+            continue;
+        }
+        if (const std::optional<bool> level =
+                level_at_open(output, OpenKind::START)) {
+            line.level = *level;
+        } else {
+            found = line.level ? LineLevel::HIGH : LineLevel::LOW;
+        }
+    }
+    return true;
+}
+
 // A line's `level` as a raw of `kind`, not the bool its point takes
 // (`TestLines::wrong_kind`, D-376): SIGNED as 8 bits, else unsigned.
 SCADA_RT RawValue wrong_raw(RawKind kind, bool level) noexcept {
@@ -324,36 +451,25 @@ HalStatus TestHal::open_channel(
         --lines_->failing_opens;
         return HalStatus::FAILED;
     }
-    std::unique_ptr<HalChannelState> made;
+    std::size_t points = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        points += device.points.size();
+    }
+    std::unique_ptr<TestHalChannel> made;
     try {
         made = std::make_unique<TestHalChannel>();
+        made->found.assign(points, LineLevel::NOT_KNOWN);
+        made->held.reserve(points);
     } catch (const std::bad_alloc&) {
         return HalStatus::FAILED;
     }
+    std::size_t first = 0;
     for (const CompiledDevice& device : channel.devices) {
-        if (!device.enabled) {
-            continue;  // nothing is sent to a disabled device (3.5)
+        if (device.enabled) {  // nothing is sent to a disabled one (3.5)
+            request_lines(*lines_, device, made->held);
+            place_outputs(*lines_, device, kind, first, made->found);
         }
-        for (const CompiledPoint& point : device.points) {
-            if (const TestHalPoint* binding = binding_of(point)) {
-                TestLines::Line& line = line_of(*lines_, *binding);
-                line.requested = true;
-                line.output = binding->output;
-            }
-        }
-        // Placed where level_at_open says so (START: `at_start: safe` or
-        // LEVEL; REOPEN: a safe value); else the level found is kept (13.4,
-        // 13.5; D-351, D-355).
-        for (const CompiledOutput& output : device.outputs) {
-            const TestHalPoint* binding =
-                output.point < device.points.size()
-                    ? binding_of(device.points[output.point])
-                    : nullptr;
-            const std::optional<bool> level = level_at_open(output, kind);
-            if (binding != nullptr && level.has_value()) {
-                line_of(*lines_, *binding).level = *level;
-            }
-        }
+        first += device.points.size();
     }
     state = std::move(made);
     return lines_->failing_open_with_state ? HalStatus::FAILED : HalStatus::OK;
@@ -369,22 +485,105 @@ void TestHal::close_channel(const CompiledChannel& channel,
     if (lines_->gone.exchange(false)) {
         lines_->absent_left = lines_->absent_reopens;
     }
+    lines_->handover_calls.push_back("close " + channel.name);
+    // What the state holds, of whichever configuration (13.5).
     if (auto* lines = dynamic_cast<TestHalChannel*>(&state)) {
         lines->closed = true;
+        for (const std::uint32_t line : lines->held) {
+            release_line(*lines_, line);
+        }
+        lines->held.clear();
     }
-    for (const CompiledDevice& device : channel.devices) {
-        for (const CompiledPoint& point : device.points) {
-            if (const TestHalPoint* binding = binding_of(point)) {
-                line_of(*lines_, *binding).requested = false;
-            }
+}
+
+HalStatus TestHal::release_lines(const CompiledChannel& old,
+                                 const CompiledChannel& next,
+                                 std::span<const LineChange> changes,
+                                 HalChannelState& state) const noexcept {
+    lines_->handover_calls.push_back("release " + old.name);
+    auto* const lines = dynamic_cast<TestHalChannel*>(&state);
+    std::vector<const TestHalPoint*> before;
+    std::vector<const TestHalPoint*> after;
+    points_of(old, before);
+    points_of(next, after);
+    if (lines == nullptr || lines_->failing_release_of == old.name ||
+        changes.size() != after.size()) {
+        return HalStatus::FAILED;  // nothing was released
+    }
+    std::vector<std::uint32_t> kept;
+    kept.reserve(lines->held.size() + after.size());
+    for (const LineChange& change : changes) {
+        if (change.kind != LineChangeKind::REPLACE &&
+            change.old_point < before.size() &&
+            before[change.old_point] != nullptr) {
+            kept.push_back(before[change.old_point]->line);
         }
     }
+    for (const std::uint32_t line : lines->held) {
+        if (std::ranges::find(kept, line) == kept.end()) {
+            release_line(*lines_, line);
+        }
+    }
+    lines->held = std::move(kept);
+    lines->released = true;
+    return HalStatus::OK;
+}
+
+HalStatus TestHal::reconfigure_channel(const CompiledChannel& old,
+                                       const CompiledChannel& next,
+                                       std::span<const LineChange> changes,
+                                       HalChannelState& state) const noexcept {
+    ++lines_->reconfigures;
+    lines_->handover_calls.push_back("request " + old.name);
+    auto* const lines = dynamic_cast<TestHalChannel*>(&state);
+    if (lines == nullptr || !std::exchange(lines->released, false) ||
+        lines_->failing_reconfigure) {
+        return HalStatus::FAILED;
+    }
+    lines->found.assign(changes.size(), LineLevel::NOT_KNOWN);
+    std::size_t first = 0;
+    for (const CompiledDevice& device : next.devices) {
+        for (std::uint32_t point = 0; point < device.points.size(); ++point) {
+            const std::size_t index = first + point;
+            const TestHalPoint* const binding =
+                binding_of(device.points[point]);
+            if (!device.enabled || binding == nullptr ||
+                index >= changes.size() ||
+                changes[index].kind != LineChangeKind::REPLACE) {
+                continue;
+            }
+            if (!request_line(*lines_, *binding, device, point,
+                              lines->found[index])) {
+                return HalStatus::FAILED;  // still held elsewhere: EBUSY
+            }
+            lines->held.push_back(binding->line);
+            if (lines_->failing_reconfigure_of == old.name) {
+                return HalStatus::FAILED;  // part way
+            }
+        }
+        first += device.points.size();
+    }
+    return HalStatus::OK;
 }
 
 HalPlacement TestHal::placement(
     const CompiledChannel& /*channel*/,
     const HalChannelState& /*state*/) const noexcept {
     return lines_->placement;
+}
+
+void TestHal::found_levels(const CompiledChannel& /*channel*/,
+                           const HalChannelState& state,
+                           std::span<LineLevel> out) const noexcept {
+    std::fill(out.begin(), out.end(), LineLevel::NOT_KNOWN);
+    const auto* const lines = dynamic_cast<const TestHalChannel*>(&state);
+    if (lines == nullptr || lines_->finds_no_level) {
+        return;
+    }
+    for (std::size_t index = 0;
+         index < out.size() && index < lines->found.size(); ++index) {
+        out[index] = lines->found[index];
+    }
 }
 
 SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
@@ -417,13 +616,16 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
                 lines_->omitted_point == this_point) {
                 continue;
             }
-            const bool level = line_of(*lines_, *binding).level;
+            const TestLines::Line& read = line_of(*lines_, *binding);
             (void)out.add(
                 this_point,
-                RawSample{.outcome = lines_->failing_point == this_point
-                                         ? Outcome::COMM_FAIL
-                                         : Outcome::VALUE,
-                          .raw = sample_raw(*lines_, this_point, level)});
+                RawSample{
+                    .outcome = lines_->failing_point == this_point
+                                   ? Outcome::COMM_FAIL
+                                   : Outcome::VALUE,
+                    .raw = binding->analog
+                               ? raw_float64(read.value)
+                               : sample_raw(*lines_, this_point, read.level)});
         }
     }
     for (const std::uint32_t extra : lines_->extra_samples) {

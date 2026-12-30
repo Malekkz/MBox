@@ -164,7 +164,8 @@ endfunction()
 # after a rename, fails when googletest reports "Running 0 tests". EXCLUDE
 # names filter patterns (`Suite.*`) that `<name>.others` leaves out because
 # other tests run them. The test `<name>.shares` checks that the CTest tests
-# running this executable select every test case exactly once
+# running this executable select every test case exactly once, and that
+# every suite a part names still matches a test case
 # (gtest_shares_check.cmake). SUITES, SHARES and GATES do not go together.
 #
 # GATES does the same for single test cases: `<name>.<Suite.Test>` running

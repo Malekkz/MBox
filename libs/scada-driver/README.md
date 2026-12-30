@@ -613,6 +613,13 @@ longest group's period without a restart. When each rule is wrong:
   (5.1). A chain of companions copies its held answers' text into the
   device's chain text room, so a held string keeps its own text (5.5,
   #302; D-255).
+- An analog rule (`PointRules::analog`, D-412), which only a local
+  protocol's `configure` sets, conditions a FLOAT64 value after the scale:
+  clamped to `[min, max]` (UNCERTAIN with OUT_OF_RANGE while the sample is
+  clamped), then a first-order backward-Euler filter whose state is the
+  point's (`PointState::filter_*`), seeded by the first valid sample and
+  again after a BAD one. The test HAL's `analog: true` point sets it from
+  `filter_ms`, `clamp_min` and `clamp_max`.
 - `check_stale` adds STALE once to a point that no read confirmed within
   its `max_age`, and turns a held value (`keep_last`, DEVICE_INVALID) BAD
   after `max_age`.
