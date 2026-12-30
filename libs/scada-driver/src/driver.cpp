@@ -1124,6 +1124,14 @@ private:
     // For the scan thread: each output's `<output>.failsafe`, which it
     // writes, and what control lost is read from (8.13.2; D-353). May throw
     // std::bad_alloc.
+    // The handles of every channel of `config` for the scan (its owner's
+    // tags), each with its order link from `links` (by channel; none past
+    // its end) and orders of `epoch`. May throw std::bad_alloc.
+    [[nodiscard]] Status scan_begins(const CompiledConfig& config,
+                                     std::optional<std::uint16_t> owner,
+                                     std::span<detail::OrderLink* const> links,
+                                     std::uint64_t epoch,
+                                     std::vector<detail::ScanBegin>& out);
     [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
                                          std::optional<std::uint16_t> owner,
                                          detail::ScanBegin& out);
@@ -2361,29 +2369,15 @@ Status Driver::Impl::begin_local() noexcept {
     }
     std::vector<detail::ScanBegin> begins;
     try {
-        begins.reserve(config_->channels.size());
-        std::size_t index = 0;
-        for (const CompiledChannel& channel : config_->channels) {
-            detail::ScanBegin each;
-            Status resolved = resolve(channel, scan->owner(), each.points);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            resolved = resolve_system(channel, scan->owner(), each.system);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            resolved = resolve_outputs(channel, scan->owner(), each);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            if (index < links_.size()) {  // none without sources
-                each.link = links_[index].get();
-                each.generation = order_generation_;
-                each.config_epoch = config_epoch_;
-            }
-            ++index;
-            begins.push_back(std::move(each));
+        std::vector<detail::OrderLink*> links;
+        links.reserve(links_.size());
+        for (const std::unique_ptr<detail::OrderLink>& link : links_) {
+            links.push_back(link.get());
+        }
+        const Status resolved =
+            scan_begins(*config_, scan->owner(), links, config_epoch_, begins);
+        if (!resolved.ok()) {
+            return resolved;
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -2395,6 +2389,39 @@ Status Driver::Impl::begin_local() noexcept {
     scan->begin(std::move(begins),
                 std::max<std::int64_t>(
                     config_->control_attach_grace_ns - attached_for, 0));
+    return {};
+}
+
+Status Driver::Impl::scan_begins(const CompiledConfig& config,
+                                 std::optional<std::uint16_t> owner,
+                                 std::span<detail::OrderLink* const> links,
+                                 std::uint64_t epoch,
+                                 std::vector<detail::ScanBegin>& out) {
+    out.clear();
+    out.reserve(config.channels.size());
+    std::size_t index = 0;
+    for (const CompiledChannel& channel : config.channels) {
+        detail::ScanBegin each;
+        Status resolved = resolve(channel, owner, each.points);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        resolved = resolve_system(channel, owner, each.system);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        resolved = resolve_outputs(channel, owner, each);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        if (index < links.size()) {  // none without sources
+            each.link = links[index];
+            each.generation = order_generation_;
+            each.config_epoch = epoch;
+        }
+        ++index;
+        out.push_back(std::move(each));
+    }
     return {};
 }
 
