@@ -5833,6 +5833,11 @@ struct CycleCalls {
 // for none: restart_syscall, the kernel resuming a clock_nanosleep that a
 // stop of the tracer interrupted, and clock_gettime where the vDSO does not
 // serve it (TD 13.1).
+// The two calls that stand for none, in a cycle and in a rebuild (R) alike
+// (C++ on d2d-2's traced test: one list, so the two cannot drift).
+constexpr std::array<long, 2> STAND_FOR_NO_CALL = {SYS_restart_syscall,
+                                                   SYS_clock_gettime};
+
 CycleCalls cycle_calls(std::span<const long> calls) {
     CycleCalls counted;
     bool woken = true;  // the first sleep ends the cycle before the trace's
@@ -5846,7 +5851,8 @@ CycleCalls cycle_calls(std::span<const long> calls) {
             woken = true;
         } else if (call == SYS_write) {
             ++counted.writes;
-        } else if (call != SYS_restart_syscall && call != SYS_clock_gettime) {
+        } else if (std::ranges::find(STAND_FOR_NO_CALL, call) ==
+                   STAND_FOR_NO_CALL.end()) {
             counted.outside += std::to_string(call) + " ";
         }
     }
@@ -6037,11 +6043,13 @@ std::vector<long> numbers_of(std::span<const TracedCall> calls) {
 // R: what the rebuild may call (condition 3), and no HAL call (4).
 ::testing::AssertionResult only_the_rebuilds_calls(
     std::span<const TracedCall> rebuild) {
-    static const std::set<long> ALLOWED = {
-        SYS_ppoll,        SYS_read,  SYS_mmap,
-        SYS_munmap,       SYS_brk,   SYS_madvise,
-        SYS_futex,        SYS_write, SYS_restart_syscall,
-        SYS_clock_gettime};
+    // Its own calls, and those that stand for none (STAND_FOR_NO_CALL).
+    static const std::set<long> ALLOWED = [] {
+        std::set<long> allowed = {SYS_ppoll, SYS_read,    SYS_mmap,  SYS_munmap,
+                                  SYS_brk,   SYS_madvise, SYS_futex, SYS_write};
+        allowed.insert(STAND_FOR_NO_CALL.begin(), STAND_FOR_NO_CALL.end());
+        return allowed;
+    }();
     std::set<long> read_from;
     std::size_t reads = 0;
     std::size_t waits = 0;
@@ -6146,6 +6154,16 @@ TEST_F(IoTracedProcess, TheRebuiltScanThreadMakesOnlyTheCallsOf13_3) {
     add_active(2, ID_B, slower);
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
     ASSERT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    // Applied only once the rebuild ran (C++): one rebuild seen, before the
+    // reload is applied, so that B's cycles are the rebuilt scan's.
+    {
+        const std::string& err = driver().err();
+        ASSERT_EQ(records_with(err, R"(MESSAGE_ID="io-reload-rebuilt")"), 1U)
+            << err;
+        ASSERT_LT(err.find(R"(MESSAGE_ID="io-reload-rebuilt")"),
+                  err.find(R"(MESSAGE_ID="driver-reload-applied")"))
+            << err;
+    }
     ASSERT_TRUE(follows_level_changes());  // cycles after it
     ASSERT_TRUE(stops());
     const std::vector<std::vector<TracedCall>> threads =
