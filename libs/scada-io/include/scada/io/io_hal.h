@@ -316,6 +316,16 @@ private:
     void note_open(const driver::CompiledChannel& channel,
                    driver::HalStatus status, std::string_view backend,
                    const std::string& reason, const std::string& points) const;
+    // Whether `now` is another reason than that of the channel's last refused
+    // open or hand-over, and keeps it. May throw std::bad_alloc.
+    [[nodiscard]] bool new_reason(const driver::CompiledChannel& channel,
+                                  std::string now) const;
+    // A `gpio` channel refused because of its outputs: the ERROR
+    // `io-outputs-not-served`, once per change of the reason, whether the
+    // open or a hand-over's first half met it (D-411). May throw
+    // std::bad_alloc.
+    void note_unserved(const driver::CompiledChannel& channel,
+                       const detail::GpioOpened& refused) const;
     // After a `gpio` open that succeeded: the NOTICE of its lines debounced
     // in the decode, once per change (D-350). May throw std::bad_alloc.
     void note_decode(const driver::CompiledChannel& channel,

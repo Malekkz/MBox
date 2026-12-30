@@ -2478,14 +2478,7 @@ bool Driver::Impl::serves_local_outputs() const noexcept {
     if (!scan_ || config_ == nullptr) {
         return false;
     }
-    return std::ranges::any_of(
-        config_->channels, [](const CompiledChannel& channel) {
-            return channel.enabled && channel.not_run.empty() &&
-                   std::ranges::any_of(
-                       channel.devices, [](const CompiledDevice& device) {
-                           return device.enabled && !device.outputs.empty();
-                       });
-        });
+    return std::ranges::any_of(config_->channels, serves_outputs);
 }
 
 ChannelThread* Driver::Impl::await_local_end(std::int64_t until) noexcept {
