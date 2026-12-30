@@ -121,3 +121,13 @@ scada-driver-scan-integration-test runs 293-296 s on main against its 300 s TIME
 Adding tests to that binary will time it out until #676 splits it into ctest shares
 (#676 lands in CI first). NEVER change the timeout. If my gate times out on it, tell the
 lead and wait.
+
+## SLICING APPROVED (lead 2026-12-30): d2d-1 (ScanThread rebuild in place + engine carry;
+no contract; unit-tested; can enter CI without a DI turn), d2d-2 (driver), d2d-3 if needed.
+d2d-1 design sent to lead/C++ (phases PAUSING/PAUSED, pause_for_rebuild, rebuild(...,
+carried), release_retired() only in finish_reload, retired_ owns old worker/engine/sinks/
+hosts, stop in PAUSING/PAUSED -> publish_stopped with OLD sinks -> DONE; rebuild built on
+the scan thread; no 9.1 again; carried points publish no first state; paused() for the
+driver's watch). Named tests: ScanThreadRebuild.AStopWhilePausedPublishesTheStoppedStatesAndEnds,
+.AStopDuringTheRebuildEndsAsAStop, .ARebuildWritesNoNotInitAndCarriesEveryKeptPoint (+mutant
+skip carry), .RetiredObjectsLiveUntilReleased (asan), .ACallOutOfPhaseIsRefused.
