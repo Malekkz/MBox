@@ -221,7 +221,16 @@ enum class FailSafeAction : std::uint8_t {
 // never compiled: the framework sets it for the open that follows a
 // generation change, so that an output both versions have is requested at
 // `start_level`, the level this process wrote last (13.5; D-355).
-enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE, LEVEL };
+// NOT_REQUESTED is never compiled either: the stop step sets it for each
+// output it does not write, and the backend then does not request the line
+// (13.4, 13.5; D-411).
+enum class AtStart : std::uint8_t {
+    NOT_COMPILED = 0,
+    HOLD,
+    SAFE,
+    LEVEL,
+    NOT_REQUESTED
+};
 
 struct OutputFailSafe {
     FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;

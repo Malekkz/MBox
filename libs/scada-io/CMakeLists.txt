@@ -11,6 +11,7 @@ scada_add_library(scada-io
     src/iio_backend.cpp
     src/iio_sysfs.cpp
     src/io_hal.cpp
+    src/open_level.cpp
     src/process.cpp
     src/profile.cpp
     src/run.cpp

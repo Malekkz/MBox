@@ -325,6 +325,19 @@ TEST_F(TestHalChannelTest, FailuresAreScripted) {
     EXPECT_EQ(results[0], HalWriteResult::NOT_WRITTEN);
 }
 
+// An output that is not requested (13.4; D-411) is opened at no level,
+// whatever its safe value and the open's kind.
+TEST(OpensAtSafe, NeverForAnOutputNotRequested) {
+    CompiledOutput output;
+    output.fail_safe.safe = OrderChoice{};
+    for (const OpenKind kind : {OpenKind::START, OpenKind::REOPEN}) {
+        output.fail_safe.at_start = AtStart::SAFE;
+        EXPECT_TRUE(opens_at_safe(output, kind));
+        output.fail_safe.at_start = AtStart::NOT_REQUESTED;
+        EXPECT_FALSE(opens_at_safe(output, kind));
+    }
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace

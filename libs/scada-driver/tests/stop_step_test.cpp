@@ -240,10 +240,32 @@ TEST_F(StopStepTest, ADisabledDeviceOfAnEnabledChannelIsSkipped) {
     EXPECT_EQ(count_with(logged(), "lamp_cmd"), 0U);
 }
 
-// Every output is requested as hold whatever its `at_start`: the horn's
-// `at_start: safe` would drive it low at the open, and its on_shutdown is
-// hold, so the step must leave it high.
-TEST_F(StopStepTest, EveryOutputIsOpenedAsHoldWhateverItsAtStart) {
+// `on_shutdown: hold` is "not touched" (CS B.4; the committee's Q3 on
+// 107-g3, D-411): the horn's line, left an input by a reset, stays one. Its
+// neighbour is requested and written.
+TEST_F(StopStepTest, TheLineOfAHoldOutputIsNotRequested) {
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+}
+
+// Nor is that of an output the step may not write.
+TEST_F(StopStepTest, TheLineOfAnOutputNotCarriedOutIsNotRequested) {
+    lines_hal_.holds_outputs = true;
+    compile("");
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.held, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+}
+
+// No output's `at_start` is applied: the horn's `at_start: safe` would
+// drive it low at the open, and its on_shutdown is hold, so the step must
+// leave it high.
+TEST_F(StopStepTest, NoOutputsAtStartIsApplied) {
     ASSERT_EQ(
         config_.channels.at(0).devices.at(0).outputs.at(1).fail_safe.at_start,
         AtStart::SAFE);
@@ -395,6 +417,29 @@ TEST_F(StopStepTest, ABlockedWriteIsTriedAgainOnTheOpenChannel) {
     EXPECT_EQ(lines_hal_.closes, 1U);
     EXPECT_LT(lines_hal_.last_safe_call, lines_hal_.last_close_call);
     EXPECT_EQ(count_with(logged(), "io-safe-write-failed"), 0U);
+}
+
+// A try that fails before it touches a line (FAILED, no result set) is not
+// read as the OK of the try before (D-411): the horn, left by the first try,
+// is written by the third, and counted once.
+TEST_F(StopStepTest, AFailedTryNeverReadsAsTheLastTrysOk) {
+    std::string both = tree();
+    constexpr std::string_view HOLDS = "on_shutdown: hold";
+    both.replace(both.find(HOLDS), HOLDS.size(), "on_shutdown: safe");
+    config_ = compile_with(hal_, both).config;
+    lines_high();
+    lines_hal_.failed_at_write = 1;  // the first try: the horn not known
+    std::uint32_t tries = 1;
+    const StopStepReport report = run_stop_step(
+        hal_, config_, clock_, queue_.get(), [&](std::int64_t wait_ns) {
+            clock_.advance(wait_ns);
+            lines_hal_.failing_safe = ++tries == 2 ? 1U : 0U;
+        });
+    EXPECT_EQ(tries, 3U);
+    EXPECT_EQ(report.written, 2U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
 }
 
 // The tries end at the 5 s bound: one record per output, and the lines are

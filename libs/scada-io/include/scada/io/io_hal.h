@@ -8,9 +8,9 @@
 // `describe_channels` compiles the `io` keys of every backend
 // (configuration schemas contract annex B, 0.26.1) and gives the codes of
 // B.5: CW-660, CF-662, CF-663, CW-664, CF-665, CF-666, CF-667, CW-668, CF-669,
-// CF-670, CF-671 (in the check mode only), and the framework's CF-641 and
-// CF-642 for a key's value and a missing key (DI 17.1). The calls of the cycle
-// serve `backend: simulator` channels: from the shared state that
+// CF-670, CF-671 (in the check mode only), CF-672, and the framework's CF-641
+// and CF-642 for a key's value and a missing key (DI 17.1). The calls of the
+// cycle serve `backend: simulator` channels: from the shared state that
 // `SCADA_IO_SIM_STATE` names (DI 14, D-307; `scada/io/sim_state.h`), or,
 // without the variable, from the lines' private memory. A `gpio` channel's
 // inputs are read through the GPIO character device (107-g), an `iio`
@@ -70,6 +70,11 @@ inline constexpr std::uint16_t CF_NOT_APPLIED = 670;
 // that such a tree is not committed; a run-time compile marks the channel not
 // run (D-305).
 inline constexpr std::uint16_t CF_OUTPUT_NOT_SERVED = 671;
+// `invert: true` on a point of a scada-io channel, input or output: a
+// line's inversion is `active_low`, which the kernel applies to reads,
+// writes, `at_start` and the stop step alike; two inversions on one line
+// could cancel each other unseen (#664, D-363 amended).
+inline constexpr std::uint16_t CF_INVERT_ON_IO_LINE = 672;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
 // included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the
@@ -168,11 +173,13 @@ public:
     // call; the simulator places line by line). FAILED for a channel of another
     // backend (it is not run).
     //
-    // A `gpio` channel (inputs only, D-345): the chip found by its label
-    // and its input lines requested, those of disabled devices left out
-    // (3.5). FAILED or ABSENT as `gpio_backend.h` says, with one WARNING
-    // record of the reason ("gpio channel not opened", CHANNEL and REASON)
-    // each time the reason changes, not at every retry.
+    // A `gpio` channel (D-345, D-411): the chip found by its label and its
+    // lines requested, those of disabled devices left out (3.5); each
+    // output line in a request of its own, at its level by `kind` in the
+    // request itself, or for `hold` kept at the level read. FAILED or ABSENT as
+    // `gpio_backend.h` says, with one WARNING record of the reason ("gpio
+    // channel not opened", CHANNEL and REASON) each time the reason changes,
+    // not at every retry.
     //
     // An `iio` channel (analog inputs, D-403): the device found by its name
     // and each point's `<channel>_raw` attribute opened, those of disabled
@@ -200,29 +207,53 @@ public:
         const driver::CompiledChannel& channel,
         const driver::HalChannelState& state) const noexcept override;
 
+    // Main thread, after an OK open or reconfigure (DI 13.5; D-411). A `gpio`
+    // channel: the level read of each line requested for `hold`. A simulator
+    // channel: the line's level in the shared state, or low in the process's
+    // own memory, which starts so. An `iio` channel has no output:
+    // NOT_KNOWN. No system call, no allocation.
+    void found_levels(const driver::CompiledChannel& channel,
+                      const driver::HalChannelState& state,
+                      std::span<driver::LineLevel> out) const noexcept override;
+
     // Every backend's lines compared by their bindings (DI 13.5's
     // hand-over; D-404): `detail::classify_lines`.
     void classify_change(
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<driver::LineChange> out) const noexcept override;
 
-    // A simulator channel: its lines' levels, shared-state lines and
-    // debounce rebuilt for `next` through the correspondence, aside, then
-    // swapped in. A SAME or RECONFIGURE line keeps its level; a SAME input
-    // its debounce, a RECONFIGURE one the new debounce; a REPLACE output is
-    // placed by its `at_start`, as a START open places it (with the shared
-    // state, reported). FAILED, `state` unchanged, without memory, for a
-    // line the shared state does not have, for `changes` not sized to
-    // `next`, or when the shared state refuses a placement. A `gpio`
-    // channel: FAILED until its write path (107-g3), which takes the
-    // fallback; any other backend: FAILED.
+    // The two halves of a hand-over (DI 13.5; D-404). A simulator
+    // channel: the first builds its lines' levels, shared-state lines and
+    // debounce for `next` through the correspondence, aside in `state`: a
+    // SAME or RECONFIGURE line keeps its level; a SAME input its debounce, a
+    // RECONFIGURE one its state with the new duration. It releases nothing,
+    // as a simulated line has no holder. FAILED, `state` unchanged: without
+    // memory, for a line the shared state does not have, or for `changes`
+    // not sized to `next`. The second places each REPLACE output by its
+    // `at_start`, as a START open does (with the shared state, reported),
+    // and takes the new lines. FAILED: without the first, a second time, or
+    // when the shared state refuses a placement.
+    //
+    // A `gpio` channel (107-g3; `gpio_release` and `gpio_reconfigure` of
+    // `gpio_backend.h`): the first finds the new channel's lines and builds
+    // its requests, then closes the requests not kept; the second makes
+    // them. FAILED with one WARNING record of the reason ("gpio channel not
+    // handed over", CHANNEL, REASON and, when it concerns some, POINTS).
+    //
+    // Any other backend, or two backends: both FAILED (`reconfigures`).
+    [[nodiscard]] driver::HalStatus release_lines(
+        const driver::CompiledChannel& old, const driver::CompiledChannel& next,
+        std::span<const driver::LineChange> changes,
+        driver::HalChannelState& state) const noexcept override;
     [[nodiscard]] driver::HalStatus reconfigure_channel(
         const driver::CompiledChannel& old, const driver::CompiledChannel& next,
         std::span<const driver::LineChange> changes,
         driver::HalChannelState& state) const noexcept override;
-    // The simulator reconfigures; `gpio` and `iio` do not yet (107-g3).
+    // True for two simulator channels and for two `gpio` channels; `iio`
+    // does not reconfigure yet.
     [[nodiscard]] bool reconfigures(
-        const driver::CompiledChannel& channel) const noexcept override;
+        const driver::CompiledChannel& old,
+        const driver::CompiledChannel& next) const noexcept override;
 
     // Scan thread. A `gpio` channel: one `get values` call per line
     // request, one sample per input line, a line whose debounce the kernel
@@ -243,7 +274,10 @@ public:
         const driver::CompiledChannel& channel, driver::HalChannelState& state,
         driver::SampleSink& out) const noexcept override;
 
-    // Scan thread. A `gpio` or `iio` channel has no output: FAILED.
+    // Scan thread. A `gpio` channel: one `set values` call per write; GONE
+    // when the chip was unplugged; another error is that write's result
+    // alone, and FAILED if a line's level is then not known
+    // (`gpio_backend.h`). An `iio` channel has no output: FAILED.
     //
     // A simulator channel: stores each write's level and, with the shared
     // state, reports it; REFUSED for a write that does not name an output line
@@ -271,7 +305,7 @@ private:
     void refuse(const driver::CompiledChannel& channel,
                 std::string_view why) const noexcept;
     [[nodiscard]] driver::HalStatus open_gpio(
-        const driver::CompiledChannel& channel,
+        const driver::CompiledChannel& channel, driver::OpenKind kind,
         std::unique_ptr<driver::HalChannelState>& state) const noexcept;
     [[nodiscard]] driver::HalStatus open_iio(
         const driver::CompiledChannel& channel,
@@ -286,6 +320,12 @@ private:
     // in the decode, once per change (D-350). May throw std::bad_alloc.
     void note_decode(const driver::CompiledChannel& channel,
                      const detail::GpioOpened& opened) const;
+    // A half of a `gpio` hand-over's status, OK or FAILED, with its records:
+    // the WARNING of a failure, or the NOTICE of note_decode for the
+    // requests made again.
+    [[nodiscard]] driver::HalStatus note_hand_over(
+        const driver::CompiledChannel& next,
+        const detail::GpioOpened& outcome) const noexcept;
 
     const driver::Clock* clock_;
     Logger* logger_;

@@ -1,0 +1,607 @@
+// 13.1's slow calls on the scan thread (driver interface contract 13.1,
+// 11.3; D-359, D-410; #107 slice 107-f2b-1): the window that wants a
+// channel moved to a helper where the rule is armed, and the counted and
+// alarmed slow calls where it is not (`io-slow-calls`). The move itself is
+// 107-f2b-2's. Review by a person: fail-safe output behaviour.
+#include "channel_opener.h"
+#include "channel_thread.h"
+#include "command_link.h"
+#include "compile_fixture.h"
+#include "fail_safe.h"
+#include "hal_fixture.h"
+#include "helper_mailbox.h"
+#include "scada/common/fd.h"
+#include "scada/common/log.h"
+#include "scada/common/realtime.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
+#include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
+#include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/tag_value.h"
+#include "scada/tag/scada_tag.h"
+#include "scan_engine.h"
+#include "scan_hosts.h"
+#include "scan_runner.h"
+#include "sim_transport.h"
+#include "tag_writer.h"
+#include "test_hal.h"
+
+#include <gtest/gtest.h>
+#include <sys/eventfd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace scada::driver {
+namespace {
+
+using detail::ChannelOpener;
+using detail::ControlRead;
+using detail::Order;
+using detail::OrderLink;
+using detail::ScanChannel;
+using detail::ScanEngine;
+using test::compile_with;
+using test::ControlHost;
+using test::HalCompiled;
+using test::RecordingTags;
+using test::StepClock;
+using test::TestHal;
+using test::TestLines;
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+constexpr std::size_t CAPACITY = 8;
+constexpr std::int64_t SLOW_NS = 2 * detail::SLOW_HAL_CALL_NS;
+constexpr std::chrono::seconds WAIT{30};
+
+// d1 with an input and an output, as the other scan tests have it.
+std::string tree() {
+    return test::one_device(
+               "          - { name: button, address: { line: 3, direction: "
+               "input } }\n"
+               "          - { name: lamp, access: rw, storage: volatile, "
+               "address: { line: 5, direction: output, at_start: hold } }\n") +
+           "outputs:\n"
+           "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+           "target: d1.lamp, no_feedback: true, on_shutdown: safe, "
+           "on_control_loss: { action: safe, after: 0s }, "
+           "on_generation_change: hold }\n";
+}
+
+// --- The window, on the engine
+// ------------------------------------------------------
+
+// The engine over the channel the opener placed on the scan thread, its
+// rule armed or not; each slow read takes SLOW_NS on the test's clock.
+class SlowCallWindowTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        HalCompiled compiled = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+        config_ = std::move(compiled.config);
+        ASSERT_TRUE(wake_.valid());
+        ASSERT_TRUE(link_.open(wake_.get()).ok());
+        opener_ =
+            std::make_unique<ChannelOpener>(hal_, config_.channels, clock_);
+        lines_.before_read = [this] {
+            if (slow_) {
+                clock_.advance(SLOW_NS);
+            }
+        };
+        lines_.before_write = [this] {
+            if (slow_write_) {
+                clock_.advance(SLOW_NS);
+            }
+        };
+        lines_.before_safe = [this] {
+            if (slow_safe_) {
+                clock_.advance(SLOW_NS);
+            }
+        };
+        opener_->set_helper_host(&helpers_);
+    }
+
+    // Opened with `reason`, the engine built with its rule `armed`, and the
+    // state taken over with a fast read.
+    void open(bool armed, PlacementReason reason) {
+        lines_.placement.reason = reason;
+        lines_.placement.helper = reason == PlacementReason::AUTO_OFF_PLATFORM;
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .slot = &opener_->slot(0),
+                        .mailbox = &opener_->mailbox(0),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made = ScanEngine::create(hal_, channels, clock_,
+                                       detail::FailSafeSettings{.grace_ns = 0});
+        ASSERT_TRUE(made.ok());
+        engine_ = std::move(made).value();
+        engine_->arm_slow_rule(armed);
+        engine_->scan();
+        if (!lines_.placement.helper) {
+            ASSERT_EQ(engine_->counts(0).reads, 1U);
+        }
+    }
+    // One cycle whose write_outputs call is slow: an order of the lamp is
+    // taken and written in it; with `slow_read`, its read is slow too.
+    void slow_write(bool slow_read) {
+        Order order{};
+        order.ticket = ++tickets_;
+        order.device = 0;
+        order.point = 1;  // d1's lamp
+        order.output = 0;
+        order.list = OrderList::ON;
+        order.epoch = link_.device(0).epoch();
+        order.request.source = SCADA_SOURCE_OPERATOR;
+        order.request.expiry_mono_ns = clock_.monotonic_ns() + 10'000'000'000;
+        order.value.written = bool_value(true);
+        ASSERT_TRUE(link_.admit(order));
+        slow_write_ = true;
+        slow_ = slow_read;
+        engine_->scan();
+        slow_write_ = false;
+        slow_ = false;
+        ASSERT_EQ(counts().orders_written, tickets_);
+    }
+    // One cycle whose set_safe_state call is slow: control is lost, and the
+    // lamp's row writes it safe at once.
+    void slow_safe() {
+        host_.set(true, ControlRead::DOWN);
+        slow_safe_ = true;
+        engine_->scan();
+        slow_safe_ = false;
+        ASSERT_EQ(counts().safe_writes, 1U);
+    }
+    // One exchange of a helper channel whose read is slow: posted, served
+    // by the test as the helper would, and its result applied.
+    void slow_helper_read() {
+        engine_->scan();
+        ASSERT_NE(helpers_.state, nullptr);
+        slow_ = true;
+        (void)detail::serve_request(hal_, config_.channels.at(0),
+                                    *helpers_.state, opener_->mailbox(0),
+                                    clock_);
+        slow_ = false;
+        engine_->scan();
+    }
+    // `fast` fast cycles, then one whose read is slow.
+    void slow_after(std::uint64_t fast) {
+        for (std::uint64_t each = 0; each < fast; ++each) {
+            engine_->scan();
+        }
+        slow_ = true;
+        engine_->scan();
+        slow_ = false;
+    }
+    [[nodiscard]] detail::ScanCounts counts() const {
+        return engine_->counts(0);
+    }
+    // The slowest scan-thread slow call since the last take (MAX_US).
+    [[nodiscard]] std::int64_t slowest() {
+        return engine_->take_slow_max_ns(0);
+    }
+
+private:
+    TestLines lines_;
+    TestHal hal_{lines_};
+    CompiledConfig config_;
+    StepClock clock_;
+    RecordingTags tags_;
+    ControlHost host_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    OrderLink link_{CAPACITY, 1};
+    std::unique_ptr<ChannelOpener> opener_;
+    std::unique_ptr<ScanEngine> engine_;
+    // Gives a helper channel's state to the test, which serves it.
+    class Helpers final : public detail::HelperHost {
+    public:
+        [[nodiscard]] bool give_to_helper(
+            std::size_t /*index*/, HalChannelState& given) noexcept override {
+            state = &given;
+            return true;
+        }
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): read by the fixture
+        HalChannelState* state = nullptr;
+    };
+    Helpers helpers_;
+    std::uint64_t tickets_ = 0;
+    bool slow_ = false;
+    bool slow_write_ = false;
+    bool slow_safe_ = false;
+};
+
+// 3 slow calls within 1,000 cycles, the rule armed: the channel is to move
+// (D-410). Two are not enough.
+TEST_F(SlowCallWindowTest, ThreeSlowCallsInTheWindowWantAMove) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    EXPECT_TRUE(counts().slow_rule_armed);
+    slow_after(0);
+    slow_after(10);
+    EXPECT_FALSE(counts().move_wanted);
+    slow_after(10);
+    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_EQ(counts().slow_calls, 3U);
+}
+
+// The window is 1,000 cycles: the third slow call 999 cycles after the
+// first is in it.
+TEST_F(SlowCallWindowTest, TheThirdCall999CyclesAfterTheFirstIsInTheWindow) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_after(0);
+    slow_after(0);
+    slow_after(997);  // 999 cycles after the first
+    EXPECT_TRUE(counts().move_wanted);
+}
+
+// 1,000 cycles apart is out of it; the window slides, so a fourth call
+// soon after makes three within it.
+TEST_F(SlowCallWindowTest, TheThirdCall1000CyclesAfterTheFirstIsNot) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_after(0);
+    slow_after(499);  // 500 cycles after the first
+    slow_after(499);  // 1,000 cycles after the first
+    EXPECT_FALSE(counts().move_wanted);
+    slow_after(0);  // 501 cycles after the second
+    EXPECT_TRUE(counts().move_wanted);
+}
+
+// Each call counts (D-410): a slow write_outputs call is in the window as
+// a slow read is.
+TEST_F(SlowCallWindowTest, ASlowWriteOutputsCallIsInTheWindow) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_write(false);
+    ASSERT_FALSE(HasFatalFailure());
+    slow_after(0);
+    EXPECT_FALSE(counts().move_wanted);
+    slow_after(0);
+    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_EQ(counts().scan_slow_calls, 3U);
+}
+
+// So is a slow set_safe_state call.
+TEST_F(SlowCallWindowTest, ASlowSetSafeStateCallIsInTheWindow) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_safe();
+    ASSERT_FALSE(HasFatalFailure());
+    slow_after(0);
+    EXPECT_FALSE(counts().move_wanted);
+    slow_after(0);
+    EXPECT_TRUE(counts().move_wanted);
+    EXPECT_EQ(counts().scan_slow_calls, 3U);
+}
+
+// Two slow calls in one cycle count as two (13.1: "calls"; D-410).
+TEST_F(SlowCallWindowTest, TwoSlowCallsInOneCycleCountAsTwo) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_write(true);  // a slow write and a slow read
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(counts().scan_slow_calls, 2U);
+    EXPECT_FALSE(counts().move_wanted);
+    slow_after(0);
+    EXPECT_TRUE(counts().move_wanted);
+}
+
+// A helper's calls may sleep on a bus: they are counted as slow calls, but
+// are not the scan thread's, so they are neither the window nor
+// `io-slow-calls`' (D-410; the C++ review of PR 660).
+TEST_F(SlowCallWindowTest, AHelperChannelsSlowCallsAreNotTheScanThreads) {
+    open(true, PlacementReason::AUTO_OFF_PLATFORM);
+    for (int each = 0; each < 5; ++each) {
+        slow_helper_read();
+        ASSERT_FALSE(HasFatalFailure());
+    }
+    EXPECT_GE(counts().slow_calls, 3U);
+    EXPECT_EQ(counts().scan_slow_calls, 0U);
+    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_EQ(slowest(), 0);
+}
+
+// Under the normal scheduler (the rule not armed): counted, never wanted.
+TEST_F(SlowCallWindowTest, UnarmedSlowCallsAreCountedOnly) {
+    open(false, PlacementReason::AUTO_PLATFORM);
+    EXPECT_FALSE(counts().slow_rule_armed);
+    for (int each = 0; each < 5; ++each) {
+        slow_after(0);
+    }
+    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_EQ(counts().slow_calls, 5U);
+}
+
+// An explicit `every_cycle` stays on the scan thread whatever its calls
+// take: the rule is not armed for it.
+TEST_F(SlowCallWindowTest, AnExplicitEveryCycleIsNeverWanted) {
+    open(true, PlacementReason::SCAN_EXPLICIT);
+    EXPECT_FALSE(counts().slow_rule_armed);
+    for (int each = 0; each < 5; ++each) {
+        slow_after(0);
+    }
+    EXPECT_FALSE(counts().move_wanted);
+    EXPECT_EQ(counts().slow_calls, 5U);
+}
+
+// --- The runner: the records
+// ---------------------------------------------------------
+
+// The records a Logger's sink received, as "MESSAGE|KEY=value|...".
+class Lines {
+public:
+    void add(std::string line) {
+        const std::scoped_lock lock(mutex_);
+        lines_.push_back(std::move(line));
+    }
+    [[nodiscard]] std::vector<std::string> snapshot() {
+        const std::scoped_lock lock(mutex_);
+        return lines_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+class LinesSink final : public LogSink {
+public:
+    explicit LinesSink(Lines& lines) : lines_(&lines) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        std::string line(record.message);
+        for (const LogField& field : record.fields) {
+            line.append("|").append(field.key).append("=").append(field.value);
+        }
+        lines_->add(std::move(line));
+        return {};
+    }
+
+private:
+    Lines* lines_;
+};
+
+std::size_t count_with(const std::vector<std::string>& lines,
+                       std::string_view part) {
+    std::size_t count = 0;
+    for (const std::string& line : lines) {
+        if (line.find(part) != std::string::npos) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// MAX_US of the first `io-slow-calls` record, or -1 when there is none or it
+// has no such field.
+std::int64_t slow_calls_max_us(const std::vector<std::string>& lines) {
+    const auto record =
+        std::ranges::find_if(lines, [](const std::string& line) {
+            return line.find("MESSAGE_ID=io-slow-calls") != std::string::npos;
+        });
+    if (record == lines.end()) {
+        return -1;
+    }
+    constexpr std::string_view FIELD = "|MAX_US=";
+    const std::size_t field_at = record->find(FIELD);
+    if (field_at == std::string::npos) {
+        return -1;
+    }
+    return static_cast<std::int64_t>(
+        std::stoll(record->substr(field_at + FIELD.size())));
+}
+
+template <typename Done>
+[[nodiscard]] bool eventually(Done done) {
+    const auto deadline = std::chrono::steady_clock::now() + WAIT;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// What the scan thread is given for tree()'s one channel, without a tag
+// file: its context of none refuses every handle.
+std::vector<detail::ScanBegin> one_channel_begin() {
+    constexpr std::size_t POINTS = 2;
+    constexpr std::size_t OUTPUTS = 1;
+    std::vector<detail::ScanBegin> begins(1);
+    detail::PointHandles& points = begins.front().points;
+    points.first = {0};
+    points.handles.assign(POINTS, 1);
+    points.bit_first.assign(POINTS, 0);
+    points.panels.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    points.panel_first = {0};
+    points.fail_safes.assign(OUTPUTS, SCADA_INVALID_HANDLE);
+    begins.front().watch.first = {0};
+    begins.front().watch.outputs.resize(OUTPUTS);
+    return begins;
+}
+
+// A scan runner with a scan thread under the normal scheduler (no
+// SCHED_FIFO is asked for) on the system's clock, the channel placed on the
+// scan thread by `auto`. The test makes reads slow by spinning in them.
+class SlowCallRunnerTest : public ::testing::Test {
+protected:
+    // Started; `assumed`: the tests' assumption of realtime (D-410).
+    void start(bool assumed) {
+        make_logger();
+        ASSERT_FALSE(HasFatalFailure());
+        compiled_ = compile_with(hal_, tree());
+        ASSERT_TRUE(compiled_.status.ok()) << compiled_.errors;
+        lines_hal_.placement.reason = helper_
+                                          ? PlacementReason::AUTO_OFF_PLATFORM
+                                          : PlacementReason::AUTO_PLATFORM;
+        lines_hal_.placement.helper = helper_;
+        // Set before the scan runs: only `slow_left_` changes from here on.
+        lines_hal_.before_read = [this] { spin_if_slow(); };
+        runner_.assume_realtime_for_tests(assumed);
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, compiled_.config.channels, clock_, 0,
+                                main_queue_, scan_queue_)
+                        .ok());
+        scan().begin(one_channel_begin());
+        ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
+        ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
+    }
+
+    void make_logger() {
+        Result<Logger> logger = Logger::create(
+            std::make_unique<LinesSink>(lines_), {.component = "unit-test"});
+        ASSERT_TRUE(logger.ok());
+        logger_ = std::make_unique<Logger>(std::move(logger).value());
+        // One queue per producer: the main thread's and the scan's.
+        Result<std::shared_ptr<LogQueue>> main_made = logger_->make_queue(16);
+        Result<std::shared_ptr<LogQueue>> scan_made = logger_->make_queue(16);
+        ASSERT_TRUE(main_made.ok() && scan_made.ok());
+        main_queue_ = main_made.value();
+        scan_queue_ = scan_made.value();
+    }
+
+    void TearDown() override {
+        if (thread_ != nullptr) {
+            thread_->request_stop();
+            EXPECT_TRUE(
+                eventually([&] { return thread_->join_if_returned(); }));
+            (void)runner_.close_all();
+        }
+        runner_.release();
+    }
+
+    // The next `count` reads are slow; true once the scan has counted that
+    // many slow calls.
+    [[nodiscard]] bool slow_reads(std::uint64_t count) {
+        const std::uint64_t before = scan().counts(0).slow_calls;
+        slow_left_.store(count);
+        return eventually(
+            [&] { return scan().counts(0).slow_calls >= before + count; });
+    }
+    [[nodiscard]] detail::ScanThread& scan() {
+        return dynamic_cast<detail::ScanThread&>(*thread_);
+    }
+    [[nodiscard]] std::vector<std::string> logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return lines_.snapshot();
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive
+    SystemClock clock_;
+    detail::ScanRunner runner_{hal_, 1'000'000, nullptr};
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+private:
+    // On the scan thread, at the start of each read.
+    void spin_if_slow() {
+        if (slow_left_.load() == 0) {
+            return;
+        }
+        slow_left_.fetch_sub(1);
+        const std::int64_t until = clock_.monotonic_ns() + SLOW_NS;
+        while (clock_.monotonic_ns() < until) {
+            std::this_thread::yield();
+        }
+    }
+
+    TestLines lines_hal_;
+    TestHal hal_{lines_hal_};
+    HalCompiled compiled_;
+    Lines lines_;
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> main_queue_;
+    std::shared_ptr<LogQueue> scan_queue_;
+    std::unique_ptr<detail::ChannelThread> thread_;
+    std::atomic<std::uint64_t> slow_left_{0};
+
+protected:
+    // Set before start(): the channel placed on a helper by `auto`.
+    // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): set by the tests
+    bool helper_ = false;
+};
+
+// Under the normal scheduler the rule is not armed: the slow calls are
+// counted and alarmed, `io-slow-calls` with the channel, the count and the
+// cycles, and the channel is never wanted on a helper (13.1, 11.3).
+TEST_F(SlowCallRunnerTest, UnderTheNormalSchedulerSlowCallsAreLoggedNotMoved) {
+    start(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    (void)runner_.poll(clock_.monotonic_ns());
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-calls|CHANNEL=c1|"), 1U);
+    EXPECT_EQ(count_with(lines, "|CYCLES="), 1U);
+    // The slowest of them, at least the 2 ms each spun (D-410).
+    EXPECT_GE(slow_calls_max_us(lines), 2'000);
+    EXPECT_FALSE(scan().counts(0).move_wanted);
+    EXPECT_EQ(count_with(lines, "io-realtime-assumed"), 0U);
+}
+
+// Limited per channel (D-148): the first record at once, the slow calls of
+// the next 10 s held for one summary.
+TEST_F(SlowCallRunnerTest, TheRecordsAreLimitedToOnePer10Seconds) {
+    start(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(1));
+    const std::int64_t first = clock_.monotonic_ns();
+    (void)runner_.poll(first);
+    ASSERT_TRUE(slow_reads(2));
+    (void)runner_.poll(first + 1'000'000'000);
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 1U);
+    (void)runner_.poll(first + 11'000'000'000);
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 2U);
+}
+
+// A helper channel's slow calls are not the scan thread's: no
+// `io-slow-calls` (D-410; the C++ review of PR 660).
+TEST_F(SlowCallRunnerTest, AHelperChannelsSlowCallsAreNotLogged) {
+    helper_ = true;
+    start(false);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    (void)runner_.poll(clock_.monotonic_ns());
+    (void)runner_.poll(clock_.monotonic_ns() + 11'000'000'000);
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
+    EXPECT_EQ(scan().counts(0).scan_slow_calls, 0U);
+    EXPECT_FALSE(scan().counts(0).move_wanted);
+}
+
+// The tests' assumption of realtime (D-410) arms the rule without
+// SCHED_FIFO: it is logged at the scan's start, the real policy is not
+// changed, and 3 slow calls want the move. Until the move is built
+// (107-f2b-2) they are logged `io-slow-calls` too, so that a unit under
+// SCHED_FIFO is never silent (SCADA's condition on PR 660).
+TEST_F(SlowCallRunnerTest, TheTestsAssumptionArmsTheRuleAndIsLogged) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(scan().counts(0).slow_rule_armed);
+    ASSERT_TRUE(slow_reads(3));
+    EXPECT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
+    (void)runner_.poll(clock_.monotonic_ns());
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-realtime-assumed"), 1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-slow-calls"), 1U);
+    bool applied = true;
+    ASSERT_TRUE(detail::ScanThread::realtime_decided(&scan(), applied));
+    EXPECT_FALSE(applied);  // the real policy, unchanged
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+}  // namespace
+}  // namespace scada::driver

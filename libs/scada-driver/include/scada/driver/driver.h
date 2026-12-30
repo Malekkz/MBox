@@ -326,6 +326,14 @@ struct DriverSettings {
     // from what a reload's own steps do (D-320). A look of the watch, a
     // retry and the look after a reload are not held. Empty: never held.
     std::function<bool()> running_poll_gate;
+    // For tests only, never set by a production command line (D-410): the
+    // scan thread of local I/O arms 13.1's slow-call rule as if SCHED_FIFO
+    // had been applied, whatever its scheduling. The policy itself is not
+    // changed: `io-scan-realtime` and the system tags report the real one,
+    // and `io-realtime-assumed` (WARNING) is logged at the scan's start.
+    // Only `scada-drv-scan-test`'s parser sets it; `scada-io`'s and the
+    // drivers' parsers refuse `--assume-realtime`.
+    bool assume_realtime_for_tests = false;
     // For tests only: re-times of the scan thread, in order, each asked for
     // once by the main thread at its first heartbeat wake after the scan
     // thread's progress reaches it (D-323). The scan takes each at its next

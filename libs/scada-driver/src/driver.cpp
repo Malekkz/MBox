@@ -544,7 +544,11 @@ public:
           // `assign_local` then gives the file's.
           scan_(std::make_unique<detail::ScanRunner>(
               hal, settings_.scan_period_ns.value_or(DEFAULT_SCAN_PERIOD_NS))),
-          runner_(scan_.get()) {}
+          runner_(scan_.get()) {
+        // Before any scan thread is made (D-410): set by a test's command
+        // line only.
+        scan_->assume_realtime_for_tests(settings_.assume_realtime_for_tests);
+    }
 
     ~Impl() {
         // The command thread first (DI 10): bounded, it closes its queues

@@ -679,9 +679,48 @@ void refuse_not_applied(Describer& describer, NodeId address,
     }
 }
 
+// `invert: true` at `node` (a point, or one of its `bits`): CF-672 at the
+// key, with `name` in the message.
+void refuse_inverted(Describer& describer, NodeId node, std::string_view name) {
+    const std::optional<NodeId> invert = describer.child(node, "invert");
+    if (!invert) {
+        return;
+    }
+    const Result<bool> read = conf::to_bool(describer.document(), *invert);
+    if (read.ok() && read.value()) {
+        describer.refuse(CF_INVERT_ON_IO_LINE, *invert,
+                         std::string(name) +
+                             ": invert is not used on scada-io lines; use "
+                             "active_low");
+    }
+}
+
+// `invert: true` on a scada-io point, input or output, or on one of its
+// `bits` (CF-672, #664): the framework compiles both for every protocol
+// (CS 4.7, 5.4), but a local line's inversion is `active_low`. `invert:
+// false`, the default, changes nothing and is accepted; a value that is not
+// a bool is the framework's CF-641.
+void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+    refuse_inverted(describer, node, name);
+    const std::optional<NodeId> bits = describer.child(node, "bits");
+    if (!bits || describer.document().kind(*bits) != NodeKind::MAP) {
+        return;
+    }
+    for (const conf::Entry& bit : describer.document().entries(*bits)) {
+        if (describer.document().kind(bit.value) != NodeKind::MAP) {
+            continue;  // a bare name: no `invert`
+        }
+        const std::optional<NodeId> bit_name =
+            describer.child(bit.value, "name");
+        refuse_inverted(describer, bit.value,
+                        bit_name ? describer.scalar(*bit_name) : name);
+    }
+}
+
 // One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
                     std::string_view channel_name, CompiledPoint& out) {
+    refuse_invert(describer, node, out.name);
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
