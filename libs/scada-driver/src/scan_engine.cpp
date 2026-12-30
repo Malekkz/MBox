@@ -262,6 +262,57 @@ void ScanEngine::carry_from(const ScanEngine& old,
             channel.states[point] = before.states[from];
             channel.written[point] = before.written[from];
         }
+        carry_rows(old, channel, before, each);
+    }
+    // The grace is not started again by a reload (SCADA): the old table's
+    // attach time is kept.
+    if (table_ != nullptr && old.table_ != nullptr) {
+        table_->carry_attach(*old.table_);
+    }
+}
+
+std::uint32_t ScanEngine::row_at_point(const Channel& channel,
+                                       std::uint32_t point) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size() &&
+                                   device < channel.first_point.size();
+         ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            if (channel.first_point[device] + each.outputs[output].point ==
+                point) {
+                return row_of(channel, device, output);
+            }
+        }
+    }
+    return NO_FAIL_SAFE_ROW;
+}
+
+void ScanEngine::carry_rows(const ScanEngine& old, const Channel& channel,
+                            const Channel& before,
+                            const EngineCarry& each) noexcept {
+    if (table_ == nullptr || old.table_ == nullptr) {
+        return;
+    }
+    const std::int64_t now = clock_->monotonic_ns();
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& outputs = compiled.devices[device];
+        for (std::uint32_t output = 0; output < outputs.outputs.size();
+             ++output) {
+            const std::size_t point =
+                channel.first_point[device] + outputs.outputs[output].point;
+            if (point >= each.old_points.size() ||
+                each.old_points[point] == NO_CARRY) {
+                continue;  // a new output: a new row
+            }
+            const std::uint32_t row = row_of(channel, device, output);
+            const std::uint32_t old_row =
+                row_at_point(before, each.old_points[point]);
+            if (row != NO_FAIL_SAFE_ROW && old_row != NO_FAIL_SAFE_ROW) {
+                table_->carry(row, *old.table_, old_row, now);
+            }
+        }
     }
 }
 
