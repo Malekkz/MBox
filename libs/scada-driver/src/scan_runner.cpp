@@ -845,6 +845,15 @@ Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
                            std::vector<ScanBegin> begins,
                            std::vector<EngineCarry> carry, int priority,
                            std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (const Status prepared = prepare_rebuild(channels); !prepared.ok()) {
+        return prepared;
+    }
+    return start_rebuild(channels, std::move(begins), std::move(carry),
+                         priority, std::move(scan_log));
+}
+
+Status ScanRunner::prepare_rebuild(
+    std::span<const CompiledChannel> channels) noexcept {
     if (scan_ == nullptr || !scan_->paused() || next_ != nullptr ||
         channels.empty()) {
         return {StatusCode::FAILED_PRECONDITION, "the scan is not paused"};
@@ -861,6 +870,16 @@ Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
     }
     next_->opener->set_helper_host(this);
     next_->opener->set_log(log_);
+    return {};
+}
+
+Status ScanRunner::start_rebuild(std::span<const CompiledChannel> channels,
+                                 std::vector<ScanBegin> begins,
+                                 std::vector<EngineCarry> carry, int priority,
+                                 std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (scan_ == nullptr || !scan_->paused() || next_ == nullptr) {
+        return {StatusCode::FAILED_PRECONDITION, "no rebuild prepared"};
+    }
     if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
                         std::move(begins), std::move(carry))) {
         next_.reset();
@@ -1359,8 +1378,8 @@ void ScanRunner::generation_limit() noexcept {
 void ScanRunner::seed(const OutputAt& place, const OutputSeed& seed) noexcept {
     // In the channel's slot, not the engine: the scan thread may not have
     // built its engine yet (D-404's hazard 5).
-    if (opener_) {
-        opener_->seed(place, seed);
+    if (ChannelOpener* const opener = target_opener()) {
+        opener->seed(place, seed);
     }
 }
 

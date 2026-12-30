@@ -505,6 +505,16 @@ public:
                                  std::vector<ScanBegin> begins,
                                  std::vector<EngineCarry> carry, int priority,
                                  std::shared_ptr<LogQueue> scan_log) noexcept;
+    // `rebuild` in two (d2d-2): `prepare_rebuild` builds the opener and the
+    // records aside, then `seed`, `adopt_handed` and `reopen_next` go to
+    // that opener, so that the states handed over are in its slots before
+    // the rebuilt scan's first cycle; `start_rebuild` gives them to the scan.
+    [[nodiscard]] Status prepare_rebuild(
+        std::span<const CompiledChannel> channels) noexcept;
+    [[nodiscard]] Status start_rebuild(
+        std::span<const CompiledChannel> channels,
+        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry,
+        int priority, std::shared_ptr<LogQueue> scan_log) noexcept;
     // A rebuild was given, and `poll` has not yet seen it run.
     [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
     // Once the rebuild runs: frees what it retired, the old opener with
@@ -528,18 +538,27 @@ public:
     // back, for its close (13.5): never dropped.
     [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
         std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
-        if (!opener_) {
+        ChannelOpener* const opener = target_opener();
+        if (opener == nullptr) {
             return state;
         }
-        return opener_->adopt_handed(index, std::move(state));
+        return opener->adopt_handed(index, std::move(state));
     }
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device
     // answered GONE while its lines were held (KeptLines::reopens).
     void reopen_next(std::size_t index) noexcept {
-        if (opener_) {
-            opener_->reopen_next(index);
+        if (ChannelOpener* const opener = target_opener()) {
+            opener->reopen_next(index);
         }
+    }
+    // The opener `seed`, `adopt_handed` and `reopen_next` go to: a rebuild's
+    // prepared one, else the running one.
+    [[nodiscard]] ChannelOpener* target_opener() const noexcept {
+        if (next_ != nullptr && next_->opener != nullptr) {
+            return next_->opener.get();
+        }
+        return opener_.get();
     }
     // Main thread: what scada_tag_map_status returned just now, for rule 2
     // of control lost (#308; D-272), stamped with the clock given at the

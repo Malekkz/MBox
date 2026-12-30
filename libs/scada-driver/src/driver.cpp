@@ -1000,6 +1000,11 @@ private:
     void begin_local_reload(std::int64_t now) noexcept;
     [[nodiscard]] std::optional<RunEnd> reload_local(std::int64_t now) noexcept;
     [[nodiscard]] std::optional<RunEnd> local_paused(std::int64_t now) noexcept;
+    // In a rebuild, between its prepared opener and its start: the lines
+    // kept handed over to `target`'s channels, and the channels `reopened`
+    // (a rollback's) opened as reopens.
+    void hand_kept_over(const CompiledConfig& target,
+                        std::span<const std::size_t> reopened) noexcept;
     [[nodiscard]] std::optional<RunEnd> local_rebuilt(
         std::int64_t now) noexcept;
     // Whether a reload of local channels is past its ends and before its
@@ -4949,9 +4954,21 @@ std::optional<RunEnd> Driver::Impl::rebuild_local(
         made = {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
     }
     if (made.ok()) {
-        made =
-            scan_->rebuild(target.channels, std::move(begins), std::move(carry),
-                           target.io_priority.value_or(0), nullptr);
+        made = scan_->prepare_rebuild(target.channels);
+    }
+    if (made.ok()) {
+        // Before the rebuilt scan's first cycle (D-404's step 5): each
+        // channel held is handed over into the new opener's slot, or takes
+        // the fallback and opens as a reopen, the seeds before the states
+        // (hazard 5); a channel served with no state for a cycle would show
+        // its points as not open.
+        hand_kept_over(target,
+                       reload.rolling_back
+                           ? std::span<const std::size_t>(reload.reopens)
+                           : std::span<const std::size_t>{});
+        made = scan_->start_rebuild(target.channels, std::move(begins),
+                                    std::move(carry),
+                                    target.io_priority.value_or(0), nullptr);
     }
     if (!made.ok()) {
         // The scan is paused with its lines given up: no way back but the
@@ -4967,16 +4984,16 @@ std::optional<RunEnd> Driver::Impl::rebuild_local(
     return std::nullopt;
 }
 
-std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
+void Driver::Impl::hand_kept_over(
+    const CompiledConfig& target,
+    std::span<const std::size_t> reopened) noexcept {
     LiveReload& reload = *reload_;
-    // The rebuilt scan runs, its opener opens nothing yet (`poll_local`):
-    // each channel held is handed over, or takes the fallback and opens as
-    // a reopen (D-404's step 5), the seeds before the states (hazard 5).
     detail::KeptLines& kept = *reload.kept;
-    const CompiledConfig& target =
-        reload.rolling_back ? *config_ : *reload.config;
     kept.reconfigure(target, handover_failures_);
     for (const std::size_t index : kept.reopens()) {
+        scan_->reopen_next(index);
+    }
+    for (const std::size_t index : reopened) {
         scan_->reopen_next(index);
     }
     for (const detail::KeptLines::SeedAt& seeded : kept.take_seeds()) {
@@ -4991,10 +5008,13 @@ std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
     }
     kept.close();
     reload.kept.reset();
+}
+
+std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // The rebuilt scan runs, with the lines kept (`hand_kept_over`); its
+    // opener opens the rest once `poll_local` lets it.
     if (reload.rolling_back) {
-        for (const std::size_t index : reload.reopens) {
-            scan_->reopen_next(index);
-        }
         (void)scan_->release_retired();
         log(LogLevel::ERROR,
             "the reload's record could not be written after its outputs "

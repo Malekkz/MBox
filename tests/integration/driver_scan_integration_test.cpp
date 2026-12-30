@@ -958,6 +958,18 @@ TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     ASSERT_TRUE(reads("d1.button", 1));
     std::size_t blips = 0;
     const std::uint32_t button = handle("d1.button");
+    // Its changes so far: the rebuilt scan takes its state over (D-404),
+    // so the reload changes neither its value nor its quality nor its
+    // flags, not even for a moment.
+    const std::uint32_t changes = read(button).change_count;
+    // And its device's counters go on from where they were: no display
+    // shows a reload that keeps the device (SCADA).
+    const std::uint32_t requests_tag = handle("sys.dev.d1.requests");
+    constexpr std::uint64_t SOME_REQUESTS = 50;
+    ASSERT_TRUE(eventually(requests_tag, [](const scada_value& value) {
+        return value.value >= SOME_REQUESTS;
+    }));
+    const std::uint64_t requests = read(requests_tag).value;
     add_active(2, ID_B, INPUTS_SLOWER_RETRY, "20ms");
     EXPECT_TRUE(eventually(handle("sys.proc.io.config_id"),
                            [&](const scada_value& value) {
@@ -977,6 +989,13 @@ TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
     EXPECT_TRUE(scans_at(20 * NS_PER_MS));
+    EXPECT_EQ(read(button).change_count, changes)
+        << "the reload changed the input's tag";
+    ASSERT_TRUE(eventually(requests_tag, [requests](const scada_value& value) {
+        return value.value != requests;
+    }));
+    EXPECT_GT(read(requests_tag).value, requests)
+        << "the device's request count started again";
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
