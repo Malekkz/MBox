@@ -478,6 +478,30 @@ public:
                                 const Clock& clock, int priority,
                                 std::shared_ptr<LogQueue> main_log,
                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+    // The rebuild in place (d2d-1; D-404), main thread. `pause` asks the
+    // scan to pause (ScanThread::pause_for_rebuild); from then on `poll`
+    // opens nothing and logs nothing (C++ (c)) until it sees the rebuild
+    // run. False when the scan refused.
+    [[nodiscard]] bool pause() noexcept;
+    // Whether the scan paused, waiting for `rebuild`.
+    [[nodiscard]] bool paused() const noexcept {
+        return scan_ != nullptr && scan_->paused();
+    }
+    // Once paused, with every helper joined: the opener and the records
+    // for `channels` (which outlive them) are built aside, and the scan is
+    // given them (ScanThread::rebuild, with `carry`). `poll` swaps them in
+    // once it sees the rebuild run. RESOURCE_EXHAUSTED without memory;
+    // FAILED_PRECONDITION when not paused or a helper still runs.
+    [[nodiscard]] Status rebuild(std::span<const CompiledChannel> channels,
+                                 std::vector<ScanBegin> begins,
+                                 std::vector<EngineCarry> carry, int priority,
+                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+    // A rebuild was given, and `poll` has not yet seen it run.
+    [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
+    // Once the rebuild runs: frees what it retired, the old opener with
+    // the scan's old set, and allows the next pause. False when nothing is
+    // retired.
+    [[nodiscard]] bool release_retired() noexcept;
     // Main thread, outside the cycle: the opener's opens and retries
     // (13.5), then the devices' demotions logged (D-344), then the outputs
     // reopened at hold (io-output-level-uncertain; D-351), then the
@@ -616,6 +640,37 @@ private:
     };
     bool log_uncertain_record(const Uncertain& record) noexcept;
 
+    // What one assignment's channels need: the opener and the records kept
+    // by channel, device and output. Built aside for a rebuild, so that the
+    // swap is one move on the main thread (C++ (c)).
+    struct Records {
+        std::unique_ptr<ChannelOpener> opener;
+        std::vector<std::pair<std::size_t, std::size_t>> keys;
+        std::optional<DemotionLog> demotions;
+        std::vector<bool> kinds_logged;
+        std::optional<StallLog> stalls;
+        std::optional<StallLog> slow;
+        std::vector<std::uint64_t> slow_logged_cycles;
+        std::vector<std::pair<std::size_t, std::size_t>> output_keys;
+        std::vector<std::uint64_t> uncertain_seen;
+        std::optional<LogLimit> uncertain_limit;
+        std::span<const CompiledChannel> channels;
+        // The buffers one look reuses, with their room taken here.
+        std::vector<StallLog::Record> slow_records;
+        std::vector<DemotionLog::Record> records;
+        std::vector<StallLog::Record> stall_records;
+        std::vector<Uncertain> uncertain_records;
+        std::vector<std::unique_ptr<HelperThread>> helpers;
+    };
+    // May throw std::bad_alloc.
+    [[nodiscard]] Records make_records(
+        std::span<const CompiledChannel> channels, const Clock& clock) const;
+    // The records made the runner's: moves only.
+    void take(Records records) noexcept;
+    // `poll` while a rebuild runs: swaps the records in once the scan has
+    // rebuilt; true when it did (and the poll goes on).
+    [[nodiscard]] bool rebuilt() noexcept;
+
     const Hal* hal_;
     std::int64_t period_ns_;
     TagWakeFn wake_;
@@ -652,6 +707,14 @@ private:
     std::vector<std::uint64_t> uncertain_seen_;
     std::optional<LogLimit> uncertain_limit_;
     std::vector<Uncertain> uncertain_records_;
+
+    // The rebuild in place: the records built aside, the old engine whose
+    // journal is drained at the swap, the scan's rebuilds seen, and the
+    // old opener, alive as long as the scan's retired set.
+    std::unique_ptr<Records> next_;
+    ScanEngine* paused_engine_ = nullptr;
+    std::uint64_t rebuilds_seen_ = 0;
+    std::unique_ptr<ChannelOpener> retired_opener_;
 };
 
 }  // namespace scada::driver::detail

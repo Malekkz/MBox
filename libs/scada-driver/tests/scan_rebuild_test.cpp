@@ -7,6 +7,9 @@
 #include "channel_thread.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
+#include "scada/common/log.h"
+#include "scada/common/result.h"
+#include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
@@ -25,8 +28,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -302,6 +307,169 @@ TEST_F(ScanThreadRebuild, ARebuildWritesNoNotInitAndCarriesEveryKeptPoint) {
     EXPECT_EQ(seen.link, old->link);
     EXPECT_EQ(seen.connects, old_connects);
     EXPECT_EQ(seen.requests, old_requests);
+}
+
+// Two channels of `tree()`'s device, c1 and c2: another channel count.
+std::string two_channels() {
+    constexpr std::string_view OUTPUTS_KEY = "outputs:\n";
+    std::string text = tree();
+    const std::string one = text.substr(0, text.find(OUTPUTS_KEY));
+    std::string second = one.substr(one.find("  - protocol"));
+    for (const auto& [from, to] :
+         {std::pair<std::string_view, std::string_view>{"c1.yaml", "c2.yaml"},
+          {"name: c1", "name: c2"},
+          {"name: d1", "name: d2"}}) {
+        second.replace(second.find(from), from.size(), to);
+    }
+    text.insert(text.find(OUTPUTS_KEY), second);
+    return text;
+}
+
+// Every record a logger delivered: its message.
+class Records final : public LogSink {
+public:
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        const std::scoped_lock lock(mutex_);
+        try {
+            lines_.emplace_back(record.message);
+        } catch (...) {
+            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
+        }
+        return {};
+    }
+    [[nodiscard]] std::size_t size() {
+        const std::scoped_lock lock(mutex_);
+        return lines_.size();
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+};
+
+// The runner over one channel of `tree()`, running; `next_` has two.
+class ScanRunnerRebuild : public ::testing::Test {
+protected:
+    static constexpr std::size_t QUEUE_RECORDS = 64;
+
+    void SetUp() override {
+        make_log();
+        ASSERT_FALSE(HasFatalFailure());
+        compile();
+        ASSERT_FALSE(HasFatalFailure());
+        start();
+    }
+
+    void make_log() {
+        auto sink = std::make_unique<Records>();
+        records_ = sink.get();
+        Result<Logger> made =
+            Logger::create(std::move(sink), {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue =
+            logger_->make_queue(QUEUE_RECORDS);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+    }
+
+    void compile() {
+        first_ = compile_with(hal_, tree());
+        ASSERT_TRUE(first_.status.ok()) << first_.errors;
+        next_ = compile_with(hal_, two_channels());
+        ASSERT_TRUE(next_.status.ok()) << next_.errors;
+        ASSERT_EQ(next_.config.channels.size(), 2U);
+    }
+
+    // The scan over `first_`, reading.
+    void start() {
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, first_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        scan().begin(one_channel_begin());
+        (void)runner_.poll(clock_.monotonic_ns());
+        ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 2; }));
+    }
+
+    void TearDown() override {
+        thread_->request_stop();
+        EXPECT_TRUE(eventually([&] { return thread_->join_if_returned(); }));
+        (void)runner_.release_retired();
+        (void)runner_.close_all();
+        runner_.release();
+    }
+
+    [[nodiscard]] ScanThread& scan() {
+        return dynamic_cast<ScanThread&>(*thread_);
+    }
+
+    // The records the logger delivered so far.
+    [[nodiscard]] std::size_t logged() {
+        EXPECT_TRUE(logger_->flush(WAIT).ok());
+        return records_->size();
+    }
+
+    // Polls `times` times: each answers NEVER_NS.
+    void poll_quietly(int times) {
+        for (int poll = 0; poll < times; ++poll) {
+            EXPECT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
+        }
+    }
+
+    // `next_`'s two channels given to the paused scan.
+    void rebuild_two() {
+        std::vector<detail::ScanBegin> begins = one_channel_begin();
+        begins.push_back(one_channel_begin().front());
+        ASSERT_TRUE(runner_
+                        .rebuild(next_.config.channels, std::move(begins), {},
+                                 0, nullptr)
+                        .ok());
+    }
+
+    // Polls until `done`.
+    [[nodiscard]] bool polled_until(const std::function<bool()>& done) {
+        return eventually([&] {
+            (void)runner_.poll(clock_.monotonic_ns());
+            return done();
+        });
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): the parts the tests drive
+    TestLines lines_;
+    TestHal hal_{lines_};
+    StepClock clock_;
+    Records* records_ = nullptr;  // the logger's
+    std::unique_ptr<Logger> logger_;
+    std::shared_ptr<LogQueue> queue_;
+    HalCompiled first_;
+    HalCompiled next_;
+    detail::ScanRunner runner_{hal_, PERIOD_NS, nullptr};
+    std::unique_ptr<ChannelThread> thread_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+// C++ (c), test 6: between the pause and the main thread seeing the rebuild
+// run, the runner's poll opens nothing and logs nothing; then its records
+// are the new configuration's (here two channels where there was one),
+// which the polls after use, under the address sanitizer.
+TEST_F(ScanRunnerRebuild,
+       ThePollDuringThePauseLogsNothingAndThenUsesTheNewRecords) {
+    constexpr int POLLS = 10;
+    ASSERT_TRUE(runner_.pause());
+    ASSERT_TRUE(eventually([&] { return runner_.paused(); }));
+    const std::size_t before = logged();
+    poll_quietly(POLLS);
+    EXPECT_EQ(logged(), before);
+    rebuild_two();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
+    EXPECT_EQ(scan().channel_name(1), "c2");
+    EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
+    EXPECT_TRUE(runner_.release_retired());
 }
 
 }  // namespace

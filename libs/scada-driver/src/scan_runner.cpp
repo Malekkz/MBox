@@ -745,40 +745,7 @@ Status ScanRunner::assign(ChannelThread& thread,
     // release, before its opener went.
     (void)join_helpers();
     try {
-        opener_ = std::make_unique<ChannelOpener>(*hal_, channels, clock);
-        keys_.clear();
-        for (std::size_t index = 0; index < channels.size(); ++index) {
-            for (std::size_t device = 0;
-                 device < channels[index].devices.size(); ++device) {
-                keys_.emplace_back(index, device);
-            }
-        }
-        demotions_.emplace(keys_.size());
-        kinds_logged_.assign(keys_.size(), false);
-        stalls_.emplace(channels.size());
-        slow_.emplace(channels.size());
-        slow_records_.reserve(2 * channels.size());
-        slow_logged_cycles_.assign(channels.size(), 0);
-        helpers_.clear();
-        helpers_.resize(channels.size());
-        // A look gives at most a record and a summary of each kind per
-        // device.
-        records_.reserve(4 * keys_.size());
-        stall_records_.reserve(2 * channels.size());
-        output_keys_.clear();
-        for (std::size_t index = 0; index < channels.size(); ++index) {
-            std::size_t outputs = 0;
-            for (const CompiledDevice& device : channels[index].devices) {
-                outputs += device.outputs.size();
-            }
-            for (std::size_t output = 0; output < outputs; ++output) {
-                output_keys_.emplace_back(index, output);
-            }
-        }
-        uncertain_seen_.assign(output_keys_.size(), 0);
-        uncertain_limit_.emplace(1, output_keys_.size());
-        // A record and a summary per output at most.
-        uncertain_records_.reserve(2 * output_keys_.size());
+        take(make_records(channels, clock));
     } catch (const std::bad_alloc&) {
         return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the opener"};
     }
@@ -792,6 +759,128 @@ Status ScanRunner::assign(ChannelThread& thread,
     return {};
 }
 
+ScanRunner::Records ScanRunner::make_records(
+    std::span<const CompiledChannel> channels, const Clock& clock) const {
+    Records out;
+    out.channels = channels;
+    out.opener = std::make_unique<ChannelOpener>(*hal_, channels, clock);
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        for (std::size_t device = 0; device < channels[index].devices.size();
+             ++device) {
+            out.keys.emplace_back(index, device);
+        }
+    }
+    out.demotions.emplace(out.keys.size());
+    out.kinds_logged.assign(out.keys.size(), false);
+    out.stalls.emplace(channels.size());
+    out.slow.emplace(channels.size());
+    out.slow_logged_cycles.assign(channels.size(), 0);
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        std::size_t outputs = 0;
+        for (const CompiledDevice& device : channels[index].devices) {
+            outputs += device.outputs.size();
+        }
+        for (std::size_t output = 0; output < outputs; ++output) {
+            out.output_keys.emplace_back(index, output);
+        }
+    }
+    out.uncertain_seen.assign(out.output_keys.size(), 0);
+    out.uncertain_limit.emplace(1, out.output_keys.size());
+    // A look gives at most a record and a summary of each kind per device,
+    // a record and a summary per output.
+    out.slow_records.reserve(2 * channels.size());
+    out.records.reserve(4 * out.keys.size());
+    out.stall_records.reserve(2 * channels.size());
+    out.uncertain_records.reserve(2 * out.output_keys.size());
+    out.helpers.resize(channels.size());
+    return out;
+}
+
+void ScanRunner::take(Records records) noexcept {
+    opener_ = std::move(records.opener);
+    keys_ = std::move(records.keys);
+    demotions_ = std::move(records.demotions);
+    kinds_logged_ = std::move(records.kinds_logged);
+    stalls_ = std::move(records.stalls);
+    slow_ = std::move(records.slow);
+    slow_logged_cycles_ = std::move(records.slow_logged_cycles);
+    output_keys_ = std::move(records.output_keys);
+    uncertain_seen_ = std::move(records.uncertain_seen);
+    uncertain_limit_ = std::move(records.uncertain_limit);
+    channels_ = records.channels;
+    slow_records_ = std::move(records.slow_records);
+    records_ = std::move(records.records);
+    stall_records_ = std::move(records.stall_records);
+    uncertain_records_ = std::move(records.uncertain_records);
+    helpers_ = std::move(records.helpers);
+}
+
+bool ScanRunner::pause() noexcept {
+    if (scan_ == nullptr || next_ != nullptr || retired_opener_ != nullptr ||
+        !scan_->pause_for_rebuild()) {
+        return false;
+    }
+    paused_engine_ = scan_->engine();
+    rebuilds_seen_ = scan_->rebuilds();
+    return true;
+}
+
+Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
+                           std::vector<ScanBegin> begins,
+                           std::vector<EngineCarry> carry, int priority,
+                           std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (scan_ == nullptr || !scan_->paused() || next_ != nullptr ||
+        channels.empty()) {
+        return {StatusCode::FAILED_PRECONDITION, "the scan is not paused"};
+    }
+    if (std::ranges::any_of(
+            helpers_, [](const auto& helper) { return helper != nullptr; })) {
+        return {StatusCode::FAILED_PRECONDITION, "a helper still runs"};
+    }
+    try {
+        next_ = std::make_unique<Records>(make_records(channels, *clock_));
+    } catch (const std::bad_alloc&) {
+        next_.reset();
+        return {StatusCode::RESOURCE_EXHAUSTED, "no memory for the rebuild"};
+    }
+    next_->opener->set_helper_host(this);
+    next_->opener->set_log(log_);
+    if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
+                        std::move(begins), std::move(carry))) {
+        next_.reset();
+        return {StatusCode::FAILED_PRECONDITION,
+                "the scan refused the rebuild"};
+    }
+    return {};
+}
+
+bool ScanRunner::rebuilt() noexcept {
+    if (scan_->rebuilds() == rebuilds_seen_) {
+        return false;
+    }
+    // The old engine is retired, alive until release_retired: what its
+    // journal still holds is posted before the new one's (8.13.5).
+    if (journal_ != nullptr && paused_engine_ != nullptr) {
+        (void)journal_->drain_last(*paused_engine_);
+    }
+    journal_.reset();
+    paused_engine_ = nullptr;
+    retired_opener_ = std::move(opener_);
+    take(std::move(*next_));
+    next_.reset();
+    rebuilds_seen_ = scan_->rebuilds();
+    return true;
+}
+
+bool ScanRunner::release_retired() noexcept {
+    if (scan_ == nullptr || retired_opener_ == nullptr ||
+        !scan_->release_retired()) {
+        return false;
+    }
+    retired_opener_.reset();
+    return true;
+}
+
 Status ScanRunner::retime(ChannelThread& thread,
                           std::int64_t period_ns) noexcept {
     auto* const scan = dynamic_cast<ScanThread*>(&thread);
@@ -803,6 +892,12 @@ Status ScanRunner::retime(ChannelThread& thread,
 
 std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     if (opener_ == nullptr) {
+        return NEVER_NS;
+    }
+    // Paused for a rebuild, or rebuilding: the records are by the old
+    // channels, the scan's by the new ones soon; nothing is opened or
+    // logged until the swap (C++ (c)).
+    if (paused_engine_ != nullptr && !rebuilt()) {
         return NEVER_NS;
     }
     const std::int64_t next = opener_->poll(now, open);
