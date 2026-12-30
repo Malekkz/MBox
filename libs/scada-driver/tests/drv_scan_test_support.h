@@ -77,6 +77,9 @@ struct ScanTestOptions {
     // exists (d2d-2).
     std::string hold_local_ending;
     std::string hold_local_paused;
+    // `--fail-local-record PATH`: the record of a local reload in place
+    // counts as failed while PATH exists (C++'s condition 6; d2d-2).
+    std::string fail_local_record;
     // `--gate-takes PATH`: the command thread takes no request while PATH
     // exists (D-335).
     std::string gate_takes;

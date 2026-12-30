@@ -58,6 +58,7 @@ constexpr std::string_view USAGE =
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
+    "           [--fail-local-record PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
@@ -83,6 +84,8 @@ constexpr std::string_view USAGE =
     "--hold-local-ending and --hold-local-paused hold a reload in place of\n"
     "the local channels in its ends, or once its scan paused, while the\n"
     "file PATH exists; a stop never waits for them.\n"
+    "--fail-local-record makes the running record of such a reload fail\n"
+    "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
     "exists.\n"
     "--gate-takes makes the command thread take no request while PATH\n"
@@ -299,6 +302,9 @@ private:
         }
         if (arg == "--hold-local-paused") {
             return text(options_.hold_local_paused);
+        }
+        if (arg == "--fail-local-record") {
+            return text(options_.fail_local_record);
         }
         if (arg == "--hold-loads") {
             return text(options_.hold_loads);
@@ -638,6 +644,13 @@ int scan_test_run(int argc, char** argv) {
                 const std::string& path = at_pause ? paused : ending;
                 std::error_code error;
                 return !path.empty() && std::filesystem::exists(path, error);
+            };
+    }
+    if (!options->fail_local_record.empty()) {
+        options->settings.local_record_fault =
+            [path = options->fail_local_record] {
+                std::error_code error;
+                return std::filesystem::exists(path, error);
             };
     }
     if (!options->hold_loads.empty()) {

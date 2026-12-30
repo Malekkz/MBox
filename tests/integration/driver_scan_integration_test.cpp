@@ -3892,6 +3892,41 @@ protected:
     }
 };
 
+// C++'s condition 6 (d2d-2; D-404): the record of the new version fails
+// after the reload's ends. The scan is rebuilt on the running configuration,
+// every line handed back as it was (the HAL counts one open), the rollback
+// logged at ERROR, and the reload passes; once the record can be written,
+// the next try applies it.
+TEST_F(ScanOutputChange, AFailedRecordRollsTheLocalReloadBack) {
+    const fs::path fault = temp_dir() / "fail-record";
+    std::ofstream(fault) << "failing\n";
+    start_written(
+        {"--reconfigure-same", "--fail-local-record", fault.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rolled-back")"))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"))
+        << driver().err();
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-reload-rolled-back")",
+                                     "ERROR", R"(CHANNELS_REOPENED="0")"}))
+            << err;
+        EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+        EXPECT_FALSE(has(err, REOPEN)) << err;
+    }
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(writes("d1.lamp", 1));
+    fs::remove(fault);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
 // A stop during a local reload in place (d2d-2; D-404) skips no fail-safe
 // path (the lead's condition). The reload, a change of the channel's
 // reconnect bound, is held in its ends: the old engine still runs, the stop
@@ -4173,6 +4208,45 @@ TEST_F(IoOutputCommands, ARefusedWriteIsADeviceFault) {
                         DEVICE_FAULT));
     EXPECT_TRUE(taken().empty());
     ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
+    EXPECT_TRUE(stops());
+}
+
+// C++'s condition 6 with an output that ended (d2d-2; D-404): its line is
+// REPLACE (`active_low`), so the reload's ends write its `on_shutdown`
+// (safe, 1) under the old record; then the record cannot be written (the
+// runtime directory is gone). The scan is rebuilt on the running
+// configuration, the output's channel opened again as a reopen (journalled
+// `reopen`), logged at ERROR, and the reload passes; once the directory is
+// back, the next try applies it.
+TEST_F(IoOutputCommands, AFailedRecordReopensTheOutputsThatEnded) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    fs::remove_all(runtime_dir());
+    add_active(2, ID_B,
+               output_with("direction: output, at_start: hold",
+                           "direction: output, at_start: hold, "
+                           "active_low: true"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rolled-back")"))
+        << driver().err();
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-reload-rolled-back")",
+                                     "ERROR", R"(CHANNELS_REOPENED="1")"}))
+            << err;
+        EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+        // No line opens while no record can be written (13.4).
+        EXPECT_EQ(records_with(err, OPENED), 1U) << err;
+    }
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+    // The record can be written again: the running configuration's, and
+    // the output's channel reopens; then the next try applies the reload.
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    ASSERT_TRUE(logs(driver(), R"(EVENT="reopen")")) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
     EXPECT_TRUE(stops());
 }
 
