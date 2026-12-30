@@ -784,10 +784,10 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    EXPECT_TRUE(logs_record(
-        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-                   R"(PLACEMENT="helper")", R"(WHY="helper_explicit")",
-                   R"(BUS="none")"}));
+    EXPECT_TRUE(
+        logs_record(driver(), {R"(MESSAGE_ID="io-channel-placement")",
+                               R"(CHANNEL="c1")", R"(PLACEMENT="helper")",
+                               R"(WHY="helper_explicit")", R"(BUS="none")"}));
     EXPECT_TRUE(
         logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
                                R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
@@ -6219,9 +6219,9 @@ TEST_F(IoGpioBoard, AnAutoChipOffThePlatformBusRunsOnAHelper) {
         std::to_string(io::GPIO_OFF_PLATFORM_CALL_BOUND_NS) + "\"";
     const std::string bus = "BUS=\"" + board_bus() + "\"";
     EXPECT_TRUE(logs_record(
-        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-                   R"(PLACEMENT="helper")", R"(WHY="auto_off_platform")",
-                   bound, bus}));
+        driver(),
+        {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+         R"(PLACEMENT="helper")", R"(WHY="auto_off_platform")", bound, bus}));
     EXPECT_TRUE(
         logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
                                R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));

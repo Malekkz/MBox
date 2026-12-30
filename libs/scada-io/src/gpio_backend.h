@@ -64,8 +64,8 @@ struct GpioOpened {
 // NOT_REQUESTED is left out, its line not looked for. The lines whose level an
 // open sets come last, so that a line refused moves none of them where it can
 // be known before. On OK sets `state`; on FAILED or ABSENT every line it
-// requested is released and `state` stays empty. FAILED, with `unserved_output` set,
-// for a channel that serves outputs (`driver::serves_outputs`) and needs a
+// requested is released and `state` stays empty. FAILED, with `unserved_output`
+// set, for a channel that serves outputs (`driver::serves_outputs`) and needs a
 // helper thread (13.1, D-411): its outputs need the scan thread. Any other
 // channel opens wherever it runs; the chip's bus is looked up for every
 // `scan`, and the placement kept with the state for `gpio_placement`
