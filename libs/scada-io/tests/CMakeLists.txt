@@ -31,8 +31,8 @@ scada_add_test(scada-io-unit-test KIND unit
 # The `gpio` backend's tests, where it is built (D-345).
 if(scada_io_gpio_built)
   target_sources(scada-io-unit-test PRIVATE
-    gpio_backend_test.cpp gpio_handover_test.cpp gpio_output_test.cpp
-    gpio_unserved_test.cpp)
+    gpio_backend_test.cpp gpio_handover_test.cpp gpio_kernel_test.cpp
+    gpio_output_test.cpp gpio_unserved_test.cpp)
 endif()
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
 # expanded file; `src/` holds the simulator's test hook (simulator.h).

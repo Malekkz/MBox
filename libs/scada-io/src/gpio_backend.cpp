@@ -166,6 +166,9 @@ struct HandOver {
     std::vector<WantedOutput> outputs;   // the output lines to request
     std::vector<WantedOutput> in_place;  // those to reconfigure
     std::int64_t scan_period_ns = 0;
+    // Where `next` runs (D-407): its `scan` and its chip may differ from
+    // the channel's.
+    driver::HalPlacement placement;
 };
 
 // A channel's open lines. Its destructor releases every line, so a state
@@ -246,6 +249,15 @@ public:
 
     [[nodiscard]] const Lines& lines() const noexcept { return lines_; }
     [[nodiscard]] Lines& lines() noexcept { return lines_; }
+
+    // Where the channel runs (D-407): set at the open, and again at a
+    // hand-over's second half, from what its first half found of `next`.
+    void place(const driver::HalPlacement& placement) noexcept {
+        placement_ = placement;
+    }
+    [[nodiscard]] const driver::HalPlacement& placement() const noexcept {
+        return placement_;
+    }
     [[nodiscard]] const gpio::Kernel& kernel() const noexcept {
         return *kernel_;
     }
@@ -290,6 +302,8 @@ private:
     const gpio::Kernel* kernel_;
     Lines lines_;
     std::unique_ptr<HandOver> hand_over_;
+    driver::HalPlacement placement_ =
+        gpio_placement_of(Scan::AUTO, gpio::Bus::UNKNOWN);
 };
 
 GpioOpened failed(std::string reason, std::string points = {}) {
@@ -983,16 +997,13 @@ SCADA_RT HalWriteResult failed_write(int error) noexcept {
                : HalWriteResult::UNKNOWN;
 }
 
-// A channel that needs a helper thread, refused with `why`. One that serves
-// outputs is refused for them (D-411), whatever a step has marked
-// NOT_REQUESTED: a helper serves no output, for want of the rules for a write
-// in flight and at the stop (D-355, D-359).
-GpioOpened needs_helper(const CompiledChannel& channel, std::string why,
-                        std::string_view why_outputs) {
-    if (!driver::serves_outputs(channel)) {
-        return failed(std::move(why));
-    }
-    GpioOpened out = failed(std::string(why_outputs));
+// A channel that serves outputs and needs a helper thread, refused with
+// `why` (D-411), whatever a step has marked NOT_REQUESTED: a helper serves
+// no output, for want of the rules for a write in flight and at the stop
+// (D-355, D-359). A channel of inputs only runs on its helper (D-407).
+GpioOpened outputs_need_the_scan(const CompiledChannel& channel,
+                                 std::string_view why) {
+    GpioOpened out = failed(std::string(why));
     const auto device =
         std::find_if(channel.devices.begin(), channel.devices.end(),
                      [](const driver::CompiledDevice& each) {
@@ -1005,17 +1016,9 @@ GpioOpened needs_helper(const CompiledChannel& channel, std::string why,
 // What the channel's binding and the kernel allow, before any chip is
 // opened.
 GpioOpened check_channel(const gpio::Kernel& kernel,
-                         const CompiledChannel& channel,
                          const ChannelBinding* binding) {
     if (binding == nullptr || binding->backend != Backend::GPIO) {
         return failed("not a gpio channel");
-    }
-    if (binding->scan == Scan::HELPER) {
-        return needs_helper(
-            channel,
-            "scan: helper needs a helper thread, not in this build yet (DI "
-            "13.1)",
-            "scan: helper: a helper thread serves no outputs");
     }
     if (binding->chip.size() >= MAX_NAME) {
         return failed("the chip label has more than " +
@@ -1033,13 +1036,16 @@ GpioOpened check_channel(const gpio::Kernel& kernel,
     return opened();
 }
 
-// The chip of `channel`, opened into `chip`, and the lines it wants there,
-// each output at its level for an open of `kind`. Requests nothing.
+// The chip of `channel`, opened into `chip`, the lines it wants there,
+// each output at its level for an open of `kind`, and where the channel
+// runs, `placement`, from its `scan` and its chip's bus (D-407). Requests
+// nothing.
 GpioOpened find_lines(const gpio::Kernel& kernel,
                       const CompiledChannel& channel, driver::OpenKind kind,
-                      Descriptor& chip, WantedLines& wanted) {
+                      Descriptor& chip, WantedLines& wanted,
+                      driver::HalPlacement& placement) {
     const ChannelBinding* binding = channel_binding(channel);
-    if (GpioOpened checked = check_channel(kernel, channel, binding);
+    if (GpioOpened checked = check_channel(kernel, binding);
         checked.status != HalStatus::OK) {
         return checked;
     }
@@ -1049,14 +1055,15 @@ GpioOpened find_lines(const gpio::Kernel& kernel,
         found.status != HalStatus::OK) {
         return found;
     }
-    if (binding->scan == Scan::AUTO &&
-        kernel.placement(name) != gpio::Placement::PLATFORM) {
-        return needs_helper(channel,
-                            name +
-                                " is not memory-mapped, or its bus is unknown: "
-                                "it needs a helper thread (DI 13.1)",
-                            "channel not served on this unit: its chip needs a "
-                            "helper");
+    // For every `scan`: the thread follows the binding, the call bound the
+    // chip's bus.
+    placement = gpio_placement_of(binding->scan, kernel.bus(name));
+    if (placement.helper && driver::serves_outputs(channel)) {
+        return outputs_need_the_scan(
+            channel, binding->scan == Scan::HELPER
+                         ? "scan: helper: a helper thread serves no outputs"
+                         : "channel not served on this unit: its chip needs a "
+                           "helper");
     }
     ChipLines lines{.kernel = &kernel,
                     .chip = chip.get(),
@@ -1121,12 +1128,15 @@ GpioOpened open_lines(const gpio::Kernel& kernel,
                       std::unique_ptr<HalChannelState>& state) {
     Descriptor chip(kernel);
     WantedLines wanted;
-    if (GpioOpened found = find_lines(kernel, channel, kind, chip, wanted);
+    driver::HalPlacement placement;
+    if (GpioOpened found =
+            find_lines(kernel, channel, kind, chip, wanted, placement);
         found.status != HalStatus::OK) {
         return found;
     }
     auto held = std::make_unique<GpioChannel>(kernel);
     held->size_points(points_of(channel));
+    held->place(placement);
     Decoded decoded;
     // The inputs first: a request of theirs refused then moves no output.
     std::vector<Building> inputs = pack(wanted.inputs);
@@ -1277,8 +1287,9 @@ GpioOpened release_lines(const CompiledChannel& next,
     ready->chip = std::make_unique<Descriptor>(held.kernel());
     WantedLines wanted;
     // A line not kept is requested as at a START (13.5).
-    if (GpioOpened found = find_lines(
-            held.kernel(), next, driver::OpenKind::START, *ready->chip, wanted);
+    if (GpioOpened found =
+            find_lines(held.kernel(), next, driver::OpenKind::START,
+                       *ready->chip, wanted, ready->placement);
         found.status != HalStatus::OK) {
         return found;
     }
@@ -1307,6 +1318,9 @@ GpioOpened request_released(GpioChannel& held) {
     if (ready == nullptr) {
         return failed("a hand-over out of its order");
     }
+    // From here the state is `next`'s, in place: on OK the framework places
+    // it by this; on a failure it is closed and opened again (D-404).
+    held.place(ready->placement);
     const gpio::Kernel& kernel = held.kernel();
     for (const WantedOutput& line : ready->in_place) {
         const HeldOutput* const output = held.output(line.point);
@@ -1345,6 +1359,39 @@ std::span<const driver::LineLevel> gpio_found(
     const auto* const lines = dynamic_cast<const GpioChannel*>(&state);
     return lines != nullptr ? std::span(lines->lines().found)
                             : std::span<const driver::LineLevel>{};
+}
+
+driver::HalPlacement gpio_placement_of(Scan scan, gpio::Bus chip) noexcept {
+    const bool on_platform = chip == gpio::Bus::PLATFORM;
+    driver::HalPlacement placed{
+        .helper = !on_platform,
+        .call_bound_ns = on_platform ? GPIO_PLATFORM_CALL_BOUND_NS
+                                     : GPIO_OFF_PLATFORM_CALL_BOUND_NS,
+        .reason = on_platform ? driver::PlacementReason::AUTO_PLATFORM
+                              : driver::PlacementReason::AUTO_OFF_PLATFORM,
+        .bus = chip};
+    switch (scan) {
+        case Scan::EVERY_CYCLE:
+            // Taken as given (CW-660), on a chip that may sleep too.
+            placed.helper = false;
+            placed.reason = driver::PlacementReason::SCAN_EXPLICIT;
+            break;
+        case Scan::HELPER:
+            placed.helper = true;
+            placed.reason = driver::PlacementReason::HELPER_EXPLICIT;
+            break;
+        case Scan::AUTO:
+            break;
+    }
+    return placed;
+}
+
+driver::HalPlacement gpio_placement(const HalChannelState& state) noexcept {
+    if (const auto* lines = dynamic_cast<const GpioChannel*>(&state);
+        lines != nullptr) {
+        return lines->placement();
+    }
+    return gpio_placement_of(Scan::AUTO, gpio::Bus::UNKNOWN);
 }
 
 GpioOpened gpio_open(const gpio::Kernel& kernel, const CompiledChannel& channel,

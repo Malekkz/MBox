@@ -12,6 +12,8 @@
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
+#include "scada/io/gpio_kernel.h"
+#include "scada/io/io_hal.h"
 #include "scada/test/compaction.h"
 #include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
@@ -782,9 +784,10 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--helper"}));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    EXPECT_TRUE(logs_record(
-        driver(), {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
-                   R"(PLACEMENT="helper")", R"(WHY="helper_explicit")"}));
+    EXPECT_TRUE(
+        logs_record(driver(), {R"(MESSAGE_ID="io-channel-placement")",
+                               R"(CHANNEL="c1")", R"(PLACEMENT="helper")",
+                               R"(WHY="helper_explicit")", R"(BUS="none")"}));
     EXPECT_TRUE(
         logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
                                R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
@@ -6118,6 +6121,190 @@ TEST_F(IoGpioSim, ALineInUseIsRetriedUntilItIsFree) {
     }));
     held.reset();
     EXPECT_TRUE(reads("d1.button", 1));
+    EXPECT_TRUE(stops());
+}
+
+// scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
+// D-407): gpio-sim's chips are platform devices, so only a real expander
+// (I2C, SPI, USB) shows `auto` placing a chip on a helper thread. The
+// board names its chip and one input line in the configure step's
+// environment, SCADA_IO_OFF_PLATFORM_CHIP (the label) and
+// SCADA_IO_OFF_PLATFORM_LINE (an offset or a line name). Its own CTest
+// test, labelled `root` and `board`: without such a chip the program ends
+// with status 77 before any test runs (D-294), and CTest reports it as not
+// run with the reason; with SCADA_REQUIRE_OFF_PLATFORM_GPIO=1 that fails
+// instead, as D-348's switch does for gpio-sim.
+class IoGpioBoard : public ScanProcess {
+protected:
+    IoGpioBoard() {
+        driver_command = "SCADA_IO_COMMAND";
+        driver_heartbeat_ms = false;
+    }
+
+    // The board's chip label and line, from the environment; empty if not
+    // set.
+    static std::string setting(const char* name) {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): read before any thread runs
+        const char* const value = std::getenv(name);
+        return value == nullptr ? std::string{} : std::string(value);
+    }
+
+    // Why the board's chip cannot be used, or empty; prints where it sits.
+    static std::string unavailable() {
+        const std::string label = setting("SCADA_IO_OFF_PLATFORM_CHIP");
+        if (label.empty() || setting("SCADA_IO_OFF_PLATFORM_LINE").empty()) {
+            return "no chip off the platform bus is named "
+                   "(SCADA_IO_OFF_PLATFORM_CHIP, SCADA_IO_OFF_PLATFORM_LINE)";
+        }
+        const io::gpio::Kernel& kernel = io::gpio::system_kernel();
+        if (kernel.support() != io::gpio::Support::OK) {
+            return "the kernel has no GPIO character device";
+        }
+        std::vector<std::string> names;
+        if (kernel.chips(names) != 0) {
+            return "the GPIO chips could not be listed";
+        }
+        for (const std::string& name : names) {
+            int chip = -1;
+            if (kernel.open_chip(name, chip) != 0) {
+                continue;
+            }
+            gpiochip_info info{};
+            const int read = kernel.chip_info(chip, info);
+            kernel.close(chip);
+            if (read != 0 || std::string_view(std::data(info.label)) != label) {
+                continue;
+            }
+            std::error_code error;
+            std::cout << "gpio board chip " << label << ": " << name << " at "
+                      << fs::canonical(fs::path("/sys/bus/gpio/devices") / name,
+                                       error)
+                             .string()
+                      << "\n";
+            const io::gpio::Bus bus = io::gpio::chip_bus("/sys", name);
+            if (bus == io::gpio::Bus::PLATFORM ||
+                bus == io::gpio::Bus::UNKNOWN) {
+                std::string why = "the chip ";
+                why.append(label).append(" (").append(name).append(
+                    ") is not on a bus off the platform that can be read");
+                return why;
+            }
+            return {};
+        }
+        return "no GPIO chip labelled " + label + " could be opened";
+    }
+
+    // The record's name of the board chip's bus (11.3 BUS; D-407).
+    static std::string board_bus() {
+        const io::gpio::Kernel& kernel = io::gpio::system_kernel();
+        std::vector<std::string> names;
+        (void)kernel.chips(names);
+        for (const std::string& name : names) {
+            int chip = -1;
+            if (kernel.open_chip(name, chip) != 0) {
+                continue;
+            }
+            gpiochip_info info{};
+            const int read = kernel.chip_info(chip, info);
+            kernel.close(chip);
+            if (read != 0 || std::string_view(std::data(info.label)) !=
+                                 setting("SCADA_IO_OFF_PLATFORM_CHIP")) {
+                continue;
+            }
+            switch (io::gpio::chip_bus("/sys", name)) {
+                case io::gpio::Bus::I2C:
+                    return "i2c";
+                case io::gpio::Bus::SPI:
+                    return "spi";
+                case io::gpio::Bus::USB:
+                    return "usb";
+                case io::gpio::Bus::OTHER:
+                    return "other";
+                default:
+                    break;
+            }
+        }
+        return "unknown";
+    }
+
+    static void SetUpTestSuite() {
+        utsname about{};
+        if (::uname(&about) == 0) {
+            std::cout << "gpio board test kernel: " << std::data(about.release)
+                      << " " << std::data(about.machine) << "\n";
+        }
+        const std::string why = unavailable();
+        if (setting("SCADA_REQUIRE_OFF_PLATFORM_GPIO") == "1") {
+            if (!why.empty()) {
+                ADD_FAILURE() << why << " (SCADA_REQUIRE_OFF_PLATFORM_GPIO=1)";
+            }
+            return;
+        }
+        skip_program_if(!why.empty(), why);
+    }
+
+    void SetUp() override {
+        ScanProcess::SetUp();
+        // Without it scada-io opens no line (D-354).
+        set_runtime_dir(temp_dir() / "run");
+        ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    }
+
+    // scada-io on channel c1 of the board's chip, `scan: auto`, with the
+    // board's line as the input d1.button, against scada-tagd.
+    bool start_io() {
+        start_tagd({ChannelTags{
+            .name = "c1", .tags = {"d1.button"}, .owner = "io.scan"}});
+        const std::string yaml =
+            "channels:\n"
+            "  - protocol: io\n"
+            "    file: drivers/io/c1.yaml\n"
+            "    channel: { name: c1, backend: gpio, chip: " +
+            setting("SCADA_IO_OFF_PLATFORM_CHIP") +
+            ", reconnect: { min: 1s, max: 2s } }\n"
+            "    devices:\n"
+            "      - name: d1\n"
+            "        points:\n" +
+            gpio_input("button", setting("SCADA_IO_OFF_PLATFORM_LINE"));
+        add_active(1, ID_A, yaml);
+        if (HasFatalFailure() || !launch()) {
+            return false;
+        }
+        observe();
+        return true;
+    }
+
+    ::testing::AssertionResult stops() {
+        const std::optional<ChildEnding> ending = end_with(driver(), SIGTERM);
+        if (!ending.has_value() || ending->by_signal ||
+            ending->number != EXIT_OK) {
+            return ::testing::AssertionFailure()
+                   << "no clean stop: " << driver().err();
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+// `scan: auto` on a chip off the platform bus: the channel is placed on a
+// helper with its reason and the off-platform call bound (DI 13.1, 13.5;
+// D-407), the helper runs, and the line's input reads GOOD through it.
+TEST_F(IoGpioBoard, AnAutoChipOffThePlatformBusRunsOnAHelper) {
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads_so("d1.button", [](const scada_value& value) {
+        return value.quality == SCADA_QUALITY_GOOD;
+    }));
+    const std::string bound =
+        "CALL_BOUND_NS=\"" +
+        std::to_string(io::GPIO_OFF_PLATFORM_CALL_BOUND_NS) + "\"";
+    const std::string bus = "BUS=\"" + board_bus() + "\"";
+    EXPECT_TRUE(logs_record(
+        driver(),
+        {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+         R"(PLACEMENT="helper")", R"(WHY="auto_off_platform")", bound, bus}));
+    EXPECT_TRUE(
+        logs_record(driver(), {R"(MESSAGE_ID="io-helper-started")",
+                               R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
+    EXPECT_TRUE(has_thread_named(driver().pid(), "io.h0"));
     EXPECT_TRUE(stops());
 }
 #endif  // SCADA_IT_GPIO_SIM

@@ -14,6 +14,7 @@
 #include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
 #include "scada/driver/transport.h"
+#include "scada/io/binding.h"
 #include "scada/io/gpio_kernel.h"
 
 #include <memory>
@@ -63,13 +64,33 @@ struct GpioOpened {
 // NOT_REQUESTED is left out, its line not looked for. The lines whose level an
 // open sets come last, so that a line refused moves none of them where it can
 // be known before. On OK sets `state`; on FAILED or ABSENT every line it
-// requested is released and `state` stays empty. FAILED for a channel that
-// needs a helper thread (13.1), which this build has not; if it serves outputs
-// (`driver::serves_outputs`), with `unserved_output` set. Allocates.
+// requested is released and `state` stays empty. FAILED, with `unserved_output`
+// set, for a channel that serves outputs (`driver::serves_outputs`) and needs a
+// helper thread (13.1, D-411): its outputs need the scan thread. Any other
+// channel opens wherever it runs; the chip's bus is looked up for every
+// `scan`, and the placement kept with the state for `gpio_placement`
+// (D-407). Allocates.
 [[nodiscard]] GpioOpened gpio_open(
     const gpio::Kernel& kernel, const driver::CompiledChannel& channel,
     driver::OpenKind kind,
     std::unique_ptr<driver::HalChannelState>& state) noexcept;
+
+// Where a `gpio` channel's calls run and how long one may take (DI 13.1,
+// 13.5; D-407): the thread from `scan` (`every_cycle` the scan thread,
+// `helper` a helper, `auto` a helper unless the chip is on the platform
+// bus), the call bound from the chip's bus (10 ms on the platform bus,
+// GPIO_OFF_PLATFORM_CALL_BOUND_NS on any other) whichever thread runs the
+// calls, and that bus for the record. A chip whose bus is UNKNOWN counts
+// as off the platform. Pure.
+[[nodiscard]] driver::HalPlacement gpio_placement_of(Scan scan,
+                                                     gpio::Bus chip) noexcept;
+
+// Main thread, after an OK `gpio_open`: the placement its open found, from
+// the state, with no system call and no allocation (13.5). Fixed until the
+// channel is opened again. A state `gpio_open` did not set answers as a
+// chip off the platform under `auto`.
+[[nodiscard]] driver::HalPlacement gpio_placement(
+    const driver::HalChannelState& state) noexcept;
 
 // Main thread, after an OK `gpio_open`: by the point's index, the level read
 // of each output line held as it was (DI 13.5, D-411), NOT_KNOWN for every
