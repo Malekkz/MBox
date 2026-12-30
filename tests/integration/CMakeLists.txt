@@ -651,7 +651,8 @@ set_tests_properties(scada-io-iio-dummy-root-test PROPERTIES
 if(NOT SCADA_SANITIZER)
   # Compiled only here, where this test runs it (D-413).
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
-    SCADA_IT_MEMORY_PERF=1)
+    SCADA_IT_MEMORY_PERF=1
+    SCADA_IO_LIMIT_MEMLOCK_BYTES=${SCADA_IO_LIMIT_MEMLOCK_BYTES})
   set(memory_env "${SCADA_TEST_ENVIRONMENT};${scan_base_env}")
   # As root, so that the memory lock is not refused, and with the one arena
   # that the unit of scada-io sets (D-312): the figure is its LimitMEMLOCK's.

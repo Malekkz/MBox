@@ -5180,6 +5180,14 @@ protected:
         if (::geteuid() == 0) {
             // The perf jobs' root step: a figure of 0 would size nothing.
             EXPECT_GT(locked, 0U);
+            // The gate of D-312's rule (the Linux systems ruling on d2d-2):
+            // every event that holds two copies peaks at half of scada-io's
+            // LimitMEMLOCK at most, the unit's own number.
+            constexpr std::uint64_t LIMIT_KIB =
+                std::uint64_t{SCADA_IO_LIMIT_MEMLOCK_BYTES} / 1024;
+            EXPECT_LE(locked, LIMIT_KIB / 2)
+                << "KiB locked at most, above half of LimitMEMLOCK ("
+                << LIMIT_KIB << " KiB): D-312's rule sizes it anew";
             EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-memory-locked")"))
                 << driver().err();
         }
@@ -5436,6 +5444,20 @@ TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
     more_outputs(yaml, tags);
     ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
+}
+
+// The live reload with the same 4,001 outputs (Linux systems' ruling on
+// d2d-2): LimitMEMLOCK is sized from the larger of the two events.
+TEST_F(IoMemoryPerf, ALiveReloadWithTheMostOutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - MORE_OUTPUTS, tags);
+    more_outputs(yaml, tags);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    measure_a_reload(yaml, changed, tags);
 }
 // Compiled only where scada-io-memory-perf-test runs it (outside the
 // sanitizer builds), so that every test case of this executable runs in
