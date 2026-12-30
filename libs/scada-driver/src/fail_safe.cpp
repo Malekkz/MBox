@@ -359,6 +359,50 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
                            .control = row.control});
 }
 
+void FailSafeTable::carry(std::uint32_t row_index, const FailSafeTable& from,
+                          std::uint32_t old_row, std::int64_t now) noexcept {
+    if (row_index >= rows_.size() || old_row >= from.rows_.size()) {
+        return;
+    }
+    Row& row = rows_[row_index];
+    const Row& before = from.rows_[old_row];
+    const CompiledOutput* const output = row.output;  // the new keys
+    row = before;
+    row.output = output;
+    if (row.state != FailSafeState::APPLIED ||
+        row.condition == FailSafeCondition::NONE) {
+        return;
+    }
+    const OrderChoice* const was = action_of(*before.output, row.condition);
+    const OrderChoice* const now_choice = action_of(*output, row.condition);
+    const bool same =
+        (was == nullptr && now_choice == nullptr) ||
+        (was != nullptr && now_choice != nullptr &&
+         was->list == now_choice->list && was->pattern == now_choice->pattern &&
+         was->width == now_choice->width);
+    if (same) {
+        return;
+    }
+    if (now_choice == nullptr) {
+        // Now `hold`: nothing to write, the line keeps its level; the
+        // change is journalled, the row staying APPLIED.
+        journal(FailSafeRecord{.mono_ns = now,
+                               .row = row_index,
+                               .event = FailSafeEvent::STATE,
+                               .from = FailSafeState::APPLIED,
+                               .to = FailSafeState::APPLIED,
+                               .condition = row.condition,
+                               .control = row.control});
+        return;
+    }
+    // Another value: written once, as at the condition's start.
+    row.refusals = 0;
+    row.interval_ns = std::max<std::int64_t>(output->fail_safe.retry_ns, 1);
+    row.next_send_ns = SEND_NOW_NS;
+    row.first_written = false;
+    set_state(row_index, row, FailSafeState::PENDING, now);
+}
+
 void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
                              bool opened_at_safe) noexcept {
     Row& row = rows_[row_index];

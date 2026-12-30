@@ -951,43 +951,97 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
     EXPECT_EQ(printed.calls_after_close, 0U);
 }
 
-// h. A new active version on the same tag set, with a change a protocol
-// driver hands over live: a scan driver hands over live only an io file
-// identical to the running one (D-324), so this one reloads through the
-// detach and reattach (its record names why), runs the new `config_id` and
-// opens the channel again; every open is closed by the stop. A reload that
-// reached the protocols' hand-over would end the process in `protocol_of`.
-TEST_F(ScanProcess, ALiveReloadGoesThroughTheDetachAndReopens) {
-    ASSERT_TRUE(start_inputs({"--input-high", "3"}));
+// h. A new active version on the same tag set with a change of the io file
+// (a slower retry and the period): handed over live by the scan's rebuild in
+// place (D-404), never the detach. The HAL reconfigures its channel (each
+// line SAME), so it counts one open, closed by the stop; the input reads
+// GOOD through the reload, and the rebuilt scan runs at the new period.
+TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same"}));
     ASSERT_TRUE(reads("d1.button", 1));
+    std::size_t blips = 0;
+    const std::uint32_t button = handle("d1.button");
+    // Its changes so far: the rebuilt scan takes its state over (D-404),
+    // so the reload changes neither its value nor its quality nor its
+    // flags, not even for a moment.
+    const std::uint32_t changes = read(button).change_count;
+    // And its device's counters go on from where they were: no display
+    // shows a reload that keeps the device (SCADA).
+    const std::uint32_t requests_tag = handle("sys.dev.d1.requests");
+    constexpr std::uint64_t SOME_REQUESTS = 50;
+    ASSERT_TRUE(eventually(requests_tag, [](const scada_value& value) {
+        return value.value >= SOME_REQUESTS;
+    }));
+    const std::uint64_t requests = read(requests_tag).value;
     add_active(2, ID_B, INPUTS_SLOWER_RETRY, "20ms");
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
-    EXPECT_TRUE(has_record(
-        driver().err(),
-        {R"(MESSAGE_ID="driver-reload-fallback")",
-         R"x(REASON="local channels reload through the detach unless the file is identical (D-324)")x"}))
+    EXPECT_TRUE(eventually(handle("sys.proc.io.config_id"),
+                           [&](const scada_value& value) {
+                               if (!good(read(button), 1)) {
+                                   ++blips;
+                               }
+                               return value.value == ID_B_TAG;
+                           }))
         << driver().err();
-    EXPECT_TRUE(eventually(
-        handle("sys.proc.io.config_id"),
-        [](const scada_value& value) { return value.value == ID_B_TAG; }))
+    EXPECT_EQ(blips, 0U) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
         << driver().err();
-    // The channel opened again by the new attach's opener: its record a
-    // second time (the tags keep their values over the detach, so a read
-    // alone does not tell).
-    constexpr std::string_view OPENED = R"(CHANNEL="c1" STATE="open")";
-    EXPECT_TRUE(driver().wait_for_error(
-        [&](std::string_view err) { return count_of(err, OPENED) >= 2; },
-        WAIT_LIMIT))
+    EXPECT_FALSE(
+        has(driver().err(), R"(MESSAGE_ID="io-channel-handover-failed")"))
         << driver().err();
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("d1.other", 0));
-    // The new start scans at the new file's period: no re-time.
     EXPECT_TRUE(scans_at(20 * NS_PER_MS));
-    EXPECT_FALSE(has(driver().err(), RETIMED)) << driver().err();
+    EXPECT_EQ(read(button).change_count, changes)
+        << "the reload changed the input's tag";
+    ASSERT_TRUE(eventually(requests_tag, [requests](const scada_value& value) {
+        return value.value != requests;
+    }));
+    EXPECT_GT(read(requests_tag).value, requests)
+        << "the device's request count started again";
+    // The take-over is logged as one, not as an open (DI 11.3, SCADA's
+    // ruling on d2d-2): the first open's record and the hand-over's.
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-channel-open")", R"(CHANNEL="c1")",
+                  R"(STATE="open")", R"(WAS="handed")", "INFO"}))
+            << err;
+        EXPECT_EQ(count_of(err, R"(STATE="open" WAS="not_tried")"), 1U) << err;
+    }
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, 1U);
+    EXPECT_EQ(counts.reconfigures, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// h1. The same with two local channels, both on the one scan thread: the
+// plan pairs channels with the configuration, not with the threads (C++'s
+// condition 4), so the reload is applied live, never refused.
+TEST_F(ScanProcess, AReloadOfTwoLocalChannelsIsHandedOverLive) {
+    start_tagd(
+        {ChannelTags{.name = "c1", .tags = {"d1.button"}, .owner = "io.scan"},
+         ChannelTags{.name = "c2", .tags = {"d2.knob"}, .owner = "io.scan"}});
+    add_active(1, ID_A, TWO_CHANNELS);
+    ASSERT_TRUE(launch({"--input-high", "3", "--reconfigure-same"}));
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    std::string slower(TWO_CHANNELS);
+    constexpr std::string_view KEY = "channel: { name: c2 }";
+    slower.replace(slower.find(KEY), KEY.size(),
+                   "channel: { name: c2, reconnect: { min: 1s, max: 3s } }");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-refused")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-fallback")")) << err;
+    EXPECT_TRUE(reads("d1.button", 1));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, counts.opens);
-    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(counts.reconfigures, 2U);
 }
 
 // h2. A new active version whose io file is the running one's but for its
@@ -2859,18 +2913,21 @@ TEST_F(ScanCommandsProcess, AStopAnswersEveryRequestTakenOnce) {
     expect_each_answered_once();
 }
 
-// m6. A reload through the detach (DI 12): the same, and the requests of the
-// attach after it are answered.
-TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryRequestTakenOnce) {
+// m6. A reload in place (DI 12, D-404): the orders in flight are answered
+// first, by the old scan's end, each once; the command thread runs on, and
+// the requests after it are answered.
+TEST_F(ScanCommandsProcess, ALocalReloadAnswersEveryRequestTakenOnce) {
     start_held();
     ASSERT_FALSE(HasFatalFailure());
     post_a_full_link();
     ASSERT_FALSE(HasFatalFailure());
     add_active(2, ID_B, few_pending("3s"));
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
     expect_each_answered_once();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(commands_ran(2)) << driver().err();
+    ASSERT_TRUE(commands_ran(1)) << driver().err();
     forget_answers();
     post_a_full_link();
     ASSERT_FALSE(HasFatalFailure());
@@ -2879,10 +2936,10 @@ TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryRequestTakenOnce) {
 }
 
 // The same reload with requests still in the queue, the command thread held
-// from taking them: the detach drains the queue as a generation change does
-// (`begin_retire`), so the driver answers each, once, ABORTED NOT_STARTED,
-// and leaves none for the library to answer at the attach after it.
-TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
+// from taking them: a reload in place holds the queue, never drains it
+// (DI 12), so none is aborted; once the thread takes them, each is
+// answered once, by the driver, and none is left to the library.
+TEST_F(ScanCommandsProcess, ALocalReloadLeavesEveryQueuedRequestToBeTaken) {
     const fs::path gate = temp_dir() / "gate-takes";
     std::ofstream(gate) << "held\n";
     start_commands({inputs_tags()}, few_pending(),
@@ -2892,26 +2949,28 @@ TEST_F(ScanCommandsProcess, ADetachingReloadAnswersEveryQueuedRequestOnce) {
     post_untaken(PENDING);
     ASSERT_FALSE(HasFatalFailure());
     add_active(2, ID_B, few_pending("3s"));
-    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    ASSERT_TRUE(commands_ran(1)) << driver().err();
+    fs::remove(gate);
     expect_answers(PENDING);
     ASSERT_FALSE(HasFatalFailure());
-    EXPECT_EQ(aborted(), PENDING);
+    EXPECT_EQ(aborted(), 0U);
     EXPECT_EQ(by_library(), 0U);
-    ASSERT_TRUE(commands_ran(2)) << driver().err();
-    fs::remove(gate);
     EXPECT_TRUE(reads_now_once_open("d1.button"));
     (void)stop_cleanly();
 }
 
 // And with requests posted all through it: every one accepted is answered
-// once, by the driver or, posted after its drain, by the library (TD 9.2).
-TEST_F(ScanCommandsProcess, RequestsPostedAcrossADetachingReloadAreAnswered) {
+// once, by the driver (DI 12): the reload in place drains nothing.
+TEST_F(ScanCommandsProcess, RequestsPostedAcrossALocalReloadAreAnswered) {
     start_held();
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(reads_now_once_open("d1.button"));
     const std::optional<std::size_t> posted = post_across([this] {
         add_active(2, ID_B, few_pending("3s"));
-        return commands_ran(2);
+        return logs(driver(), R"(MESSAGE_ID="driver-reload-applied")");
     });
     ASSERT_TRUE(posted.has_value()) << driver().err();
     EXPECT_GT(posted.value_or(0), 0U);
@@ -3167,6 +3226,13 @@ TEST_F(IoOutputs, AfterAKillTheStopStepWritesTheReleaseValue) {
         << step.err;
 }
 
+// SIM_OUTPUT with `key` replaced by `with`.
+std::string output_with(std::string_view key, std::string_view with) {
+    std::string yaml(SIM_OUTPUT);
+    yaml.replace(yaml.find(key), key.size(), with);
+    return yaml;
+}
+
 // n2. A changed reload goes through the detach (D-324): the output ends
 // once, at its `on_shutdown`, its line is opened again as it stands
 // (`at_start: hold`), and it takes commands again.
@@ -3174,11 +3240,12 @@ TEST_F(IoOutputs, AChangedReloadEndsTheOutputOnceAndServesItAgain) {
     start_outputs();
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(writes_line(0));
-    std::string changed(SIM_OUTPUT);
-    constexpr std::string_view KEY = "on_shutdown: safe }";
-    changed.replace(changed.find(KEY), KEY.size(),
-                    "on_shutdown: safe, failsafe_retry: 6s }");
-    add_active(2, ID_B, changed);
+    // What the output's level means changes (`active_low`): REPLACE, so
+    // the reload in place ends it (D-404).
+    add_active(2, ID_B,
+               output_with("direction: output, at_start: hold",
+                           "direction: output, at_start: hold, "
+                           "active_low: true"));
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
         << driver().err();
@@ -3739,6 +3806,13 @@ protected:
         "  - { name: horn_cmd, area: a, safe_state: hold, kind: single, "
         "target: d1.horn, no_feedback: true, on_shutdown: hold }\n";
 
+    // OUTPUTS with a slower reconnect: a reload in place (D-404).
+    static std::string slower_reconnect() {
+        std::string yaml(OUTPUTS);
+        constexpr std::string_view KEY = "max: 2s";
+        yaml.replace(yaml.find(KEY), KEY.size(), "max: 3s");
+        return yaml;
+    }
     // The tags of c1; `extra`, one input tag more: a new generation.
     static ChannelTags output_tags(bool extra = false) {
         ChannelTags tags{.name = "c1",
@@ -3878,6 +3952,157 @@ protected:
     }
 };
 
+// C++'s condition 6 (d2d-2; D-404): the record of the new version fails
+// after the reload's ends. The scan is rebuilt on the running configuration,
+// every line handed back as it was (the HAL counts one open), the rollback
+// logged at ERROR, and the reload passes; once the record can be written,
+// the next try applies it.
+TEST_F(ScanOutputChange, AFailedRecordRollsTheLocalReloadBack) {
+    const fs::path fault = temp_dir() / "fail-record";
+    std::ofstream(fault) << "failing\n";
+    start_written(
+        {"--reconfigure-same", "--fail-local-record", fault.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rolled-back")"))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-load-retrying")"))
+        << driver().err();
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-reload-rolled-back")",
+                                     "ERROR", R"(CHANNELS_REOPENED="0")"}))
+            << err;
+        EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+        EXPECT_FALSE(has(err, REOPEN)) << err;
+    }
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(writes("d1.lamp", 1));
+    fs::remove(fault);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// SCADA's condition 2 on d2d-2, after the point of no return: the reload
+// is held once its rebuilt scan runs, before the command thread is released,
+// and SIGTERM comes. The stop adopts the reload and its end runs on the
+// rebuilt engine: the lamp's `on_shutdown` (safe) is written and journalled
+// once, the horn's (hold) line is not written, and every open is closed.
+TEST_F(ScanOutputChange,
+       AStopAfterALocalReloadsPointOfNoReturnWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-rebuilt";
+    std::ofstream(gate) << "held\n";
+    start_written(
+        {"--reconfigure-same", "--hold-local-rebuilt", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rebuilt")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(
+                  err, R"(CONDITION="shutdown" FROM="pending" TO="applied")"),
+              1U)
+        << err;
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// SCADA's condition 2 on d2d-2, a failed rebuild: the scan thread ends as
+// a failed build (C++ (f)), with no cycle to carry the end writes. The run
+// ends failed, as any failed scan does, and what the outputs' ends were
+// not written by scada-io is left to the stop step, which the record names
+// (D-404): the lamp is not written by scada-io, the horn neither.
+TEST_F(ScanOutputChange,
+       AFailedLocalRebuildEndsTheRunAndLeavesTheEndsToTheStopStep) {
+    const fs::path fault = temp_dir() / "fail-rebuild";
+    std::ofstream(fault) << "failing\n";
+    start_written(
+        {"--reconfigure-same", "--fail-local-rebuild", fault.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    const std::optional<ChildEnding> ending =
+        driver().wait_for_ending(WAIT_LIMIT);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    EXPECT_NE(
+        ending.value_or(ChildEnding{.by_signal = false, .number = EXIT_OK})
+            .number,
+        EXIT_OK)
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-reload-rebuild-failed")", "ERROR"}))
+        << err;
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+}
+
+// A stop during a local reload in place (d2d-2; D-404) skips no fail-safe
+// path (the lead's condition). The reload, a change of the channel's
+// reconnect bound, is held in its ends: the old engine still runs, the stop
+// takes the end over, and the lamp's `on_shutdown` (safe) is written and
+// journalled; the reload is never applied, and every open is closed.
+TEST_F(ScanOutputChange, AStopDuringALocalReloadsEndsWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-ending";
+    std::ofstream(gate) << "held\n";
+    start_written({"--reconfigure-same", "--hold-local-ending", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-ending")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    // The horn's `on_shutdown` is hold: its line is not written by the end.
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// The same with the reload held once its scan paused: the stop drives it to
+// its rebuilt engine, which the record already names, and adopts it; the
+// stop's end then writes the lamp's `on_shutdown` from it.
+TEST_F(ScanOutputChange, AStopDuringALocalReloadsRebuildWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-paused";
+    std::ofstream(gate) << "held\n";
+    start_written({"--reconfigure-same", "--hold-local-paused", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-paused")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    // The horn's `on_shutdown` is hold: its line is not written by the end.
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
 // t1. A channel whose device answers GONE while its lines are held (the
 // lamp's write at the limit) is opened as a REOPEN after the change, never
 // at the level written last, and the scan takes it over as one: the
@@ -3917,13 +4142,6 @@ TEST_F(ScanOutputChange, AFailedHandOverOpensAsAReopen) {
     EXPECT_EQ(counts.reopen, 1U);
     EXPECT_EQ(counts.level, 0U);
     EXPECT_EQ(counts.reconfigures, 1U);
-}
-
-// SIM_OUTPUT with `key` replaced by `with`.
-std::string output_with(std::string_view key, std::string_view with) {
-    std::string yaml(SIM_OUTPUT);
-    yaml.replace(yaml.find(key), key.size(), with);
-    return yaml;
 }
 
 // D-335's merge conditions: the commands of 8.2 and 8.6 on scada-io with a
@@ -4013,6 +4231,52 @@ TEST_F(IoOutputCommands, ASelectionLivesThroughAnIdenticalReload) {
     EXPECT_TRUE(
         answers(naming(SCADA_OP_OPERATE, 1, selection), SCADA_RESULT_OK, 0));
     EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// DI 12 at a reload in place (d2d-2; D-404): a selection on an output the
+// reload does not change is kept across the hand-over, and its OPERATE
+// writes once after it.
+TEST_F(IoOutputCommands, ASelectionLivesThroughALocalReloadThatKeepsItsOutput) {
+    const std::string yaml =
+        output_with("kind: single,", "kind: single, sbo: true,");
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    std::string slower(yaml);
+    constexpr std::string_view KEY = "backend: simulator }";
+    slower.replace(slower.find(KEY), KEY.size(),
+                   "backend: simulator, reconnect: { min: 1s, max: 3s } }");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    EXPECT_TRUE(
+        answers(naming(SCADA_OP_OPERATE, 1, selection), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// The same with the output's fail-safe key changed: DI 12's row of an
+// output's keys ends its selection, so the OPERATE finds none, and nothing
+// is written.
+TEST_F(IoOutputCommands, ASelectionEndsAtALocalReloadThatChangesItsOutput) {
+    const std::string yaml =
+        output_with("kind: single,", "kind: single, sbo: true,");
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    add_active(2, ID_B, changed);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(answers(naming(SCADA_OP_OPERATE, 1, selection),
+                        SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(taken().empty());
     EXPECT_TRUE(stops());
 }
 
@@ -4122,15 +4386,58 @@ TEST_F(IoOutputCommands, ARefusedWriteIsADeviceFault) {
     EXPECT_TRUE(stops());
 }
 
+// C++'s condition 6 with an output that ended (d2d-2; D-404): its line is
+// REPLACE (`active_low`), so the reload's ends write its `on_shutdown`
+// (safe, 1) under the old record; then the record cannot be written (the
+// runtime directory is gone). The scan is rebuilt on the running
+// configuration, the output's channel opened again as a reopen (journalled
+// `reopen`), logged at ERROR, and the reload passes; once the directory is
+// back, the next try applies it.
+TEST_F(IoOutputCommands, AFailedRecordReopensTheOutputsThatEnded) {
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    fs::remove_all(runtime_dir());
+    add_active(2, ID_B,
+               output_with("direction: output, at_start: hold",
+                           "direction: output, at_start: hold, "
+                           "active_low: true"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rolled-back")"))
+        << driver().err();
+    {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-reload-rolled-back")",
+                                     "ERROR", R"(CHANNELS_REOPENED="1")"}))
+            << err;
+        EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+        // No line opens while no record can be written (13.4).
+        EXPECT_EQ(records_with(err, OPENED), 1U) << err;
+    }
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+    // The record can be written again: the running configuration's, and
+    // the output's channel reopens; then the next try applies the reload.
+    ASSERT_TRUE(fs::create_directory(runtime_dir()));
+    ASSERT_TRUE(logs(driver(), R"(EVENT="reopen")")) << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(stops());
+}
+
 // D-335, item 2: a safe write that fails at the end of an output is tried
-// once, recorded at ERROR, and the lines are released all the same: the
-// new version opens them.
+// once, recorded at ERROR, and the line is released all the same. The end
+// is a reload's whose output line is REPLACE (`active_low`; D-404): the new
+// version requests the line again.
 TEST_F(IoOutputCommands, AFailedSafeWriteAtAnEndReleasesTheLines) {
     start_outputs();
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(writes_line(0));
     ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
-    add_active(2, ID_B, output_with("safe_state: on", "safe_state: off"));
+    add_active(2, ID_B,
+               output_with("direction: output, at_start: hold",
+                           "direction: output, at_start: hold, "
+                           "active_low: true"));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
         << driver().err();
     EXPECT_EQ(
@@ -4353,6 +4660,63 @@ TEST_F(IoControlLost, AKilledControlSendsAnAutoOutputSafeAndManualTakesOver) {
     ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
     EXPECT_EQ(taken_after_first(), (std::vector<std::string>{
                                        "safe 1 scada-io", "write 0 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// A reload in place carries the row (DI 12; D-404, SCADA): control is
+// lost and the output APPLIED at its safe value; a reload that changes a
+// fail-safe key but not the action (its retry) keeps the row APPLIED, its
+// condition still control lost, and writes nothing.
+TEST_F(IoControlLost, AReloadCarriesAnAppliedRowAndWritesNothing) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    add_active(2, ID_B, lost_goes_safe(", failsafe_retry: 6s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    EXPECT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_EQ(records_with(driver().err(), R"(TO="applied")"), 1U)
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// The same with the safe value changed (on to off): the row goes back to
+// PENDING, journalled, and the new value is written once, under the
+// condition still in force.
+TEST_F(IoControlLost, AReloadThatChangesTheSafeValueWritesItOnce) {
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    std::string off = lost_goes_safe();
+    constexpr std::string_view SAFE_ON = "safe_state: on";
+    off.replace(off.find(SAFE_ON), SAFE_ON.size(), "safe_state: off");
+    add_active(2, ID_B, off);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(reads_now("d1.button"));  // the write's cycle is over
+    EXPECT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(),
+              (std::vector<std::string>{"safe 1 scada-io", "safe 0 scada-io"}));
+    // The journal is posted by the main thread after the write: waited for.
+    EXPECT_TRUE(driver().wait_for_error(
+        [](std::string_view err) {
+            return records_with(err, R"(TO="applied")") >= 2;
+        },
+        WAIT_LIMIT))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(err, R"(TO="applied")"), 2U) << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(OUTPUT="other_cmd")", R"(CONDITION="control_lost")",
+                         R"(FROM="applied")", R"(TO="pending")"}))
+        << err;
     EXPECT_TRUE(stops());
 }
 
@@ -4872,6 +5236,14 @@ protected:
         if (::geteuid() == 0) {
             // The perf jobs' root step: a figure of 0 would size nothing.
             EXPECT_GT(locked, 0U);
+            // The gate of D-312's rule (the Linux systems ruling on d2d-2):
+            // every event that holds two copies peaks at half of scada-io's
+            // LimitMEMLOCK at most, the unit's own number.
+            constexpr std::uint64_t LIMIT_KIB =
+                std::uint64_t{SCADA_IO_LIMIT_MEMLOCK_BYTES} / 1024;
+            EXPECT_LE(locked, LIMIT_KIB / 2)
+                << "KiB locked at most, above half of LimitMEMLOCK ("
+                << LIMIT_KIB << " KiB): D-312's rule sizes it anew";
             EXPECT_TRUE(has(driver().err(), R"(MESSAGE_ID="io-memory-locked")"))
                 << driver().err();
         }
@@ -5029,12 +5401,74 @@ protected:
                   << "\n";
         EXPECT_TRUE(stops());
     }
+
+    // A live reload of `yaml` to `changed`, the same tag set (d2d-2; D-404):
+    // the scan rebuilt in place holds both engines and both configurations
+    // until the old ones are freed, which the generation change never does.
+    // The most locked at once, read as `measure_a_change` reads it.
+    // The most locked at once until `err` holds `record`, and the largest
+    // locked mappings at that peak.
+    std::uint64_t most_locked_until(std::string_view record,
+                                    std::string& mappings_at_peak) {
+        std::uint64_t locked = 0;
+        const auto end = std::chrono::steady_clock::now() + WAIT_LIMIT;
+        while (!has(driver().err(), record) &&
+               std::chrono::steady_clock::now() < end) {
+            const std::uint64_t now = memory_kib("VmLck:");
+            if (now > locked) {
+                locked = now;
+                mappings_at_peak = largest_locked_mappings();
+            }
+        }
+        return locked;
+    }
+
+    // A live reload of `yaml` to `changed`, the same tag set (d2d-2; D-404):
+    // the scan rebuilt in place holds both engines and both configurations
+    // until the old ones are freed, which the generation change never does.
+    void measure_a_reload(const std::string& yaml, const std::string& changed,
+                          const std::vector<ChannelTags>& tags) {
+        start_outputs(yaml, tags);
+        ASSERT_FALSE(HasFatalFailure());
+        write_low();
+        ASSERT_FALSE(HasFatalFailure());
+        print_memory("at the size limit, started:");
+        add_active(2, ID_B, changed);
+        ASSERT_FALSE(HasFatalFailure());
+        constexpr std::string_view APPLIED =
+            R"(MESSAGE_ID="driver-reload-applied")";
+        std::string mappings_at_peak;
+        const std::uint64_t locked =
+            most_locked_until(APPLIED, mappings_at_peak);
+        ASSERT_TRUE(has(driver().err(), APPLIED)) << driver().err();
+        EXPECT_FALSE(
+            has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+            << driver().err();
+        print_memory("after the reload:");
+        print_locked(locked);
+        std::cout << "scada-io largest locked mappings at the peak:\n"
+                  << mappings_at_peak;
+        EXPECT_TRUE(stops());
+    }
 };
 
 TEST_F(IoMemoryPerf, AGenerationChangeAtTheSizeLimitIsMeasured) {
     std::vector<ChannelTags> tags{output_tags()};
     const std::string yaml = output_among(POINTS, tags);
     measure_a_change(yaml, tags);
+}
+
+// The same file reloaded live, a fail-safe key of its output changed (the
+// lead's (f) on d2d-1): the scan's rebuild in place holds two engines at
+// once, which the figure above does not bound.
+TEST_F(IoMemoryPerf, ALiveReloadAtTheSizeLimitIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    const std::string yaml = output_among(POINTS, tags);
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    measure_a_reload(yaml, changed, tags);
 }
 
 // The slope of the most locked in the number of outputs (the systems review
@@ -5066,6 +5500,20 @@ TEST_F(IoMemoryPerf, AGenerationChangeWithTheMostOutputsIsMeasured) {
     more_outputs(yaml, tags);
     ASSERT_FALSE(HasFatalFailure());
     measure_a_change(yaml, tags);
+}
+
+// The live reload with the same 4,001 outputs (Linux systems' ruling on
+// d2d-2): LimitMEMLOCK is sized from the larger of the two events.
+TEST_F(IoMemoryPerf, ALiveReloadWithTheMostOutputsIsMeasured) {
+    std::vector<ChannelTags> tags{output_tags()};
+    std::string yaml = output_among(POINTS - MORE_OUTPUTS, tags);
+    more_outputs(yaml, tags);
+    ASSERT_FALSE(HasFatalFailure());
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    measure_a_reload(yaml, changed, tags);
 }
 // Compiled only where scada-io-memory-perf-test runs it (outside the
 // sanitizer builds), so that every test case of this executable runs in
@@ -5529,6 +5977,181 @@ TEST_F(IoTracedProcess, TheScanThreadMakesOnlyTheCallsOf13_3) {
     ASSERT_EQ(threads.size(), 2U) << driver().err();
     expect_only_the_calls_of_13_3(threads.front());
     expect_only_the_calls_of_13_3(threads.back());
+}
+
+// l1. The same of a scan thread rebuilt in place (d2d-2; D-404; C++'s seven
+// conditions on the 13.3 split). A reload whose file changes (a slower
+// reconnect) is handed over by a rebuild on the same thread. Its calls are
+// cut in three: A, from the first sleep to the first sched_setscheduler; R,
+// strictly between the two; B, from the second to the last sleep. A and B
+// are cycles, held to 13.3 as any (`expect_only_the_calls_of_13_3`); A's
+// tail after its last sleep and B's head before its first get no allowance
+// either. The bracket is two sched_setscheduler calls, the first to
+// SCHED_OTHER (the rebuild runs under the normal scheduler, C++ (g)), the
+// second to SCHED_FIFO (the new worker's, at priority 2; a refused one is a
+// call all the same). R is the rebuild itself, with a closed list of what it
+// may call: ppoll and the read of the begin eventfd (its wait), mmap,
+// munmap, brk and madvise (its allocations), futex and write (the notify of
+// the first states). restart_syscall and clock_gettime stand for no call,
+// as in a cycle. No HAL call in R: no ioctl, no pread64.
+
+// A traced call: its number and first two arguments.
+struct TracedCall {
+    long number = 0;
+    long first = 0;
+    std::uint64_t second = 0;
+};
+
+// The calls of each thread, of what scada-trace-threads printed, whole.
+std::vector<std::vector<TracedCall>> traced_calls(const std::string& out) {
+    std::vector<std::vector<TracedCall>> threads;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line == "thread") {
+            threads.emplace_back();
+            continue;
+        }
+        std::istringstream words(line);
+        TracedCall call;
+        if (threads.empty() ||
+            !(words >> call.number >> call.first >> call.second)) {
+            ADD_FAILURE() << "not a line of the trace: " << line;
+            return {};
+        }
+        threads.back().push_back(call);
+    }
+    return threads;
+}
+
+// The numbers of `calls` from `begin` to `end`.
+std::vector<long> numbers_of(std::span<const TracedCall> calls) {
+    std::vector<long> numbers;
+    numbers.reserve(calls.size());
+    for (const TracedCall& call : calls) {
+        numbers.push_back(call.number);
+    }
+    return numbers;
+}
+
+// R: what the rebuild may call (condition 3), and no HAL call (4).
+::testing::AssertionResult only_the_rebuilds_calls(
+    std::span<const TracedCall> rebuild) {
+    static const std::set<long> ALLOWED = {
+        SYS_ppoll,        SYS_read,  SYS_mmap,
+        SYS_munmap,       SYS_brk,   SYS_madvise,
+        SYS_futex,        SYS_write, SYS_restart_syscall,
+        SYS_clock_gettime};
+    std::set<long> read_from;
+    std::size_t reads = 0;
+    std::size_t waits = 0;
+    std::string outside;
+    for (const TracedCall& call : rebuild) {
+        if (call.number == SYS_ioctl || call.number == SYS_pread64) {
+            return ::testing::AssertionFailure()
+                   << "a HAL call in the rebuild: " << call.number
+                   << " request " << call.second;
+        }
+        if (!ALLOWED.contains(call.number)) {
+            outside += std::to_string(call.number) + " ";
+        }
+        if (call.number == SYS_read) {
+            ++reads;
+            read_from.insert(call.first);
+        }
+        waits += call.number == SYS_ppoll ? 1 : 0;
+    }
+    if (!outside.empty()) {
+        return ::testing::AssertionFailure()
+               << "calls outside the rebuild's list: " << outside;
+    }
+    // Each read drains the begin eventfd after a wake: one descriptor, and
+    // no more reads than waits and the first look.
+    if (read_from.size() > 1 || reads > waits + 1) {
+        return ::testing::AssertionFailure()
+               << reads << " reads of " << read_from.size() << " descriptors, "
+               << waits << " waits";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The positions in `calls` of the bracket's sched_setscheduler calls,
+// those after the first sleep (condition 2), and that first sleep's.
+struct Bracket {
+    std::size_t first_sleep = 0;
+    std::vector<std::size_t> calls;
+};
+Bracket bracket_of(const std::vector<TracedCall>& calls) {
+    Bracket bracket;
+    const auto first =
+        std::ranges::find(calls, SYS_clock_nanosleep, &TracedCall::number);
+    bracket.first_sleep = static_cast<std::size_t>(first - calls.begin());
+    for (std::size_t index = bracket.first_sleep; index < calls.size();
+         ++index) {
+        if (calls[index].number == SYS_sched_setscheduler) {
+            bracket.calls.push_back(index);
+        }
+    }
+    return bracket;
+}
+
+// A or B (condition 1), with cycles (5), held to 13.3 as any generation's;
+// A's tail, after its last sleep, and B's head, before its first, make no
+// call outside 13.3 either. A's head is its first sleep; B's tail is the
+// thread's end, outside every cycle as in any generation.
+enum class Edge : std::uint8_t { TAIL, HEAD };
+void expect_cycles_held_to_13_3(std::span<const TracedCall> segment,
+                                std::string_view name, Edge edge) {
+    const std::vector<long> numbers = numbers_of(segment);
+    EXPECT_GE(std::ranges::count(numbers, SYS_clock_nanosleep), 2) << name;
+    expect_only_the_calls_of_13_3(numbers);
+    const auto first =
+        std::find(numbers.begin(), numbers.end(), SYS_clock_nanosleep);
+    const auto last =
+        std::find(numbers.rbegin(), numbers.rend(), SYS_clock_nanosleep).base();
+    const std::span<const long> edge_calls =
+        edge == Edge::HEAD ? std::span<const long>(numbers.begin(), first)
+                           : std::span<const long>(last, numbers.end());
+    EXPECT_EQ(cycle_calls(edge_calls).outside, "")
+        << name << (edge == Edge::HEAD ? "'s head" : "'s tail");
+}
+
+// The scan thread's calls across one rebuild: the bracket, A, R and B.
+void expect_one_rebuild_held_to_13_3(const std::vector<TracedCall>& calls) {
+    const Bracket bracket = bracket_of(calls);
+    ASSERT_LT(bracket.first_sleep, calls.size()) << "no cycle";
+    ASSERT_EQ(bracket.calls.size(), 2U) << "sched_setscheduler calls";
+    const std::size_t drop = bracket.calls[0];
+    const std::size_t back = bracket.calls[1];
+    EXPECT_EQ(calls[drop].second, static_cast<std::uint64_t>(SCHED_OTHER));
+    EXPECT_EQ(calls[back].second, static_cast<std::uint64_t>(SCHED_FIFO));
+    const std::span<const TracedCall> all(calls);
+    expect_cycles_held_to_13_3(
+        all.subspan(bracket.first_sleep, drop - bracket.first_sleep), "A",
+        Edge::TAIL);
+    expect_cycles_held_to_13_3(all.subspan(back + 1), "B", Edge::HEAD);
+    EXPECT_TRUE(
+        only_the_rebuilds_calls(all.subspan(drop + 1, back - drop - 1)));
+}
+
+TEST_F(IoTracedProcess, TheRebuiltScanThreadMakesOnlyTheCallsOf13_3) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(follows("0", 0));
+    ASSERT_TRUE(follows_level_changes());  // cycles before the rebuild
+    std::string slower(SIM_INPUTS);
+    constexpr std::string_view KEY = "max: 2s";
+    slower.replace(slower.find(KEY), KEY.size(), "max: 3s");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    ASSERT_TRUE(follows_level_changes());  // cycles after it
+    ASSERT_TRUE(stops());
+    const std::vector<std::vector<TracedCall>> threads =
+        traced_calls(driver().out());
+    ASSERT_EQ(threads.size(), 1U) << driver().err();  // the same thread
+    expect_one_rebuild_held_to_13_3(threads.front());
 }
 
 // l2. The same with a command source (107-c2a, D-335): an idle cycle makes

@@ -167,7 +167,19 @@ inline constexpr std::uint32_t NO_CARRY = 0xFFFF'FFFFU;
 struct EngineCarry {
     std::uint32_t old_channel = NO_CARRY;
     std::vector<std::uint32_t> old_points;
+    // By the new device index: the old device it takes its state and counts
+    // from (d2d-2), NO_CARRY for none. Empty: by name, as d2d-1 did.
+    std::vector<std::uint32_t> old_devices;
 };
+
+// What each channel of `now` takes over at a reload in place from `old`'s,
+// by `plan` (d2d-2; D-404): channels and devices kept by the plan, and the
+// points of each kept device by `point_from`. A device reset, enabled or
+// disabled takes nothing: it starts as at a start. One entry per channel
+// of `now`. May throw std::bad_alloc.
+[[nodiscard]] std::vector<EngineCarry> engine_carry(const ReloadPlan& plan,
+                                                    const CompiledConfig& old,
+                                                    const CompiledConfig& now);
 
 // No fail-safe row: an output with no safe or release order.
 inline constexpr std::uint32_t NO_FAIL_SAFE_ROW = 0xFFFF'FFFFU;
@@ -757,6 +769,19 @@ private:
                              std::int64_t first_sent, std::int64_t last_sent,
                              std::int64_t duration_ns) noexcept;
     SCADA_RT void publish_fail_safe_states(Channel& channel) noexcept;
+    // carry_from's part for the devices: each takes its old device's state
+    // and counts, by the plan's pairing or, with none, by name.
+    static void carry_devices(Channel& channel, const Channel& before,
+                              const EngineCarry& each) noexcept;
+    // carry_from's part for the fail-safe rows: each output kept on its
+    // line takes its old output's row (FailSafeTable::carry); a new output
+    // keeps its new row.
+    void carry_rows(const ScanEngine& old, const Channel& channel,
+                    const Channel& before, const EngineCarry& each) noexcept;
+    // The row of the output on point `point` of `channel` (its index in the
+    // channel), NO_FAIL_SAFE_ROW for none.
+    [[nodiscard]] static std::uint32_t row_at_point(
+        const Channel& channel, std::uint32_t point) noexcept;
     SCADA_RT [[nodiscard]] static std::uint32_t row_of(
         const Channel& channel, std::uint32_t device,
         std::uint32_t output) noexcept;

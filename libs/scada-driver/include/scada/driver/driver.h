@@ -247,6 +247,20 @@ struct DriverSettings {
     // an overlapping reload (D-217), a failure that passes (D-292). Empty:
     // never.
     std::function<bool()> command_reload_fault;
+    // For tests only: true makes the running record of a local reload in
+    // place count as failed, once its outputs that go have ended (C++'s
+    // condition 6; d2d-2).
+    std::function<bool()> local_record_fault;
+    // For tests only: where a local reload in place may be held (d2d-2).
+    enum class LocalHold : std::uint8_t { ENDING, PAUSED, REBUILT };
+    // For tests only: true holds a local reload in place where it is: its
+    // ends begun, its scan paused, or its rebuilt scan running before the
+    // command thread is released. Never looked at by a stop, which settles
+    // the reload whatever this says.
+    std::function<bool(LocalHold place)> local_reload_hold;
+    // For tests only: true makes the rebuild of a local reload fail on the
+    // scan thread, as a build without memory does (C++ (f); d2d-2).
+    std::function<bool()> local_rebuild_fault;
     // For tests only: how the hold of the running configuration's file for
     // a reload through the detach fails (D-223, D-292). NONE: as the store
     // gives it. STORE: the store's open fails with an I/O error (passes);

@@ -20,6 +20,7 @@
 // marked trace does not follow threads.
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -65,6 +66,9 @@ struct ThreadCall {
     // Its first argument, the low 32 bits as an int, as in
     // `TraceResult::first_descriptors`.
     int first = 0;
+    // Its second argument, whole: a policy, an ioctl's request (d2d-2's
+    // traced rebuild, C++'s conditions 2 and 4).
+    std::uint64_t second = 0;
 };
 
 // What a run traced by thread name did.
