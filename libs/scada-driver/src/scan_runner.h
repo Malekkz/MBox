@@ -455,6 +455,22 @@ private:
 // one per channel placed on a helper, started at that channel's first open
 // on the main thread, and stopped and joined after the scan thread (D-305
 // step 4), before any channel is closed.
+// How a helper thread was had for a channel (D-410): STARTED, or why not,
+// for `io-channel-placement`'s REASON at a move that found none.
+enum class HelperStart : std::uint8_t { STARTED, NO_MEMORY, NO_THREAD };
+
+// Makes `helper` from `setup` and starts it; `helper` is null unless
+// STARTED. Main thread.
+using HelperStartFn =
+    HelperStart (*)(std::unique_ptr<HelperThread>& helper,
+                    const HelperThread::Setup& setup) noexcept;
+
+// The production HelperStartFn: NO_MEMORY when the helper cannot be
+// allocated, NO_THREAD when its thread cannot be created.
+[[nodiscard]] HelperStart start_helper_thread(
+    std::unique_ptr<HelperThread>& helper,
+    const HelperThread::Setup& setup) noexcept;
+
 class ScanRunner final : public ChannelRunner, private HelperHost {
 public:
     // `hal` is borrowed and outlives the runner. `period_ns` above 0.
@@ -468,6 +484,12 @@ public:
     // (DriverSettings::assume_realtime_for_tests).
     void assume_realtime_for_tests(bool assumed) noexcept {
         assume_realtime_ = assumed;
+    }
+    // For tests only (D-410), before the first helper starts: helpers are
+    // made and started by `start` in place of start_helper_thread, so that
+    // a test can make one fail. No production code calls it.
+    void start_helpers_for_tests(HelperStartFn start) noexcept {
+        start_helper_ = start;
     }
     // A ScanThread. May throw std::bad_alloc.
     [[nodiscard]] std::unique_ptr<ChannelThread> make_writer(
@@ -628,6 +650,9 @@ private:
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,
                                       HalChannelState& state) noexcept override;
+    // give_to_helper, saying why no helper could be had (D-410).
+    [[nodiscard]] HelperStart to_helper(std::size_t index,
+                                        HalChannelState& state) noexcept;
     // Stops and joins every helper (D-305 step 4); each returns at its next
     // cycle boundary, after the call it is in. The wait is bounded (DI 13.1;
     // D-359, the committee's ruling on the f1b plan): per call, a helper
@@ -715,6 +740,7 @@ private:
     std::int64_t period_ns_;
     TagWakeFn wake_;
     bool assume_realtime_ = false;
+    HelperStartFn start_helper_ = &start_helper_thread;
     std::unique_ptr<ChannelOpener> opener_;
     // Set at the assign.
     ScanThread* scan_ = nullptr;

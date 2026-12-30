@@ -10,6 +10,7 @@
 #include "fail_safe.h"
 #include "hal_fixture.h"
 #include "helper_mailbox.h"
+#include "helper_thread.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
 #include "scada/common/realtime.h"
@@ -720,6 +721,80 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-slow-calls"), 0U);
 }
 
+// The bound (D-410, Q2's condition 1): the main thread's first poll after
+// the scan set the channel MOVING gives it to its helper. The main thread
+// polls once per heartbeat period, so the channel is MOVING for one at
+// most.
+TEST_F(SlowCallRunnerTest, TheFirstPollAfterMovingTakesTheMove) {
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
+    // Past the end of the cycle the rule held in: the slot is MOVING.
+    const std::uint64_t held = scan().counts(0).cycles;
+    ASSERT_TRUE(
+        eventually([&] { return scan().counts(0).cycles >= held + 2; }));
+    EXPECT_EQ(count_with(logged(), "MESSAGE_ID=io-channel-moved"), 0U);
+    (void)runner_.poll(clock_.monotonic_ns());
+    expect_moved_to_h0(logged());
+    EXPECT_TRUE(polled_past_reads(3));
+}
+
+// A helper that cannot be had (D-410's choice (a)), its cause the test's.
+detail::HelperStart no_memory(
+    std::unique_ptr<detail::HelperThread>& /*helper*/,
+    const detail::HelperThread::Setup& /*setup*/) noexcept {
+    return detail::HelperStart::NO_MEMORY;
+}
+detail::HelperStart no_thread(
+    std::unique_ptr<detail::HelperThread>& /*helper*/,
+    const detail::HelperThread::Setup& /*setup*/) noexcept {
+    return detail::HelperStart::NO_THREAD;
+}
+
+// The move found no helper: one WARNING naming `reason`, no move and no
+// helper, and the channel stays on the scan thread, never moved again in
+// this generation however often the rule holds.
+void expect_stayed(const std::vector<std::string>& lines,
+                   std::string_view reason) {
+    EXPECT_EQ(
+        count_with(lines, std::string("MESSAGE_ID=io-channel-placement|"
+                                      "CHANNEL=c1|PLACEMENT=scan|WHY=moved|"
+                                      "REASON=")
+                              .append(reason)),
+        1U);
+    EXPECT_EQ(count_with(lines, "PLACEMENT=scan|WHY=moved"), 1U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 0U);
+    EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-helper-started"), 0U);
+}
+
+// No helper for want of memory: REASON `out of memory` (D-410).
+TEST_F(SlowCallRunnerTest, AMoveWithNoMemoryForAHelperStaysAndSaysSo) {
+    runner_.start_helpers_for_tests(&no_memory);
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("WHY=moved|REASON=", 1));
+    EXPECT_FALSE(scan().counts(0).movable);
+    ASSERT_TRUE(slow_reads(3));
+    EXPECT_TRUE(polled_past_reads(3));
+    expect_stayed(logged(), "out of memory");
+}
+
+// No helper because its thread could not be created: REASON `thread
+// creation failed` (D-410).
+TEST_F(SlowCallRunnerTest, AMoveWhoseHelperThreadFailsStaysAndSaysSo) {
+    runner_.start_helpers_for_tests(&no_thread);
+    start(true);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(polled_until_logged("WHY=moved|REASON=", 1));
+    EXPECT_FALSE(scan().counts(0).movable);
+    ASSERT_TRUE(slow_reads(3));
+    EXPECT_TRUE(polled_past_reads(3));
+    expect_stayed(logged(), "thread creation failed");
+}
+
 // One refusal of c1's move for its outputs, and no move or helper.
 void expect_refused_once(const std::vector<std::string>& lines) {
     EXPECT_EQ(count_with(lines,
@@ -781,6 +856,25 @@ TEST_F(SlowCallRunnerTest, AMovedChannelStaysOnAHelperInTheNextGeneration) {
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
 }
 
+// THREAD `none` names no thread: the next generation's `io-helper-started`
+// for c1, after that record, does (11.3; SCADA's ruling (b)).
+void expect_named_after_none(const std::vector<std::string>& lines) {
+    const auto moved = std::ranges::find_if(lines, [](const std::string& line) {
+        return line.find("MESSAGE_ID=io-channel-moved|CHANNEL=c1|") !=
+                   std::string::npos &&
+               line.find("|THREAD=none") != std::string::npos;
+    });
+    const auto started =
+        std::ranges::find_if(lines, [](const std::string& line) {
+            return line.find(
+                       "MESSAGE_ID=io-helper-started|CHANNEL=c1|"
+                       "THREAD=io.h0") != std::string::npos;
+        });
+    ASSERT_NE(moved, lines.end());
+    ASSERT_NE(started, lines.end());
+    EXPECT_LT(moved, started);
+}
+
 // A channel the scan set MOVING when its generation ended, before a poll
 // gave it to its helper: the end logs the move with THREAD `none`, and the
 // next generation places it on a helper (D-410).
@@ -802,6 +896,7 @@ TEST_F(SlowCallRunnerTest, AChannelMovingAtItsGenerationsEndIsMovedByTheNext) {
                          "PLACEMENT=helper|WHY=moved|"),
               1U);
     EXPECT_EQ(count_with(lines, "MESSAGE_ID=io-channel-moved"), 1U);
+    expect_named_after_none(lines);
 }
 
 // --- The opener's placement of a moved channel -------------------------------

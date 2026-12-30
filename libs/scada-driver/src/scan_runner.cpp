@@ -1484,37 +1484,54 @@ bool ScanRunner::untaken_gone(std::size_t index) noexcept {
     return gone(result->safe) || gone(result->write) || gone(result->read);
 }
 
+HelperStart start_helper_thread(std::unique_ptr<HelperThread>& helper,
+                                const HelperThread::Setup& setup) noexcept {
+    try {
+        helper = std::make_unique<HelperThread>(setup);
+    } catch (const std::bad_alloc&) {
+        return HelperStart::NO_MEMORY;
+    }
+    if (!helper->start().ok()) {
+        helper.reset();
+        return HelperStart::NO_THREAD;
+    }
+    return HelperStart::STARTED;
+}
+
 bool ScanRunner::give_to_helper(std::size_t index,
                                 HalChannelState& state) noexcept {
+    return to_helper(index, state) == HelperStart::STARTED;
+}
+
+HelperStart ScanRunner::to_helper(std::size_t index,
+                                  HalChannelState& state) noexcept {
     if (index >= helpers_.size() || scan_ == nullptr || clock_ == nullptr ||
         opener_ == nullptr) {
-        return false;
+        // No thread can be made without its setup.
+        return HelperStart::NO_THREAD;
     }
     std::unique_ptr<HelperThread>& helper = helpers_[index];
     if (helper == nullptr) {
-        try {
-            helper = std::make_unique<HelperThread>(HelperThread::Setup{
-                .hal = hal_,
-                .channel = &channels_[index],
-                .mailbox = &opener_->mailbox(index),
-                .clock = clock_,
-                .period = &scan_->period(),
-                .index = static_cast<std::uint32_t>(index),
-                .scan_priority = scan_->priority(),
-                .scan_realtime = false,
-                .scan_decided = &ScanThread::realtime_decided,
-                .scan_context = scan_});
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-        if (!helper->start().ok()) {
+        const HelperStart started = start_helper_(
+            helper,
+            HelperThread::Setup{.hal = hal_,
+                                .channel = &channels_[index],
+                                .mailbox = &opener_->mailbox(index),
+                                .clock = clock_,
+                                .period = &scan_->period(),
+                                .index = static_cast<std::uint32_t>(index),
+                                .scan_priority = scan_->priority(),
+                                .scan_realtime = false,
+                                .scan_decided = &ScanThread::realtime_decided,
+                                .scan_context = scan_});
+        if (started != HelperStart::STARTED) {
             helper.reset();
-            return false;
+            return started;
         }
         log_helper_started(index);
     }
     helper->hand_over(&state);
-    return true;
+    return HelperStart::STARTED;
 }
 
 bool ScanRunner::join_helpers() noexcept {
@@ -1618,14 +1635,16 @@ void ScanRunner::finish_moves() noexcept {
             continue;
         }
         HalChannelState* const state = opener_->open_state(index);
-        if (state != nullptr && give_to_helper(index, *state)) {
+        const HelperStart started = state != nullptr ? to_helper(index, *state)
+                                                     : HelperStart::NO_THREAD;
+        if (started == HelperStart::STARTED) {
             slot.moved();
             std::array<char, HELPER_NAME_BYTES> name{};
             note_moved(index, helper_name(index, name));
             continue;
         }
         // No helper (D-410): the scan keeps the channel, as if the rule had
-        // not held, and never moves it again.
+        // not held, and does not move it again until the next generation.
         slot.stays();
         if (log_ != nullptr && clock_ != nullptr) {
             (void)log_->push(LogLevel::WARNING, clock_->realtime_ns(),
@@ -1635,7 +1654,9 @@ void ScanRunner::finish_moves() noexcept {
                               {"CHANNEL", channels_[index].name},
                               {"PLACEMENT", "scan"},
                               {"WHY", "moved"},
-                              {"REASON", "no helper thread could be had"}});
+                              {"REASON", started == HelperStart::NO_MEMORY
+                                             ? "out of memory"
+                                             : "thread creation failed"}});
         }
     }
 }
