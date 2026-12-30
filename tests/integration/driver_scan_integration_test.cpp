@@ -4231,6 +4231,52 @@ TEST_F(IoOutputCommands, ASelectionLivesThroughAnIdenticalReload) {
     EXPECT_TRUE(stops());
 }
 
+// DI 12 at a reload in place (d2d-2; D-404): a selection on an output the
+// reload does not change is kept across the hand-over, and its OPERATE
+// writes once after it.
+TEST_F(IoOutputCommands, ASelectionLivesThroughALocalReloadThatKeepsItsOutput) {
+    const std::string yaml =
+        output_with("kind: single,", "kind: single, sbo: true,");
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    std::string slower(yaml);
+    constexpr std::string_view KEY = "backend: simulator }";
+    slower.replace(slower.find(KEY), KEY.size(),
+                   "backend: simulator, reconnect: { min: 1s, max: 3s } }");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    EXPECT_TRUE(
+        answers(naming(SCADA_OP_OPERATE, 1, selection), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// The same with the output's fail-safe key changed: DI 12's row of an
+// output's keys ends its selection, so the OPERATE finds none, and nothing
+// is written.
+TEST_F(IoOutputCommands, ASelectionEndsAtALocalReloadThatChangesItsOutput) {
+    const std::string yaml =
+        output_with("kind: single,", "kind: single, sbo: true,");
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    std::string changed(yaml);
+    constexpr std::string_view KEY = "on_shutdown: safe }";
+    changed.replace(changed.find(KEY), KEY.size(),
+                    "on_shutdown: safe, failsafe_retry: 6s }");
+    add_active(2, ID_B, changed);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    EXPECT_TRUE(answers(naming(SCADA_OP_OPERATE, 1, selection),
+                        SCADA_RESULT_REJECTED, NOT_SELECTED));
+    EXPECT_TRUE(taken().empty());
+    EXPECT_TRUE(stops());
+}
+
 // Check 5: AUTO writes in AUTO only, the operator only outside it.
 TEST_F(IoOutputCommands, TheModeDecidesWhoMayWrite) {
     start_outputs();
