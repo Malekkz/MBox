@@ -38,6 +38,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -100,7 +101,10 @@ void drain(const Fd& descriptor) noexcept {
         return;
     }
     std::uint64_t count = 0;
-    (void)::read(descriptor.get(), &count, sizeof(count));
+    // Nothing to do on a failure (EAGAIN: already not readable); kept, as
+    // GCC's fortified read warns on a result cast to void.
+    const ssize_t got = ::read(descriptor.get(), &count, sizeof(count));
+    static_cast<void>(got);
 }
 
 // The system tags of what the configuration disables (3.5; #517): never
