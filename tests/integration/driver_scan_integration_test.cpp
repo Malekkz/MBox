@@ -5901,6 +5901,165 @@ TEST_F(IoTracedProcess, TheScanThreadMakesOnlyTheCallsOf13_3) {
     expect_only_the_calls_of_13_3(threads.back());
 }
 
+// l1. The same of a scan thread rebuilt in place (d2d-2; D-404; C++'s seven
+// conditions on the 13.3 split). A reload whose file changes (a slower
+// reconnect) is handed over by a rebuild on the same thread. Its calls are
+// cut in three: A, from the first sleep to the first sched_setscheduler; R,
+// strictly between the two; B, from the second to the last sleep. A and B
+// are cycles, held to 13.3 as any (`expect_only_the_calls_of_13_3`); A's
+// tail after its last sleep and B's head before its first get no allowance
+// either. The bracket is two sched_setscheduler calls, the first to
+// SCHED_OTHER (the rebuild runs under the normal scheduler, C++ (g)), the
+// second to SCHED_FIFO (the new worker's, at priority 2; a refused one is a
+// call all the same). R is the rebuild itself, with a closed list of what it
+// may call: ppoll and the read of the begin eventfd (its wait), mmap,
+// munmap, brk and madvise (its allocations), futex and write (the notify of
+// the first states). restart_syscall and clock_gettime stand for no call,
+// as in a cycle. No HAL call in R: no ioctl, no pread64.
+
+// A traced call: its number and first two arguments.
+struct TracedCall {
+    long number = 0;
+    long first = 0;
+    std::uint64_t second = 0;
+};
+
+// The calls of each thread, of what scada-trace-threads printed, whole.
+std::vector<std::vector<TracedCall>> traced_calls(const std::string& out) {
+    std::vector<std::vector<TracedCall>> threads;
+    std::istringstream lines(out);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (line == "thread") {
+            threads.emplace_back();
+            continue;
+        }
+        std::istringstream words(line);
+        TracedCall call;
+        if (threads.empty() ||
+            !(words >> call.number >> call.first >> call.second)) {
+            ADD_FAILURE() << "not a line of the trace: " << line;
+            return {};
+        }
+        threads.back().push_back(call);
+    }
+    return threads;
+}
+
+// The numbers of `calls` from `begin` to `end`.
+std::vector<long> numbers_of(std::span<const TracedCall> calls) {
+    std::vector<long> numbers;
+    numbers.reserve(calls.size());
+    for (const TracedCall& call : calls) {
+        numbers.push_back(call.number);
+    }
+    return numbers;
+}
+
+// R: what the rebuild may call (condition 3), and no HAL call (4).
+::testing::AssertionResult only_the_rebuilds_calls(
+    std::span<const TracedCall> rebuild) {
+    static const std::set<long> ALLOWED = {
+        SYS_ppoll,        SYS_read,  SYS_mmap,
+        SYS_munmap,       SYS_brk,   SYS_madvise,
+        SYS_futex,        SYS_write, SYS_restart_syscall,
+        SYS_clock_gettime};
+    std::set<long> read_from;
+    std::size_t reads = 0;
+    std::size_t waits = 0;
+    std::string outside;
+    for (const TracedCall& call : rebuild) {
+        if (call.number == SYS_ioctl || call.number == SYS_pread64) {
+            return ::testing::AssertionFailure()
+                   << "a HAL call in the rebuild: " << call.number
+                   << " request " << call.second;
+        }
+        if (!ALLOWED.contains(call.number)) {
+            outside += std::to_string(call.number) + " ";
+        }
+        if (call.number == SYS_read) {
+            ++reads;
+            read_from.insert(call.first);
+        }
+        waits += call.number == SYS_ppoll ? 1 : 0;
+    }
+    if (!outside.empty()) {
+        return ::testing::AssertionFailure()
+               << "calls outside the rebuild's list: " << outside;
+    }
+    // Each read drains the begin eventfd after a wake: one descriptor, and
+    // no more reads than waits and the first look.
+    if (read_from.size() > 1 || reads > waits + 1) {
+        return ::testing::AssertionFailure()
+               << reads << " reads of " << read_from.size() << " descriptors, "
+               << waits << " waits";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST_F(IoTracedProcess, TheRebuiltScanThreadMakesOnlyTheCallsOf13_3) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(follows("0", 0));
+    ASSERT_TRUE(follows_level_changes());  // cycles before the rebuild
+    std::string slower(SIM_INPUTS);
+    constexpr std::string_view KEY = "max: 2s";
+    slower.replace(slower.find(KEY), KEY.size(), "max: 3s");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    ASSERT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    ASSERT_TRUE(follows_level_changes());  // cycles after it
+    ASSERT_TRUE(stops());
+    const std::vector<std::vector<TracedCall>> threads =
+        traced_calls(driver().out());
+    ASSERT_EQ(threads.size(), 1U) << driver().err();  // the same thread
+    const std::vector<TracedCall>& calls = threads.front();
+    const auto first_sleep =
+        std::ranges::find(calls, SYS_clock_nanosleep, &TracedCall::number);
+    ASSERT_NE(first_sleep, calls.end()) << "no cycle";
+    // The bracket (condition 2): two calls after the first sleep, one pair
+    // for the one rebuild, the policies as said.
+    std::vector<std::size_t> bracket;
+    for (auto call = first_sleep; call != calls.end(); ++call) {
+        if (call->number == SYS_sched_setscheduler) {
+            bracket.push_back(static_cast<std::size_t>(call - calls.begin()));
+        }
+    }
+    ASSERT_EQ(bracket.size(), 2U) << "sched_setscheduler calls";
+    EXPECT_EQ(calls[bracket[0]].second,
+              static_cast<std::uint64_t>(SCHED_OTHER));
+    EXPECT_EQ(calls[bracket[1]].second, static_cast<std::uint64_t>(SCHED_FIFO));
+    const std::span<const TracedCall> all(calls);
+    const auto start = static_cast<std::size_t>(first_sleep - calls.begin());
+    const std::span<const TracedCall> before =
+        all.subspan(start, bracket[0] - start);
+    const std::span<const TracedCall> rebuild =
+        all.subspan(bracket[0] + 1, bracket[1] - bracket[0] - 1);
+    const std::span<const TracedCall> after = all.subspan(bracket[1] + 1);
+    // A and B (condition 1), each with cycles (5), held to 13.3 as any
+    // generation's; A's tail after its last sleep and B's head before its
+    // first make no call outside 13.3 either.
+    const std::vector<long> a_calls = numbers_of(before);
+    const std::vector<long> b_calls = numbers_of(after);
+    EXPECT_GE(std::ranges::count(a_calls, SYS_clock_nanosleep), 2);
+    EXPECT_GE(std::ranges::count(b_calls, SYS_clock_nanosleep), 2);
+    expect_only_the_calls_of_13_3(a_calls);
+    expect_only_the_calls_of_13_3(b_calls);
+    const auto a_last =
+        std::find(a_calls.rbegin(), a_calls.rend(), SYS_clock_nanosleep).base();
+    const auto b_first =
+        std::find(b_calls.begin(), b_calls.end(), SYS_clock_nanosleep);
+    EXPECT_EQ(cycle_calls(std::span<const long>(a_last, a_calls.end())).outside,
+              "")
+        << "A's tail";
+    EXPECT_EQ(
+        cycle_calls(std::span<const long>(b_calls.begin(), b_first)).outside,
+        "")
+        << "B's head";
+    EXPECT_TRUE(only_the_rebuilds_calls(rebuild));
+}
+
 // l2. The same with a command source (107-c2a, D-335): an idle cycle makes
 // no call to look for an order, and one that answers a request makes one
 // `write`. The last request of each generation is answered well before its
