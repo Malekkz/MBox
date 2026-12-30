@@ -167,6 +167,13 @@ public:
         rebuilt_hold_ = hold;
         rebuilt_hold_context_ = context;
     }
+    // For tests only, main thread, before `rebuild`: called on the scan
+    // thread once a rebuild's set is built aside, before its point of no
+    // return (the stop check); none by default.
+    void set_aside_hold(void (*hold)(void*), void* context) noexcept {
+        aside_hold_ = hold;
+        aside_hold_context_ = context;
+    }
     // Local channels log no device records yet; kept for 107-c2b's.
     void set_record_budget(std::size_t /*budget*/) noexcept override {}
 
@@ -315,6 +322,8 @@ private:
     void (*built_hold_)(void*) = nullptr;
     void* built_hold_context_ = nullptr;
     void (*rebuilt_hold_)(void*) = nullptr;
+    void (*aside_hold_)(void*) = nullptr;
+    void* aside_hold_context_ = nullptr;
     void* rebuilt_hold_context_ = nullptr;
     bool assume_realtime_ = false;
 

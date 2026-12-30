@@ -310,6 +310,48 @@ TEST_F(ScanThreadRebuild, ARebuildWritesNoNotInitAndCarriesEveryKeptPoint) {
     EXPECT_EQ(seen.requests, old_requests);
 }
 
+// A stop asked on the scan thread, from a test's hold.
+void stop_now(void* context) {
+    static_cast<ScanThread*>(context)->request_stop();
+}
+
+// C++ (e), test 2: a stop just before the rebuild's first tag write, its
+// set built aside: the new set is dropped, nothing is rebuilt, and the old
+// sinks publish the stop (DONE).
+TEST_F(ScanThreadRebuild, AStopJustBeforeTheFirstWriteDropsTheNewSet) {
+    thread_->set_aside_hold(&stop_now, thread_.get());
+    pause();
+    ASSERT_TRUE(give_next());
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
+    EXPECT_EQ(thread_->rebuilds(), 0U);
+}
+
+// Test 2, the other side: a stop just after the first tag write (the new
+// set published): the new engine ends as at any stop, with the new sinks,
+// before its first cycle; the rebuild counts, and the thread ends DONE.
+TEST_F(ScanThreadRebuild, AStopJustAfterTheFirstWriteEndsTheNewEngine) {
+    thread_->set_rebuilt_hold(&stop_now, thread_.get());
+    pause();
+    ASSERT_TRUE(give_next());
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
+    EXPECT_EQ(thread_->rebuilds(), 1U);
+}
+
+// Test 4: a stop right after the new RUNNING reaches the new worker, which
+// reads: it ends as a stop of the new engine.
+TEST_F(ScanThreadRebuild, AStopOfTheRebuiltWorkerEndsAsAStop) {
+    pause();
+    ASSERT_TRUE(give_next());
+    ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
+    open_next();
+    ASSERT_TRUE(reads_go_on());
+    thread_->request_stop();
+    ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
+    EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
+}
+
 // The scan thread's policy, read on it during the rebuild.
 void policy_now(void* context) {
     *static_cast<int*>(context) = ::sched_getscheduler(0);

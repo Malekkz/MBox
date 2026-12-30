@@ -643,6 +643,9 @@ bool ScanThread::rebuild_now() noexcept {
         fail(made);
         return false;
     }
+    if (aside_hold_ != nullptr) {
+        aside_hold_(aside_hold_context_);
+    }
     if (stop_.load(std::memory_order_seq_cst)) {
         // Before the point of no return (C++ (e)): nothing new was written;
         // the new set is dropped and the old sinks publish the stop.
