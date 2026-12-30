@@ -58,7 +58,8 @@ constexpr std::string_view USAGE =
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
-    "           [--fail-local-record PATH]\n"
+    "           [--fail-local-record PATH] [--hold-local-rebuilt PATH]\n"
+    "           [--fail-local-rebuild PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
@@ -83,7 +84,9 @@ constexpr std::string_view USAGE =
     "PATH holds a count above 0, taking one each time.\n"
     "--hold-local-ending and --hold-local-paused hold a reload in place of\n"
     "the local channels in its ends, or once its scan paused, while the\n"
-    "file PATH exists; a stop never waits for them.\n"
+    "file PATH exists, and --hold-local-rebuilt once its rebuilt scan\n"
+    "runs; a stop never waits for them. --fail-local-rebuild makes the\n"
+    "scan's rebuild fail while the file PATH exists.\n"
     "--fail-local-record makes the running record of such a reload fail\n"
     "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
@@ -302,6 +305,12 @@ private:
         }
         if (arg == "--hold-local-paused") {
             return text(options_.hold_local_paused);
+        }
+        if (arg == "--hold-local-rebuilt") {
+            return text(options_.hold_local_rebuilt);
+        }
+        if (arg == "--fail-local-rebuild") {
+            return text(options_.fail_local_rebuild);
         }
         if (arg == "--fail-local-record") {
             return text(options_.fail_local_record);
@@ -637,13 +646,26 @@ int scan_test_run(int argc, char** argv) {
         };
     }
     if (!options->hold_local_ending.empty() ||
-        !options->hold_local_paused.empty()) {
+        !options->hold_local_paused.empty() ||
+        !options->hold_local_rebuilt.empty()) {
         options->settings.local_reload_hold =
             [ending = options->hold_local_ending,
-             paused = options->hold_local_paused](bool at_pause) {
-                const std::string& path = at_pause ? paused : ending;
+             paused = options->hold_local_paused,
+             rebuilt =
+                 options->hold_local_rebuilt](DriverSettings::LocalHold at) {
+                const std::string& path =
+                    at == DriverSettings::LocalHold::ENDING   ? ending
+                    : at == DriverSettings::LocalHold::PAUSED ? paused
+                                                              : rebuilt;
                 std::error_code error;
                 return !path.empty() && std::filesystem::exists(path, error);
+            };
+    }
+    if (!options->fail_local_rebuild.empty()) {
+        options->settings.local_rebuild_fault =
+            [path = options->fail_local_rebuild] {
+                std::error_code error;
+                return std::filesystem::exists(path, error);
             };
     }
     if (!options->fail_local_record.empty()) {

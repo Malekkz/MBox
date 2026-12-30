@@ -3974,6 +3974,62 @@ TEST_F(ScanOutputChange, AFailedRecordRollsTheLocalReloadBack) {
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
+// SCADA's condition 2 on d2d-2, after the point of no return: the reload
+// is held once its rebuilt scan runs, before the command thread is released,
+// and SIGTERM comes. The stop adopts the reload and its end runs on the
+// rebuilt engine: the lamp's `on_shutdown` (safe) is written and journalled
+// once, the horn's (hold) line is not written, and every open is closed.
+TEST_F(ScanOutputChange,
+       AStopAfterALocalReloadsPointOfNoReturnWritesEveryOnShutdown) {
+    const fs::path gate = temp_dir() / "hold-rebuilt";
+    std::ofstream(gate) << "held\n";
+    start_written(
+        {"--reconfigure-same", "--hold-local-rebuilt", gate.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rebuilt")"))
+        << driver().err();
+    const HalCounts counts = stop_cleanly();
+    const std::string& err = driver().err();
+    EXPECT_EQ(records_with(
+                  err, R"(CONDITION="shutdown" FROM="pending" TO="applied")"),
+              1U)
+        << err;
+    EXPECT_TRUE(has_record(
+        err, {FAILSAFE, LAMP, R"(CONDITION="shutdown")", R"(TO="applied")"}))
+        << err;
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// SCADA's condition 2 on d2d-2, a failed rebuild: the scan thread ends as
+// a failed build (C++ (f)), with no cycle to carry the end writes. The run
+// ends failed, as any failed scan does, and what the outputs' ends were
+// not written by scada-io is left to the stop step, which the record names
+// (D-404): the lamp is not written by scada-io, the horn neither.
+TEST_F(ScanOutputChange,
+       AFailedLocalRebuildEndsTheRunAndLeavesTheEndsToTheStopStep) {
+    const fs::path fault = temp_dir() / "fail-rebuild";
+    std::ofstream(fault) << "failing\n";
+    start_written(
+        {"--reconfigure-same", "--fail-local-rebuild", fault.string()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, slower_reconnect());
+    const std::optional<ChildEnding> ending =
+        driver().wait_for_ending(WAIT_LIMIT);
+    ASSERT_TRUE(ending.has_value()) << driver().err();
+    EXPECT_NE(ending->number, EXIT_OK) << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
+}
+
 // A stop during a local reload in place (d2d-2; D-404) skips no fail-safe
 // path (the lead's condition). The reload, a change of the channel's
 // reconnect bound, is held in its ends: the old engine still runs, the stop
@@ -3994,6 +4050,9 @@ TEST_F(ScanOutputChange, AStopDuringALocalReloadsEndsWritesEveryOnShutdown) {
         << err;
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    // The horn's `on_shutdown` is hold: its line is not written by the end.
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
     EXPECT_EQ(counts.closes, counts.opens);
     EXPECT_EQ(counts.calls_after_close, 0U);
 }
@@ -4016,6 +4075,9 @@ TEST_F(ScanOutputChange, AStopDuringALocalReloadsRebuildWritesEveryOnShutdown) {
         << err;
     EXPECT_TRUE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-stop-overrun")")) << err;
+    // The horn's `on_shutdown` is hold: its line is not written by the end.
+    EXPECT_FALSE(has_record(err, {FAILSAFE, HORN, R"(EVENT="first_write")"}))
+        << err;
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, counts.opens);
     EXPECT_EQ(counts.calls_after_close, 0U);

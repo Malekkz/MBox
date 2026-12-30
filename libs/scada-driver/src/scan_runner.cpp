@@ -1375,6 +1375,7 @@ void ScanRunner::generation_limit() noexcept {
     }
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
 void ScanRunner::seed(const OutputAt& place, const OutputSeed& seed) noexcept {
     // In the channel's slot, not the engine: the scan thread may not have
     // built its engine yet (D-404's hazard 5).

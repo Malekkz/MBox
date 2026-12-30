@@ -1,5 +1,7 @@
 #include "scan_engine.h"
 
+#include "scada/driver/reload.h"
+
 #include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
@@ -283,39 +285,7 @@ void ScanEngine::carry_from(const ScanEngine& old,
         channel.local.requests = before.local.requests;
         channel.local.write_calls = before.local.write_calls;
         channel.local.periods = before.local.periods;
-        const CompiledChannel& compiled = *channel.served.compiled;
-        const CompiledChannel& was = *before.served.compiled;
-        for (std::size_t device = 0; device < compiled.devices.size() &&
-                                     device < channel.local.devices.size();
-             ++device) {
-            if (!each.old_devices.empty()) {
-                const std::uint32_t from = device < each.old_devices.size()
-                                               ? each.old_devices[device]
-                                               : NO_CARRY;
-                if (from < before.local.devices.size()) {
-                    const std::uint64_t per_scan =
-                        channel.local.devices[device].requests_per_scan;
-                    channel.local.devices[device] = before.local.devices[from];
-                    channel.local.devices[device].requests_per_scan = per_scan;
-                }
-                continue;
-            }
-            for (std::size_t old_device = 0;
-                 old_device < was.devices.size() &&
-                 old_device < before.local.devices.size();
-                 ++old_device) {
-                if (was.devices[old_device].name !=
-                    compiled.devices[device].name) {
-                    continue;
-                }
-                // Its own: what the new configuration reads of it.
-                const std::uint64_t per_scan =
-                    channel.local.devices[device].requests_per_scan;
-                channel.local.devices[device] =
-                    before.local.devices[old_device];
-                channel.local.devices[device].requests_per_scan = per_scan;
-            }
-        }
+        carry_devices(channel, before, each);
         const std::size_t points =
             std::min(each.old_points.size(), channel.states.size());
         for (std::size_t point = 0; point < points; ++point) {
@@ -350,6 +320,41 @@ std::uint32_t ScanEngine::row_at_point(const Channel& channel,
         }
     }
     return NO_FAIL_SAFE_ROW;
+}
+
+void ScanEngine::carry_devices(Channel& channel, const Channel& before,
+                               const EngineCarry& each) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const CompiledChannel& was = *before.served.compiled;
+    for (std::size_t device = 0; device < compiled.devices.size() &&
+                                 device < channel.local.devices.size();
+         ++device) {
+        // By the plan's pairing; with none, by the device's name.
+        std::size_t from = before.local.devices.size();
+        if (!each.old_devices.empty()) {
+            if (device < each.old_devices.size()) {
+                from = each.old_devices[device];
+            }
+        } else {
+            for (std::size_t old_device = 0;
+                 old_device < was.devices.size() &&
+                 old_device < before.local.devices.size();
+                 ++old_device) {
+                if (was.devices[old_device].name ==
+                    compiled.devices[device].name) {
+                    from = old_device;
+                }
+            }
+        }
+        if (from >= before.local.devices.size()) {
+            continue;  // starts as at a start
+        }
+        // Its own: what the new configuration reads of it.
+        const std::uint64_t per_scan =
+            channel.local.devices[device].requests_per_scan;
+        channel.local.devices[device] = before.local.devices[from];
+        channel.local.devices[device].requests_per_scan = per_scan;
+    }
 }
 
 void ScanEngine::carry_rows(const ScanEngine& old, const Channel& channel,

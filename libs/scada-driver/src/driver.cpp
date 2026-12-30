@@ -42,6 +42,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/testing.h"
 #include "scada/tag/types.h"
+#include "scan_engine.h"
 #include "scan_runner.h"
 #include "siphash.h"
 #include "stall_watch.h"
@@ -902,6 +903,7 @@ private:
         std::unique_ptr<detail::KeptLines> kept;
         std::vector<detail::EngineCarry> carry;
         bool paused_logged = false;
+        bool rebuilt_logged = false;
         // The record failed after the ends (C++'s condition 6): the scan is
         // rebuilt on the running configuration, and the channels of the
         // outputs that ended (`reopens`) open again as reopens.
@@ -4833,7 +4835,8 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
     switch (reload.step) {
         case LiveReload::Step::LOCAL_ENDING:
             if (!settling_ && settings_.local_reload_hold &&
-                settings_.local_reload_hold(false)) {
+                settings_.local_reload_hold(
+                    DriverSettings::LocalHold::ENDING)) {
                 return std::nullopt;  // tests only
             }
             if (scan_->step_end(now) && scan_->pause()) {
@@ -4853,7 +4856,8 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
                          {"CONFIG_ID", reload.config_id}});
                 }
                 if (!settling_ && settings_.local_reload_hold &&
-                    settings_.local_reload_hold(true)) {
+                    settings_.local_reload_hold(
+                        DriverSettings::LocalHold::PAUSED)) {
                     return std::nullopt;  // tests only
                 }
                 return local_paused(now);
@@ -4861,6 +4865,17 @@ std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
             break;
         case LiveReload::Step::LOCAL_REBUILDING:
             if (!scan_->rebuilding()) {
+                if (!reload.rebuilt_logged) {
+                    reload.rebuilt_logged = true;
+                    log(LogLevel::INFO, "the scan runs rebuilt for the reload",
+                        {{"MESSAGE_ID", "io-reload-rebuilt"},
+                         {"CONFIG_ID", reload.config_id}});
+                }
+                if (!settling_ && settings_.local_reload_hold &&
+                    settings_.local_reload_hold(
+                        DriverSettings::LocalHold::REBUILT)) {
+                    return std::nullopt;  // tests only
+                }
                 return local_rebuilt(now);
             }
             break;
@@ -4966,6 +4981,9 @@ std::optional<RunEnd> Driver::Impl::rebuild_local(
                        reload.rolling_back
                            ? std::span<const std::size_t>(reload.reopens)
                            : std::span<const std::size_t>{});
+        if (settings_.local_rebuild_fault && settings_.local_rebuild_fault()) {
+            begins.clear();  // tests only: a build the scan thread fails
+        }
         made = scan_->start_rebuild(target.channels, std::move(begins),
                                     std::move(carry),
                                     target.io_priority.value_or(0), nullptr);

@@ -77,6 +77,9 @@ struct ScanTestOptions {
     // exists (d2d-2).
     std::string hold_local_ending;
     std::string hold_local_paused;
+    std::string hold_local_rebuilt;
+    // `--fail-local-rebuild PATH`: the rebuild fails while PATH exists.
+    std::string fail_local_rebuild;
     // `--fail-local-record PATH`: the record of a local reload in place
     // counts as failed while PATH exists (C++'s condition 6; d2d-2).
     std::string fail_local_record;

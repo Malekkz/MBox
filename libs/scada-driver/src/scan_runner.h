@@ -536,6 +536,7 @@ public:
     // (D-404), with no open.
     // A state not taken (no opener, or `index` out of range) is given
     // back, for its close (13.5): never dropped.
+    // NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
     [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
         std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
         ChannelOpener* const opener = target_opener();
@@ -547,6 +548,7 @@ public:
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device
     // answered GONE while its lines were held (KeptLines::reopens).
+    // NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
     void reopen_next(std::size_t index) noexcept {
         if (ChannelOpener* const opener = target_opener()) {
             opener->reopen_next(index);
