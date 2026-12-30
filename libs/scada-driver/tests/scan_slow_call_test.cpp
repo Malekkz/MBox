@@ -885,6 +885,45 @@ TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
               2U);
 }
 
+// A hand-over (a reload or a generation change that reconfigures the
+// channel, D-404) asks the placement again: a channel moved before stays on
+// a helper, WHY `moved`, though the placement now says the scan thread by
+// the platform bus, and is not movable again (D-410: the move lasts until
+// the process restarts; SCADA's condition on PR 656).
+TEST(ScanMoveOpenerTest, AMovedChannelStaysOnAHelperAcrossAHandOver) {
+    TestLines lines;
+    const TestHal hal{lines};
+    HalCompiled compiled = compile_with(hal, tree(false));
+    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+    const StepClock clock;
+    Lines logged;
+    Result<Logger> logger = Logger::create(std::make_unique<LinesSink>(logged),
+                                           {.component = "unit-test"});
+    ASSERT_TRUE(logger.ok());
+    Result<std::shared_ptr<LogQueue>> queue = logger.value().make_queue(8);
+    ASSERT_TRUE(queue.ok());
+    Helpers helpers;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    opener.set_log(queue.value());
+    opener.set_helper_host(&helpers);
+    opener.mark_moved(0);
+    lines.placement.helper = false;
+    lines.placement.reason = PlacementReason::AUTO_PLATFORM;
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
+              HalStatus::OK);
+    EXPECT_EQ(opener.adopt_handed(0, std::move(state)), nullptr);
+    EXPECT_EQ(helpers.given, 1U);
+    EXPECT_TRUE(opener.slot(0).on_helper());
+    EXPECT_FALSE(opener.slot(0).movable());
+    ASSERT_TRUE(logger.value().flush(WAIT).ok());
+    EXPECT_EQ(count_with(logged.snapshot(),
+                         "MESSAGE_ID=io-channel-placement|CHANNEL=c1|"
+                         "PLACEMENT=helper|WHY=moved|"),
+              1U);
+}
+
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
