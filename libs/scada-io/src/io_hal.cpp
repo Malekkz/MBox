@@ -916,20 +916,17 @@ HalStatus IoHal::reconfigure_channel(
 
 driver::HalPlacement IoHal::placement(
     const CompiledChannel& channel,
-    const HalChannelState& /*state*/) const noexcept {
+    [[maybe_unused]] const HalChannelState& state) const noexcept {
     const ChannelBinding* const binding = channel_binding(channel);
     const bool every_cycle =
         binding != nullptr && binding->scan == Scan::EVERY_CYCLE;
+#if SCADA_IO_GPIO_V2
     if (on_gpio(channel)) {
-        // Only a chip on the platform bus opens in this build (D-345): its
-        // calls are the scan thread's (DI 13.1), and one is a memory-mapped
-        // controller's ioctl (D-359).
-        return driver::HalPlacement{
-            .helper = false,
-            .call_bound_ns = GPIO_PLATFORM_CALL_BOUND_NS,
-            .reason = every_cycle ? driver::PlacementReason::SCAN_EXPLICIT
-                                  : driver::PlacementReason::AUTO_PLATFORM};
+        // What the open found, kept with the state: the thread from `scan`,
+        // the call bound from the chip's bus (DI 13.1; D-407).
+        return detail::gpio_placement(state);
     }
+#endif
     if (on_iio(channel)) {
         // Every IIO channel is a helper's in phase 2 (DI 13.1): a read waits
         // for the converter (D-403).

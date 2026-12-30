@@ -26,7 +26,7 @@ namespace {
 
 using driver::HalStatus;
 using driver::OpenKind;
-using gpio::Placement;
+using gpio::Bus;
 using test::Fixture;
 using test::input;
 
@@ -46,14 +46,14 @@ constexpr std::string_view NOT_ON_THIS_UNIT =
     "MESSAGE_ID=io-outputs-not-served|OUTPUT=lamp_cmd|CHANNEL=c1|"
     "REASON=channel not served on this unit: its chip needs a helper";
 
-// An input and an output on a chip placed at `placement`.
+// An input and an output on a chip on the bus `bus`.
 struct Lamp : Fixture {
-    explicit Lamp(std::string_view channel, Placement placement)
+    explicit Lamp(std::string_view channel, Bus bus)
         : Fixture(input("button", "0") + std::string(LAMP), channel, LAMP_CMD) {
         EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
         runs(compiled.config.channels.at(0));
         kernel.add_chip("gpiochip0", "board", LINES);
-        kernel.chip_model.at(0).placement = placement;
+        kernel.chip_model.at(0).bus = bus;
     }
     // The compile refuses every `gpio` output until 107-g3d-2: `not_run`,
     // and the channel disabled. The backend's own rule is tested without that.
@@ -72,12 +72,12 @@ std::size_t count_with(const std::vector<std::string>& records,
 }
 
 class GpioUnserved
-    : public ::testing::TestWithParam<std::tuple<Placement, OpenKind>> {};
+    : public ::testing::TestWithParam<std::tuple<Bus, OpenKind>> {};
 
 // At a START and at a REOPEN; the retries of the back-off add no record.
 TEST_P(GpioUnserved, AnOutputOnAChipThatNeedsAHelperIsRefusedOnce) {
-    const auto [placement, kind] = GetParam();
-    Lamp fixture(AUTO, placement);
+    const auto [bus, kind] = GetParam();
+    Lamp fixture(AUTO, bus);
     EXPECT_EQ(fixture.open(kind), HalStatus::FAILED);
     EXPECT_EQ(fixture.open(OpenKind::REOPEN), HalStatus::FAILED);
     EXPECT_EQ(fixture.state, nullptr);
@@ -89,12 +89,13 @@ TEST_P(GpioUnserved, AnOutputOnAChipThatNeedsAHelperIsRefusedOnce) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    Placements, GpioUnserved,
-    ::testing::Combine(::testing::Values(Placement::OTHER, Placement::UNKNOWN),
+    Buses, GpioUnserved,
+    ::testing::Combine(::testing::Values(Bus::I2C, Bus::SPI, Bus::USB,
+                                         Bus::OTHER, Bus::UNKNOWN),
                        ::testing::Values(OpenKind::START, OpenKind::REOPEN)));
 
 TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
-    Lamp fixture(HELPER, Placement::PLATFORM);
+    Lamp fixture(HELPER, Bus::PLATFORM);
     EXPECT_EQ(fixture.open(), HalStatus::FAILED);
     EXPECT_TRUE(fixture.kernel.attempts_made.empty());
     EXPECT_EQ(count_with(fixture.records_now(),
@@ -105,7 +106,7 @@ TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
 
 // Taken as given (CW-660), on a chip that may sleep too.
 TEST(GpioUnservedOutputs, AnExplicitEveryCycleIsServed) {
-    Lamp fixture(EVERY_CYCLE, Placement::OTHER);
+    Lamp fixture(EVERY_CYCLE, Bus::I2C);
     EXPECT_EQ(fixture.open(), HalStatus::OK);
     EXPECT_EQ(count_with(fixture.records_now(), "io-outputs-not-served"), 0U);
     fixture.hal->close_channel(fixture.channel(), *fixture.state);
@@ -114,7 +115,7 @@ TEST(GpioUnservedOutputs, AnExplicitEveryCycleIsServed) {
 // The rule asks what the channel serves, not what an open would request: the
 // stop step marks the outputs it does not write NOT_REQUESTED.
 TEST(GpioUnservedOutputs, AnOutputNotRequestedIsStillOneOfTheChannels) {
-    Lamp fixture(AUTO, Placement::OTHER);
+    Lamp fixture(AUTO, Bus::I2C);
     fixture.compiled.config.channels.at(0)
         .devices.at(0)
         .outputs.at(0)
@@ -124,14 +125,18 @@ TEST(GpioUnservedOutputs, AnOutputNotRequestedIsStillOneOfTheChannels) {
 }
 
 // An output of a disabled device is not served anywhere, so the channel is
-// refused as one of inputs is.
+// one of inputs, which a helper serves (D-407): it opens, with neither
+// record.
 TEST(GpioUnservedOutputs, ADisabledDevicesOutputIsNone) {
-    Lamp fixture(AUTO, Placement::OTHER);
+    Lamp fixture(AUTO, Bus::I2C);
     fixture.compiled.config.channels.at(0).devices.at(0).enabled = false;
-    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    EXPECT_TRUE(
+        fixture.hal->placement(fixture.channel(), *fixture.state).helper);
     const std::vector<std::string> records = fixture.records_now();
     EXPECT_EQ(count_with(records, "io-outputs-not-served"), 0U);
-    EXPECT_EQ(count_with(records, "io-gpio-channel-not-opened"), 1U);
+    EXPECT_EQ(count_with(records, "io-gpio-channel-not-opened"), 0U);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // A channel served on an expander, `every_cycle`, and its next version, `auto`.
@@ -153,7 +158,7 @@ struct ToAuto {
     }
 
     // NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test's fixture
-    Lamp fixture{EVERY_CYCLE, Placement::OTHER};
+    Lamp fixture{EVERY_CYCLE, Bus::I2C};
     test::IoCompiled next = test::compile_io(test::io_tree(
         AUTO, input("button", "0") + std::string(LAMP), LAMP_CMD));
     // NOLINTEND(misc-non-private-member-variables-in-classes)

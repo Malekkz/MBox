@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.67 |
+| Contract version | 0.68 |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests. Ruled by the product owner on 2026-11-23 (section 18; issue #99, P2-02) |
 | Implements | Reference architecture 1.2, sections 6, 8.1 and 14.4; tag database contract 2.0, sections 6, 6.3, 9 and 9.5 |
 | Owners of this contract | `libscada-driver`; every `scada-drv-<protocol>` and `scada-io` |
@@ -2715,11 +2715,14 @@ log at configure), counts per exception code (the log:
     them are no change. These two carry EPISODES, and per channel and kind
     the first goes at once and then at most one summary per 10 s, without
     WAS, with the events it stands for, as `io-device-demoted`.
-  - `io-channel-placement` (INFO, 0.38): once per OK open, CHANNEL,
-    PLACEMENT (`scan` or `helper`), WHY (the `HalPlacement` reason of
-    13.5: `scan_explicit`, `helper_explicit`, `iio`, `auto_platform` or
-    `auto_off_platform`) and CALL_BOUND_NS (13.5, `placement`). A channel
-    moved by 13.1's slow-call rule is `io-channel-moved`'s.
+  - `io-channel-placement` (INFO, 0.38; BUS 0.68): once per OK open,
+    CHANNEL, PLACEMENT (`scan` or `helper`), WHY (the `HalPlacement` reason
+    of 13.5: `scan_explicit`, `helper_explicit`, `iio`, `auto_platform` or
+    `auto_off_platform`), CALL_BOUND_NS (13.5, `placement`) and BUS (the
+    `HalPlacement` bus of 13.5, what the call bound was derived from:
+    `platform`, `i2c`, `spi`, `usb`, `other`, `unknown`, or `none` for a
+    channel on no bus, such as the simulator's). A channel moved by 13.1's
+    slow-call rule is `io-channel-moved`'s.
   - `io-helper-started` (INFO, 0.38): a helper thread started, CHANNEL
     and THREAD.
   - `io-helper-stuck` (ERROR, 0.38; its fields 0.46): a helper given up on
@@ -3132,9 +3135,16 @@ CS annex B.
   The backend answers which of these applies to a channel, and the
   longest one of its HAL calls may take there (its call bound), through
   `placement` (13.5; 0.38), on the main thread after each OK
-  `open_channel`. The framework logs each placement with its reason
-  (`io-channel-placement`, 11.3) and hands the state to the scan thread
-  or to the channel's helper accordingly. A call bound above 5 s
+  `open_channel`. The framework logs each placement with its reason and
+  its bus (`io-channel-placement`, 11.3) and hands the state to the scan
+  thread or to the channel's helper accordingly. Where the open cannot
+  read what the bound derives from, as for a GPIO chip off the platform
+  bus (an I2C adapter's timeout has no file, and the transfers of one
+  call are the chip driver's), the call bound is the cap below (0.68): a
+  call the kernel lets run longer is then a stall before the kernel gives
+  up, and its late result is still applied. A backend reports a smaller
+  bound only once it is known never to fall below what the kernel can
+  take. A call bound above 5 s
   (`MAX_CALL_BOUND_NS`) fails the open: the framework closes the state and
   the channel is FAILED, with a reason naming the bound and the cap, and
   retried at its back-off as any FAILED open (13.5). So a helper's wait
@@ -3426,6 +3436,21 @@ enum class PlacementReason : std::uint8_t {
     AUTO_OFF_PLATFORM   // `scan: auto`, an ancestor on another bus: a helper
 };
 
+// The bus a channel's device sits on, as its open found it (11.3,
+// `io-channel-placement` BUS; 0.68): what the call bound was derived from.
+// NONE: no device of a bus (the simulator, a test HAL). For a GPIO chip,
+// the first device above it whose bus is not `platform`: I2C, SPI, USB or
+// OTHER; PLATFORM when every one is; UNKNOWN when it could not be read.
+enum class PlacementBus : std::uint8_t {
+    NONE = 1,
+    PLATFORM,
+    I2C,
+    SPI,
+    USB,
+    OTHER,
+    UNKNOWN
+};
+
 // Where a channel's calls run, and how long one may take (13.1; 0.38).
 struct HalPlacement {
     // True: read_inputs, write_outputs and set_safe_state of the channel
@@ -3439,12 +3464,18 @@ struct HalPlacement {
     // SPI, the kernel's own wait for each transfer (about twice the
     // transfer's time at its speed, plus 200 ms), summed over the call's
     // transfers, so that the stall rule never fires before the kernel
-    // gives up. Greater than 0 and at most MAX_CALL_BOUND_NS. The stall
-    // bound and the join bound of 13.1 are this plus 1 s.
+    // gives up. Where the open cannot read these (a GPIO expander: an I2C
+    // adapter's timeout has no file, and the transfers per call are the
+    // chip driver's), the cap: a backend reports a smaller bound only if
+    // it never falls below what the kernel can take (0.68). Greater than 0
+    // and at most MAX_CALL_BOUND_NS. The stall bound and the join bound of
+    // 13.1 are this plus 1 s.
     std::int64_t call_bound_ns = 0;
     // Why: it agrees with `helper` (SCAN_EXPLICIT and AUTO_PLATFORM with
     // false, the others with true).
     PlacementReason reason = PlacementReason::SCAN_EXPLICIT;
+    // The bus the open found (0.68), for the record.
+    PlacementBus bus = PlacementBus::NONE;
 };
 
 // The cap on a call bound (0.38): 5 s. A channel whose derived bound is
@@ -3543,12 +3574,14 @@ public:
     virtual void close_channel(const CompiledChannel& channel,
                                HalChannelState& state) const noexcept = 0;
 
-    // Main thread, after open_channel answered OK on `state`, before the
-    // state is handed over (13.1; 0.38). Makes no system call and
-    // allocates nothing: what the answer needs (the chip's bus, the bus's
-    // timeout) is found by open_channel and kept in `state`. The answer is
-    // the same for the same state, until the channel is closed and opened
-    // again.
+    // Main thread, after open_channel, or reconfigure_channel, answered OK
+    // on `state`, before the state is handed over (13.1; 0.38). Makes no
+    // system call and allocates nothing: what the answer needs (the chip's
+    // bus, the bus's timeout) is found by open_channel, or by
+    // release_lines for `next`, and kept in `state`. The answer is the same
+    // for the same state until the channel is opened again or handed over;
+    // after an OK reconfigure_channel it is `next`'s, whose `scan` or chip
+    // may differ (0.68; D-407).
     [[nodiscard]] virtual HalPlacement placement(
         const CompiledChannel& channel,
         const HalChannelState& state) const noexcept = 0;
@@ -4648,6 +4681,7 @@ match, so these are no longer differences from the reference in force.
 | 0.65 | 2026-12-28 | #107 107-g3c-2 (D-411; the committee's rulings on the 107-g3 and 107-g3c plans). **Review by a person: fail-safe output behaviour, restart behaviour.** 13.5: the `gpio` backend hands its lines over: a SAME output stays in its line request, and a line request of inputs is kept whole or made again whole. 11.3: `io-channel-reopened` is no longer for it. **Migration:** no call or type changes. A `gpio` channel of inputs is no longer closed and opened at a generation change or a reload: it logs no `io-channel-reopened`, and an input request with no change keeps its kernel debounce. No key, default, tag, layout or `config_hash` changes. |
 | 0.66 | 2026-12-29 | #107 107-h3, part 1 (D-412; the SCADA and C++ reviews of the 107-h3 plan, relayed by the lead on 2026-12-28). **Review by a person: the conditioned value feeds interlocks and fail-safe conditions through other points' rules (5.5).** 5.1 step 4 gains the analog rule: after the scale, the FLOAT64 value is clamped to `[min, max]` (UNCERTAIN with OUT_OF_RANGE while the current sample is clamped), then filtered by a first-order backward-Euler filter of time constant τ, seeded by the first valid sample and again after a BAD one (a held value turned BAD past `max_age` included, by the next answer or the boundary check), left by a held value, started again at a reopen and with each generation; a non-finite output is BAD with OVERFLOW. Only a local protocol's `configure` sets the rule. 13.5: the `iio` read says the framework applies `filter` and `clamp`, and validation refuses them until `io` sets the rule. Conformance test 5 gains its vectors. **Migration:** none: no protocol sets the rule in this version, so every point is processed as before; `io` sets it in part 2 (configuration schemas, CF-670 withdrawn). No key, tag or `config_hash` changes. |
 | 0.67 | 2026-12-29 | #107 107-g3d-1 (D-411; the committee's rulings on the 107-g3d plan, under the owner's delegation). **Review by a person: fail-safe output behaviour, shutdown behaviour.** 13.1 and 13.5: a helper thread serves no output: a `gpio` channel that serves an output and needs a helper is FAILED at its open, and at the first half of a hand-over, before any line is requested or released. 11.3: `io-outputs-not-served` stated, which D-305 and D-355 brought, now also from the open, once per reason. 13.4: the step opens a channel only if it has something to write; an inputs-only channel is no longer opened by the stop step, so it no longer appears in CHANNELS_ABSENT; scada-io reports absent channels at run time. **Migration:** none for a backend. No build serves a `gpio` output yet, so no channel that ran is refused. The step's CHANNELS_ABSENT, CHANNELS_NOT_SERVED and `io-safe-channel` no longer count or name a channel with nothing to write, and such a channel no longer fails the step. No key, default, tag, layout or `config_hash` changes. |
+| 0.68 | 2026-12-30 | Ruled by the committee (systems) at the owner's delegation on 2026-12-27 (#107, 107-f3, Q1 of its plan; D-407). 13.5: `HalPlacement` gains `bus` (`PlacementBus`: `none`, `platform`, `i2c`, `spi`, `usb`, `other`, `unknown`), the bus the open found; where the open cannot read what a call bound derives from (a GPIO chip off the platform bus), the bound is the cap, and a backend reports a smaller one only once it is known never to fall below what the kernel can take. 13.1 says the same. 11.3: `io-channel-placement` gains BUS, the field DI 0.46 deferred to 107-f3. **Migration:** a backend that sets no `bus` reports `none` (the default), so the simulator and the test HAL are unchanged; a tool that reads `io-channel-placement` sees one more field. The `gpio` backend now opens a channel of inputs only on a chip off the platform bus, or with `scan: helper`, on a helper thread with a call bound of 5 s, where it refused it; a tree with such a channel that failed to open now runs it. A channel that serves an output and needs a helper is still FAILED (0.67). At a hand-over, the placement is `next`'s from the second half on (13.5). No key, default, tag or `config_hash` changes. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |

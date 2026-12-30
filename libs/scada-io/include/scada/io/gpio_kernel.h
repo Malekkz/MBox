@@ -15,6 +15,7 @@
 #if SCADA_IO_GPIO_V2
 
 #include "scada/common/realtime.h"
+#include "scada/driver/hal.h"
 
 #include <linux/gpio.h>
 
@@ -32,12 +33,12 @@ enum class Support : std::uint8_t {
     NO_CDEV   // GPIO without the character device
 };
 
-// The bus of a chip and of every device above it (DI 13.1, `scan: auto`).
-enum class Placement : std::uint8_t {
-    PLATFORM = 1,  // all on the platform bus: memory-mapped, the scan thread
-    OTHER,         // some other bus (I2C, SPI, USB): a helper thread
-    UNKNOWN        // could not be read: treated as OTHER
-};
+// The bus of a chip (DI 13.1, `scan: auto`; D-407): PLATFORM when every
+// device above it is on the platform bus (memory-mapped, the scan thread);
+// I2C, SPI, USB or OTHER for the first that is on another bus (a helper
+// thread); UNKNOWN when it could not be read (a helper thread too). Never
+// NONE.
+using Bus = driver::PlacementBus;
 
 // Every call returns 0 or an errno value; none throws.
 class Kernel {
@@ -83,9 +84,8 @@ public:
     [[nodiscard]] virtual int set_config(
         int request, gpio_v2_line_config& config) const noexcept = 0;
 
-    // Main thread. Where the chip `name` sits (DI 13.1).
-    [[nodiscard]] virtual Placement placement(
-        std::string_view name) const noexcept = 0;
+    // Main thread. The bus the chip `name` sits on (DI 13.1; D-407).
+    [[nodiscard]] virtual Bus bus(std::string_view name) const noexcept = 0;
 
     // Main thread. Closes a chip or a line request; the lines of a request
     // are released.
@@ -104,6 +104,19 @@ public:
     SCADA_RT [[nodiscard]] virtual int set_values(
         int request, gpio_v2_line_values& values) const noexcept = 0;
 };
+
+// Main thread. The bus the chip `name` (`gpiochipN`) sits on, read from
+// the system file system mounted at `sysfs_root` ("/sys" for the kernel's
+// own; a test gives a tree of its own): its device, the link
+// `<root>/bus/gpio/devices/<name>`, then each device above it up to
+// `<root>/devices`. At the first one whose `subsystem` is not `platform`:
+// I2C for `i2c`, SPI for `spi` or the class `spi_master`, USB for `usb`,
+// OTHER for any other (DI 13.1: an expander, or a multi-function device on
+// such a bus). PLATFORM if every one that has a bus is on the platform bus,
+// and one has. UNKNOWN if the name is not a chip's, the link cannot be
+// followed, or no device above has a bus. Allocates; never throws.
+[[nodiscard]] Bus chip_bus(std::string_view sysfs_root,
+                           std::string_view name) noexcept;
 
 // The kernel itself: the character devices of the device directory, the
 // `gpio` bus of the system file system. One object for the process.
