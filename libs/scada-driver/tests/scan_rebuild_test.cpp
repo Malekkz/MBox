@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -98,6 +99,58 @@ std::vector<detail::ScanBegin> one_channel_begin() {
     return true;
 }
 
+// The system tags' writes, from the scan thread: by handle, the bits last
+// written and how many writes (C++'s V2/V4 on PR 682: which sinks published
+// the stopped states).
+struct Written {
+    std::uint64_t bits = 0;
+    std::size_t count = 0;
+};
+std::mutex& written_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+std::map<std::uint32_t, Written>& written() {
+    static std::map<std::uint32_t, Written> by_handle;
+    return by_handle;
+}
+int record_write(scada_ctx* /*ctx*/, std::uint32_t handle,
+                 const scada_value* value) {
+    const std::scoped_lock lock(written_mutex());
+    Written& each = written()[handle];
+    each.bits = value->value;
+    ++each.count;
+    return SCADA_OK;
+}
+[[nodiscard]] Written written_to(std::uint32_t handle) {
+    const std::scoped_lock lock(written_mutex());
+    const auto found = written().find(handle);
+    return found == written().end() ? Written{} : found->second;
+}
+// The first handle of the old set's system tags, and of the new set's.
+constexpr std::uint32_t OLD_SYSTEM = 0;
+constexpr std::uint32_t NEW_SYSTEM = 1'000;
+
+// `one_channel_begin()` whose system tags (of `channel`) are recorded under
+// handles from `first`.
+std::vector<detail::ScanBegin> recorded_begin(const CompiledChannel& channel,
+                                              std::uint32_t first) {
+    std::vector<detail::ScanBegin> begins = one_channel_begin();
+    detail::SystemTagHandles& handles = begins.front().system;
+    handles.groups = channel.poll_groups.size();
+    handles.devices = channel.devices.size();
+    handles.identity_texts.resize(handles.devices);
+    handles.write = &record_write;
+    const std::size_t slots = detail::CHANNEL_SIGNALS + handles.groups +
+                              (handles.devices * detail::DEVICE_SIGNALS);
+    for (std::size_t slot = 0; slot < slots; ++slot) {
+        handles.slots.push_back(detail::SystemSlot{
+            .handle = first + static_cast<std::uint32_t>(slot),
+            .type = SCADA_TYPE_INT64});
+    }
+    return begins;
+}
+
 class ScanThreadRebuild : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -111,7 +164,12 @@ protected:
         first_opener_ = std::make_unique<ChannelOpener>(
             hal_, first_.config.channels, clock_);
         thread_->assign(first_.config.channels, *first_opener_, 0, nullptr);
-        thread_->begin(one_channel_begin());
+        {
+            const std::scoped_lock lock(written_mutex());
+            written().clear();
+        }
+        thread_->begin(
+            recorded_begin(first_.config.channels.front(), OLD_SYSTEM));
         (void)first_opener_->poll(clock_.monotonic_ns());
         ASSERT_TRUE(reads_go_on());
     }
@@ -141,8 +199,10 @@ protected:
     }
 
     // `next_`'s channels given to the paused thread, with their opener.
-    [[nodiscard]] bool give_next(
-        std::vector<detail::ScanBegin> begins = one_channel_begin()) {
+    [[nodiscard]] bool give_next(std::vector<detail::ScanBegin> begins = {}) {
+        if (begins.empty()) {
+            begins = recorded_begin(next_.config.channels.front(), NEW_SYSTEM);
+        }
         // Made once: a refused call must not free the opener a rebuild
         // given before still uses.
         if (!next_opener_) {
@@ -151,6 +211,37 @@ protected:
         }
         return thread_->rebuild(next_.config.channels, *next_opener_, 0,
                                 nullptr, std::move(begins));
+    }
+
+    // The old sinks published the stopped states (`SystemTags::stopped`):
+    // the channel's state last written DISCONNECTED, the device's
+    // CONNECTING; and the new set's sinks wrote nothing.
+    [[nodiscard]] ::testing::AssertionResult old_sinks_stopped() const {
+        const auto channel_state = static_cast<std::uint32_t>(
+            OLD_SYSTEM +
+            static_cast<std::uint32_t>(detail::ChannelSignal::STATE));
+        const auto device_state = static_cast<std::uint32_t>(
+            OLD_SYSTEM + detail::CHANNEL_SIGNALS +
+            first_.config.channels.front().poll_groups.size() +
+            static_cast<std::uint32_t>(detail::DeviceSignal::STATE));
+        const Written channel = written_to(channel_state);
+        const Written device = written_to(device_state);
+        if (channel.bits !=
+                static_cast<std::uint64_t>(ChannelLink::DISCONNECTED) ||
+            device.bits !=
+                static_cast<std::uint64_t>(DeviceStatus::CONNECTING)) {
+            return ::testing::AssertionFailure()
+                   << "the old sinks' states: channel " << channel.bits << " ("
+                   << channel.count << " writes), device " << device.bits;
+        }
+        for (std::uint32_t slot = 0; slot < NEW_SYSTEM; ++slot) {
+            if (written_to(NEW_SYSTEM + slot).count != 0) {
+                return ::testing::AssertionFailure()
+                       << "the new set's sinks wrote handle "
+                       << NEW_SYSTEM + slot;
+            }
+        }
+        return ::testing::AssertionSuccess();
     }
 
     // The new opener opens its channel, as the runner's poll does.
@@ -177,6 +268,7 @@ TEST_F(ScanThreadRebuild, AStopWhilePausedPublishesTheStoppedStatesAndEnds) {
     ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
     EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
     EXPECT_EQ(thread_->rebuilds(), 0U);
+    EXPECT_TRUE(old_sinks_stopped());
 }
 
 // The rebuild serves the new channels on the same thread: its engine is
@@ -216,6 +308,7 @@ TEST_F(ScanThreadRebuild, AFailedRebuildEndsTheThreadAsAFailedBuild) {
     EXPECT_EQ(thread_->phase(), ChannelThread::Phase::FAILED);
     EXPECT_FALSE(thread_->failure().ok());
     EXPECT_EQ(thread_->rebuilds(), 0U);
+    EXPECT_TRUE(old_sinks_stopped());
 }
 
 // The retired set lives until it is released: the old engine is still
@@ -325,6 +418,7 @@ TEST_F(ScanThreadRebuild, AStopJustBeforeTheFirstWriteDropsTheNewSet) {
     ASSERT_TRUE(eventually([&] { return thread_->returned(); }));
     EXPECT_EQ(thread_->phase(), ChannelThread::Phase::DONE);
     EXPECT_EQ(thread_->rebuilds(), 0U);
+    EXPECT_TRUE(old_sinks_stopped());
 }
 
 // Test 2, the other side: a stop just after the first tag write (the new
@@ -555,6 +649,48 @@ TEST_F(ScanRunnerRebuild,
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
     EXPECT_EQ(scan().channel_name(1), "c2");
+    EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
+    EXPECT_TRUE(runner_.release_retired());
+}
+
+// C++'s V3 on PR 682, the same with something due during the pause: the
+// scan is paused before the runner's first poll, so its channel's open is
+// due. The polls during the pause make no open and no record; the first
+// open is the new opener's, once the main thread has seen the rebuild run.
+class ScanRunnerRebuildDue : public ScanRunnerRebuild {
+protected:
+    void SetUp() override {
+        make_log();
+        ASSERT_FALSE(HasFatalFailure());
+        compile();
+        ASSERT_FALSE(HasFatalFailure());
+        thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
+                                      &scada_tag_write);
+        ASSERT_TRUE(thread_->start().ok());
+        ASSERT_TRUE(runner_
+                        .assign(*thread_, first_.config.channels, clock_, 0,
+                                queue_, nullptr)
+                        .ok());
+        scan().begin(one_channel_begin());
+        // Running, its channel never opened: no poll yet.
+        ASSERT_TRUE(eventually([&] { return scan().engine() != nullptr; }));
+    }
+};
+
+TEST_F(ScanRunnerRebuildDue, AnOpenDueDuringThePauseWaitsForTheSwap) {
+    constexpr int POLLS = 10;
+    ASSERT_TRUE(runner_.pause());
+    ASSERT_TRUE(eventually([&] { return runner_.paused(); }));
+    ASSERT_EQ(lines_.opens, 0U);
+    const std::size_t before = logged();
+    poll_quietly(POLLS);
+    EXPECT_EQ(lines_.opens, 0U);
+    EXPECT_EQ(logged(), before);
+    rebuild_two();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
+    // The swap seen: from here on the new opener opens its channels.
+    EXPECT_TRUE(polled_until([&] { return lines_.opens >= 2U; }));
     EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
     EXPECT_TRUE(runner_.release_retired());
 }
