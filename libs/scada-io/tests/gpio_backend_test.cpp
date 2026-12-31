@@ -46,13 +46,11 @@ using driver::HalChannelState;
 using driver::HalStatus;
 using driver::HalWrite;
 using driver::HalWriteResult;
-using test::compile_io;
 using test::FakeChip;
 using test::FakeKernel;
 using test::Fixture;
 using test::GPIO_CHANNEL;
 using test::input;
-using test::IoCompiled;
 using test::Tree;
 
 // The flags and debounce period of each of `count` lines from offset 0 of

@@ -32,6 +32,7 @@
 #include <sys/uio.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,9 +69,10 @@ template <typename Structure>
 std::optional<Structure> read_from(int pid, std::uint64_t address) {
     Structure out{};
     const iovec here{.iov_base = &out, .iov_len = sizeof out};
-    // NOLINTNEXTLINE(performance-no-int-to-ptr,cppcoreguidelines-pro-type-reinterpret-cast): an address of the traced process, never used in this one
-    const iovec there{.iov_base = reinterpret_cast<void*>(address),
-                      .iov_len = sizeof out};
+    // An address of the traced process, never used in this one.
+    const iovec there{
+        .iov_base = std::bit_cast<void*>(static_cast<std::uintptr_t>(address)),
+        .iov_len = sizeof out};
     if (::process_vm_readv(pid, &here, 1, &there, 1, 0) !=
         static_cast<ssize_t>(sizeof out)) {
         return std::nullopt;

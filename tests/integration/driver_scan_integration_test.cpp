@@ -6894,8 +6894,8 @@ protected:
         }
         return *sim_chip_;
     }
-    [[nodiscard]] bool plugged(bool in) {
-        return sim_chip_.has_value() && sim_chip_->live(in);
+    [[nodiscard]] bool plugged(bool there) {
+        return sim_chip_.has_value() && sim_chip_->live(there);
     }
 
     // `yaml` with every simulator channel on the chip.
@@ -7065,7 +7065,7 @@ TEST_F(IoGpioSimOutputs, AReloadDoesNotTouchAKeptLine) {
 
 // c1 with the lamp's output on `lamp` and c2 with the horn's on `horn`, two
 // channels of one chip.
-std::string two_channels(unsigned lamp, unsigned horn) {
+std::string two_channels(unsigned d1_line, unsigned d2_line) {
     return "channels:\n"
            "  - protocol: io\n"
            "    file: drivers/io/c1.yaml\n"
@@ -7076,7 +7076,7 @@ std::string two_channels(unsigned lamp, unsigned horn) {
            gpio_input("button", "3") +
            "          - { name: other, access: rw, storage: volatile, "
            "address: { line: " +
-           std::to_string(lamp) +
+           std::to_string(d1_line) +
            ", direction: output, at_start: hold } }\n"
            "  - protocol: io\n"
            "    file: drivers/io/c2.yaml\n"
@@ -7086,7 +7086,7 @@ std::string two_channels(unsigned lamp, unsigned horn) {
            "        points:\n"
            "          - { name: horn, access: rw, storage: volatile, "
            "address: { line: " +
-           std::to_string(horn) +
+           std::to_string(d2_line) +
            ", direction: output, at_start: hold } }\n"
            "outputs:\n"
            "  - { name: other_cmd, area: a, safe_state: on, kind: single, "
@@ -7292,6 +7292,48 @@ TEST_F(IoGpioSimCrash, TheStopStepDoesNotTouchTheLineOfAHold) {
     EXPECT_EQ(step_done_to_lamp(), std::vector<std::string>{});
 }
 
+// What the traced scan thread called, of scada-trace's output.
+struct LineCalls {
+    std::size_t threads = 0;
+    std::size_t written = 0;  // ioctl calls that write the lines' values
+    std::size_t read = 0;     // and those that read them
+    std::string others;       // the request codes of any other ioctl
+    std::vector<long> without_ioctls;
+};
+
+void add_call(LineCalls& calls, long number, std::uint64_t request) {
+    if (number != SYS_ioctl) {
+        calls.without_ioctls.push_back(number);
+    } else if (request == GPIO_V2_LINE_SET_VALUES_IOCTL) {
+        ++calls.written;
+    } else if (request == GPIO_V2_LINE_GET_VALUES_IOCTL) {
+        ++calls.read;
+    } else {
+        calls.others += std::to_string(request) + " ";
+    }
+}
+
+// Empty if a line is not a call's.
+std::optional<LineCalls> line_calls(const std::string& out) {
+    LineCalls calls;
+    std::istringstream lines(out);
+    for (std::string line; std::getline(lines, line);) {
+        if (line == "thread") {
+            ++calls.threads;
+            continue;
+        }
+        std::istringstream words(line);
+        long number = 0;
+        int first = 0;
+        std::uint64_t second = 0;
+        if (!(words >> number >> first >> second)) {
+            return std::nullopt;
+        }
+        add_call(calls, number, second);
+    }
+    return calls;
+}
+
 // The scan thread on gpio while it writes (13.3): between its first and its
 // last sleep it makes no ioctl but the reads and the writes of the lines'
 // values, one write for each order, beside the calls 13.3 has for every
@@ -7306,43 +7348,15 @@ TEST_F(IoGpioSimOutputs, TheScanThreadReadsAndWritesLinesOnly) {
     }
     ASSERT_TRUE(reads_now("d1.button"));
     EXPECT_TRUE(stops());
-    std::vector<std::pair<long, std::uint64_t>> calls;
-    std::size_t threads = 0;
-    std::istringstream lines(driver().out());
-    for (std::string line; std::getline(lines, line);) {
-        if (line == "thread") {
-            ++threads;
-            continue;
-        }
-        std::istringstream words(line);
-        long number = 0;
-        int first = 0;
-        std::uint64_t second = 0;
-        ASSERT_TRUE(words >> number >> first >> second) << line;
-        calls.emplace_back(number, second);
-    }
-    ASSERT_EQ(threads, 1U) << driver().err();
-    std::size_t written = 0;
-    std::size_t read = 0;
-    std::string others;
-    std::vector<long> without_ioctls;
-    for (const auto& [number, request] : calls) {
-        if (number != SYS_ioctl) {
-            without_ioctls.push_back(number);
-        } else if (request == GPIO_V2_LINE_SET_VALUES_IOCTL) {
-            ++written;
-        } else if (request == GPIO_V2_LINE_GET_VALUES_IOCTL) {
-            ++read;
-        } else {
-            others += std::to_string(request) + " ";
-        }
-    }
-    EXPECT_EQ(others, "");
-    EXPECT_GE(read, WRITES);
+    const std::optional<LineCalls> calls = line_calls(driver().out());
+    ASSERT_TRUE(calls.has_value()) << driver().out();
+    ASSERT_EQ(calls->threads, 1U) << driver().err();
+    EXPECT_EQ(calls->others, "");
+    EXPECT_GE(calls->read, WRITES);
     // Each order's, and the stop's `on_shutdown` where the scan made it.
-    EXPECT_GE(written, WRITES);
-    EXPECT_LE(written, WRITES + 1);
-    expect_only_the_calls_of_13_3(without_ioctls, WRITES + 1,
+    EXPECT_GE(calls->written, WRITES);
+    EXPECT_LE(calls->written, WRITES + 1);
+    expect_only_the_calls_of_13_3(calls->without_ioctls, WRITES + 1,
                                   WRITES + 1 + read_nows_to_open);
 }
 #endif  // SCADA_IO_TRACED

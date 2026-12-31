@@ -899,7 +899,7 @@ std::string_view outputs_not_served(const ChannelBinding& binding) noexcept {
     }
     if (binding.scan == Scan::HELPER) {
         return "outputs on a helper channel are not served by this build "
-               "(D-355)";
+               "(scan: helper; D-355)";
     }
     return {};
 }
