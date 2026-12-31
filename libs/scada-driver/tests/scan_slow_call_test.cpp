@@ -613,6 +613,19 @@ protected:
         return eventually(
             [&] { return scan().counts(0).slow_calls >= before + count; });
     }
+    // Armed and movable: slow reads until 13.1's rule holds (#685). An
+    // ordinary read over 1 ms can complete the window with two of them, and
+    // a MOVING channel is not read until a poll, so waiting for a third
+    // could last the whole wait. What is left is taken back once the rule
+    // held: the scan makes no further call, and no helper has the channel
+    // before a poll, so no injected slow read reaches the helper.
+    [[nodiscard]] bool slow_reads_to_move() {
+        slow_left_.store(detail::SLOW_CALLS_TO_MOVE);
+        const bool wanted =
+            eventually([&] { return scan().counts(0).move_wanted; });
+        slow_left_.store(0);
+        return wanted;
+    }
     [[nodiscard]] detail::ScanThread& scan() {
         return dynamic_cast<detail::ScanThread&>(*thread_);
     }
@@ -714,7 +727,7 @@ TEST_F(SlowCallRunnerTest, TheTestsAssumptionArmsTheRuleAndIsLogged) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_TRUE(scan().counts(0).slow_rule_armed);
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     EXPECT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
     (void)runner_.poll(clock_.monotonic_ns());
     const std::vector<std::string> lines = logged();
@@ -745,7 +758,7 @@ void expect_moved_to_h0(const std::vector<std::string>& lines) {
 TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
     expect_moved_to_h0(logged());
     EXPECT_TRUE(polled_past_reads(3));
@@ -760,7 +773,7 @@ TEST_F(SlowCallRunnerTest, AnArmedChannelMovesToItsHelperAndIsLoggedOnce) {
 TEST_F(SlowCallRunnerTest, TheFirstPollAfterMovingTakesTheMove) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
     // Past the end of the cycle the rule held in: the slot is MOVING.
     const std::uint64_t held = scan().counts(0).cycles;
@@ -806,7 +819,7 @@ TEST_F(SlowCallRunnerTest, AMoveWithNoMemoryForAHelperStaysAndSaysSo) {
     runner_.start_helpers_for_tests(&no_memory);
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
     // The scan clears movable at its next cycle, after the main thread's
     // record (#685): a wait, which still fails if it is never cleared.
@@ -822,7 +835,7 @@ TEST_F(SlowCallRunnerTest, AMoveWhoseHelperThreadFailsStaysAndSaysSo) {
     runner_.start_helpers_for_tests(&no_thread);
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
     // The scan clears movable at its next cycle, after the main thread's
     // record (#685): a wait, which still fails if it is never cleared.
@@ -867,7 +880,7 @@ TEST_F(SlowCallRunnerTest,
 TEST_F(SlowCallRunnerTest, APollThatOpensNothingStillTakesTheMove) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     EXPECT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1, false));
 }
 
@@ -878,7 +891,7 @@ TEST_F(SlowCallRunnerTest, APollThatOpensNothingStillTakesTheMove) {
 TEST_F(SlowCallRunnerTest, AMovedChannelStaysOnAHelperInTheNextGeneration) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(polled_until_logged("MESSAGE_ID=io-channel-moved", 1));
     end_generation();
     ASSERT_FALSE(HasFatalFailure());
@@ -918,7 +931,7 @@ void expect_named_after_none(const std::vector<std::string>& lines) {
 TEST_F(SlowCallRunnerTest, AChannelMovingAtItsGenerationsEndIsMovedByTheNext) {
     start(true);
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(slow_reads(3));
+    ASSERT_TRUE(slow_reads_to_move());
     ASSERT_TRUE(eventually([&] { return scan().counts(0).move_wanted; }));
     end_generation();  // no poll since: the slot is MOVING
     ASSERT_FALSE(HasFatalFailure());
