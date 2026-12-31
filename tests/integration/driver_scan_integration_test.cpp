@@ -7041,6 +7041,8 @@ TEST_F(IoGpioSimOutputs, AGenerationChangeDoesNotTouchAKeptLine) {
     EXPECT_TRUE(watch.nothing());
     EXPECT_EQ(lamp(), false);
     ASSERT_TRUE(pull_lamp(false));
+    // The new generation's tags are new: the operator sets the mode again.
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
     ASSERT_TRUE(writes_line(1));
     EXPECT_EQ(lamp(), true);
     EXPECT_TRUE(stops());

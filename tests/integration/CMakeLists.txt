@@ -625,7 +625,7 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
   add_test(NAME scada-io-gpio-sim-outputs-root-test
     COMMAND scada-driver-scan-integration-test
       "--gtest_filter=${gpio_outputs_filter}")
-  # 120 s until its first run in the pipeline gives a time (D-270).
+  # Its first run in the pipeline took 23.9 s: D-270's floor of 120 s.
   set_tests_properties(scada-io-gpio-sim-outputs-root-test PROPERTIES
     LABELS "root;board"
     TIMEOUT 120
