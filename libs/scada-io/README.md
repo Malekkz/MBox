@@ -280,6 +280,10 @@ against the contract and the sources (#107).
   lines debounced in the decode, nor do 10,000 cycles of writes.
 - `scada-io-gpio-sim-hal-root-test` (`tests/integration/`, labels `root` and
   `board`): the backend's outputs on `gpio-sim`, with no process.
+- `scada-io-gpio-sim-outputs-root-test` (`tests/integration/`, labels `root`
+  and `board`): the processes `scada-io` and `scada-io-safe` driving outputs
+  on `gpio-sim`, some under `scada-trace-lines`, which reads each line's level
+  as the process gives it up (D-411).
 - `scada-io-gpio-sim-root-test` (`tests/integration/`, labels `root` and
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is

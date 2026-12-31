@@ -162,10 +162,14 @@ std::string GpioSim::device(std::size_t bank) const {
     return "/dev/" + banks_.at(bank).chip;
 }
 
+std::string GpioSim::directory(std::size_t bank) const {
+    return fs::path(PLATFORM_DEVICES) / device_name_ / banks_.at(bank).chip;
+}
+
 std::string GpioSim::line_attribute(std::size_t bank, unsigned offset,
                                     const std::string& name) const {
-    return fs::path(PLATFORM_DEVICES) / device_name_ / banks_.at(bank).chip /
-           ("sim_gpio" + std::to_string(offset)) / name;
+    return fs::path(directory(bank)) / ("sim_gpio" + std::to_string(offset)) /
+           name;
 }
 
 bool GpioSim::pull(std::size_t bank, unsigned offset, bool high) const {

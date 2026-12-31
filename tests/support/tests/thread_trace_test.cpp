@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ constexpr std::chrono::seconds LIMIT{60};
 constexpr std::size_t SEEKS = 200;
 constexpr int FIRST_TRACED_FD = -5001;
 constexpr int SECOND_TRACED_FD = -5002;
+constexpr int OTHER_FD = -5003;
+constexpr int MAIN_FD = -5004;
 
 std::vector<std::string> probe(const std::vector<std::string>& arguments) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
@@ -88,6 +91,56 @@ TEST(ThreadTrace, AProgramEndedByASignalHasNoExitCode) {
         scada::test::trace_named_threads(probe({"--killed"}), "traced", LIMIT);
     EXPECT_TRUE(result.traced);
     EXPECT_FALSE(result.exit_code.has_value());
+}
+
+// What `trace_every_call` showed of the probe: its seeks by descriptor, at
+// their entries and, refused with EBADF, at their returns; and its end.
+struct Visited {
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes): read by the test
+    std::map<int, std::size_t> entered;
+    std::map<int, std::size_t> refused;
+    std::size_t endings = 0;
+    bool files_open_at_the_end = false;
+    // NOLINTEND(misc-non-private-member-variables-in-classes)
+
+    void visit(const scada::test::CallStop& stop) {
+        using Kind = scada::test::CallStop::Kind;
+        if (stop.kind == Kind::ENDING) {
+            ++endings;
+            files_open_at_the_end = std::filesystem::exists(
+                "/proc/" + std::to_string(stop.process) + "/fd/1");
+            return;
+        }
+        if (stop.number != SYS_lseek) {
+            return;
+        }
+        const int descriptor = static_cast<int>(
+            static_cast<std::uint32_t>(stop.arguments.front()));
+        if (stop.kind == Kind::ENTRY) {
+            ++entered[descriptor];
+        } else if (stop.result == -EBADF) {
+            ++refused[descriptor];
+        }
+    }
+};
+
+// `trace_every_call`: every thread's calls, each at its entry and at its
+// return with the kernel's answer, and one stop as the process ends, when it
+// still has its files.
+TEST(ThreadTrace, EveryCallIsVisitedAtItsEntryAndItsReturn) {
+    Visited seen;
+    const scada::test::FollowedResult result = scada::test::trace_every_call(
+        probe({}), LIMIT, {},
+        [&seen](const scada::test::CallStop& stop) { seen.visit(stop); });
+    ASSERT_TRUE(result.traced);
+    EXPECT_EQ(result.exit_code, 7);
+    EXPECT_EQ(seen.endings, 1U);
+    EXPECT_TRUE(seen.files_open_at_the_end);
+    for (const int descriptor :
+         {FIRST_TRACED_FD, SECOND_TRACED_FD, OTHER_FD, MAIN_FD}) {
+        EXPECT_EQ(seen.entered[descriptor], SEEKS) << descriptor;
+        EXPECT_EQ(seen.refused[descriptor], SEEKS) << descriptor;
+    }
 }
 
 TEST(ThreadTrace, AProgramThatDoesNotStartIsNotTraced) {

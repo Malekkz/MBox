@@ -3,10 +3,12 @@
 // is requested or released, at an open and at a hand-over, with one ERROR
 // record. On a kernel the test makes up (`gpio_fake_kernel.h`).
 
+#include "channel_opener.h"
 #include "gpio_fake_kernel.h"
 #include "gpio_fixture.h"
 #include "io_fixture.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
 #include "scada/io/gpio_kernel.h"
 
@@ -171,6 +173,43 @@ TEST(GpioUnservedOutputs, AHandOverToThemIsRefusedBeforeAnyRelease) {
     const std::vector<std::string> records = each.fixture.records_now();
     EXPECT_EQ(count_with(records, NOT_ON_THIS_UNIT), 1U);
     EXPECT_EQ(count_with(records, "io-gpio-channel-not-handed-over"), 0U);
+}
+
+// `tries` opens by `opener`, each refused, from `now` to the retry due after
+// the last of them.
+::testing::AssertionResult refused_until_the_next_try(
+    driver::detail::ChannelOpener& opener, std::int64_t& now, int tries) {
+    for (int each = 0; each < tries; ++each) {
+        const std::int64_t next = opener.poll(now);
+        if (next <= now || next >= driver::NEVER_NS) {
+            return ::testing::AssertionFailure() << "no retry due: " << next;
+        }
+        now = next;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The retries of the framework's own opener, by its back-off (13.5): one
+// record for as long as the reason stays the same, however many opens are
+// refused; a new one only when it changed, as when the chip went and came
+// back. No line is requested by any of them. In one process with the opener,
+// since no chip of gpio-sim is off the platform bus.
+TEST(GpioUnservedOutputs, TheOpenersRetriesRecordEachReasonOnce) {
+    constexpr int RETRIES = 6;
+    Lamp fixture(AUTO, gpio::Bus::I2C);
+    driver::detail::ChannelOpener opener(
+        *fixture.hal, fixture.compiled.config.channels, fixture.clock);
+    std::int64_t now = 1;
+    ASSERT_TRUE(refused_until_the_next_try(opener, now, RETRIES));
+    const std::vector<test::FakeChip> chips = fixture.kernel.chip_model;
+    fixture.kernel.chip_model.clear();  // the chip goes: ABSENT
+    ASSERT_TRUE(refused_until_the_next_try(opener, now, RETRIES));
+    fixture.kernel.chip_model = chips;  // and comes back
+    ASSERT_TRUE(refused_until_the_next_try(opener, now, RETRIES));
+    EXPECT_TRUE(fixture.kernel.attempts_made.empty());
+    const std::vector<std::string> records = fixture.records_now();
+    EXPECT_EQ(count_with(records, NOT_ON_THIS_UNIT), 2U);
+    EXPECT_EQ(count_with(records, "io-gpio-channel-not-opened"), 1U);
 }
 
 // The fallback's REOPEN is then refused for the same reason: no second

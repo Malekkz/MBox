@@ -190,6 +190,12 @@ with `SCADA_REQUIRE_GPIO_SIM=1`, which makes a missing module or chip fail
 the test instead of skipping it (decision D-348). A self-hosted runner
 must not load it.
 
+`scada-io-gpio-sim-outputs-root-test` needs the same. It runs `scada-io` and
+`scada-io-safe` with outputs on such a chip (#107 slice 107-g3d-2, D-411).
+Its tests of the stop and of the stop step after a crash run the program under
+`scada-trace-lines` (ptrace), which a sanitizer or a cross build does not
+have; those tests are left out there.
+
 `scada-io-gpio-board-root-test` has the labels `root` and `board` too: it
 runs `scada-io` with `scan: auto` on a real GPIO expander off the platform
 bus (I2C, SPI or USB), which `gpio-sim` cannot give, and checks that the

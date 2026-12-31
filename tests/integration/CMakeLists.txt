@@ -538,7 +538,8 @@ endif()
 # below); the parts leave them out.
 set(scan_own_tests IoIioDummy.*)
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  list(APPEND scan_own_tests IoGpioSim.* IoGpioBoard.*)
+  list(APPEND scan_own_tests IoGpioSim.* IoGpioSimOutputs.* IoGpioSimCrash.*
+    IoGpioBoard.*)
 endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
@@ -598,6 +599,32 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     TIMEOUT 120
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${gpio_sim_env}"
+    SKIP_RETURN_CODE 77)
+  # scada-io and its stop step driving outputs on gpio-sim (#107 slice
+  # 107-g3d-2, D-411): the suites IoGpioSimOutputs and IoGpioSimCrash. Needs,
+  # labels and lock as above. scada-trace-lines runs the product's programs
+  # under a tracer that reads each line's level as they give it up; native
+  # builds without a sanitizer only, as every tracer's.
+  set(gpio_outputs_env "${gpio_sim_env}")
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(scada-trace-lines gpio_line_trace_main.cpp)
+    target_link_libraries(scada-trace-lines PRIVATE scada::test-support)
+    scada_target_defaults(scada-trace-lines)
+    add_dependencies(scada-driver-scan-integration-test scada-trace-lines)
+    list(APPEND gpio_outputs_env
+      "SCADA_IO_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_command}"
+      "SCADA_IO_SAFE_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_safe_command}"
+      "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
+  endif()
+  add_test(NAME scada-io-gpio-sim-outputs-root-test
+    COMMAND scada-driver-scan-integration-test
+      "--gtest_filter=IoGpioSimOutputs.*:IoGpioSimCrash.*")
+  # 120 s until its first run in the pipeline gives a time (D-270).
+  set_tests_properties(scada-io-gpio-sim-outputs-root-test PROPERTIES
+    LABELS "root;board"
+    TIMEOUT 120
+    RESOURCE_LOCK gpio-sim
+    ENVIRONMENT "${gpio_outputs_env}"
     SKIP_RETURN_CODE 77)
   # scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
   # D-407): the suite IoGpioBoard, a test of its own, labelled `root` and

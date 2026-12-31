@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -19,8 +20,10 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -241,14 +244,24 @@ bool resume(pid_t tid, int signal_to_deliver) {
            errno == ESRCH;
 }
 
+// What a follower does with the stops of the threads it follows.
+struct Follower {
+    // At a system call stop of `tid`, or, with `ending`, at the event stop of
+    // its end.
+    std::function<void(pid_t tid, bool ending)> stopped;
+    std::function<void(pid_t tid)> ended;
+};
+
 // Follows every thread of the traced process `pid`, stopped at its exec, to
-// the end of the process, and fills `result`.
-void follow_threads(pid_t pid, std::string_view name,
-                    NamedThreadsResult& result) {
-    std::map<pid_t, Followed> threads{{pid, Followed{}}};
-    result.traced = resume(pid, 0);
+// the end of the process: false if that failed, and its exit code, if it
+// had one, in `exit_code`.
+bool follow_all(pid_t pid, const Follower& follower,
+                std::optional<int>& exit_code) {
+    constexpr int EVENT_SHIFT = 16;
+    std::set<pid_t> seen{pid};
+    bool traced = resume(pid, 0);
     for (;;) {
-        if (!result.traced) {
+        if (!traced) {
             // Its end is still waited for, below.
             static_cast<void>(::kill(pid, SIGKILL));
         }
@@ -258,26 +271,76 @@ void follow_threads(pid_t pid, std::string_view name,
             continue;  // a signal of the caller's
         }
         if (tid < 0) {
-            result.traced = false;
-            return;
+            return false;
         }
         if (!WIFSTOPPED(status)) {
-            threads.erase(tid);
+            seen.erase(tid);
+            follower.ended(tid);
             if (tid != pid) {
                 continue;
             }
             // The kernel reports the first thread's end after all others'.
             if (WIFEXITED(status)) {
-                result.exit_code = WEXITSTATUS(status);
+                exit_code = WEXITSTATUS(status);
             }
-            return;
+            return traced;
         }
-        const auto [thread, is_new] = threads.try_emplace(tid);
-        if (WSTOPSIG(status) == SYSCALL_STOP) {
-            record_thread_stop(tid, name, thread->second, result);
+        const bool is_new = seen.insert(tid).second;
+        const bool ending = status >> EVENT_SHIFT == PTRACE_EVENT_EXIT;
+        if (WSTOPSIG(status) == SYSCALL_STOP || ending) {
+            follower.stopped(tid, ending);
         }
-        result.traced =
-            resume(tid, signal_of_stop(status, is_new)) && result.traced;
+        traced = resume(tid, signal_of_stop(status, is_new)) && traced;
+    }
+}
+
+// Follows every thread of the traced process `pid`, stopped at its exec, to
+// the end of the process, and fills `result`.
+void follow_threads(pid_t pid, std::string_view name,
+                    NamedThreadsResult& result) {
+    std::map<pid_t, Followed> threads;
+    result.traced = follow_all(
+        pid,
+        Follower{.stopped =
+                     [&](pid_t tid, bool /*ending*/) {
+                         record_thread_stop(tid, name, threads[tid], result);
+                     },
+                 .ended = [&](pid_t tid) { threads.erase(tid); }},
+        result.exit_code);
+}
+
+// The stop thread `tid` is in, told to `visit`; `calls` keeps each thread's
+// call from its entry to its return.
+void visit_stop(pid_t pid, pid_t tid, bool ending,
+                std::map<pid_t, CallStop>& calls,
+                const std::function<void(const CallStop&)>& visit) {
+    if (ending) {
+        if (tid == pid) {
+            visit(CallStop{.kind = CallStop::Kind::ENDING, .process = pid});
+        }
+        return;
+    }
+    __ptrace_syscall_info info{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): ptrace has no other form
+    if (::ptrace(PTRACE_GET_SYSCALL_INFO, tid, sizeof(info), &info) <= 0) {
+        return;  // killed while it was stopped: its end follows
+    }
+    CallStop& call = calls[tid];
+    if (info.op == PTRACE_SYSCALL_INFO_ENTRY) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the kernel reports a system call entry in this member
+        const auto& entry = info.entry;
+        call = CallStop{.kind = CallStop::Kind::ENTRY,
+                        .process = pid,
+                        // In range: a system call number is small.
+                        .number = static_cast<long>(entry.nr)};
+        std::copy(std::begin(entry.args), std::end(entry.args),
+                  call.arguments.begin());
+        visit(call);
+    } else if (info.op == PTRACE_SYSCALL_INFO_EXIT && call.process != 0) {
+        call.kind = CallStop::Kind::RETURN;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the kernel reports a system call's return in this member
+        call.result = info.exit.rval;
+        visit(call);
     }
 }
 
@@ -287,9 +350,11 @@ struct Started {
     UniqueFd output;
 };
 
-// Starts `command`, which then stops at its exec; nothing if it cannot.
+// Starts `command`, which then stops at its exec; nothing if it cannot. With
+// `own_output` its standard output is the caller's, not `Started::output`.
 std::optional<Started> start_traced(std::span<const std::string> command,
-                                    std::chrono::seconds limit) {
+                                    std::chrono::seconds limit,
+                                    bool own_output = false) {
     if (command.empty() || limit.count() <= 0) {
         return std::nullopt;
     }
@@ -315,7 +380,8 @@ std::optional<Started> start_traced(std::span<const std::string> command,
     }
     if (pid == 0) {
         // In range: checked to be positive; seconds of a test limit.
-        become_traced_program(arguments, write_end.get(),
+        become_traced_program(arguments,
+                              own_output ? STDOUT_FILENO : write_end.get(),
                               static_cast<unsigned>(limit.count()));
     }
     return Started{.pid = pid, .output = std::move(read_end)};
@@ -348,6 +414,31 @@ NamedThreadsResult trace_named_threads(
     }
     follow_threads(started->pid, name, result);
     result.out = read_all(started->output.get());
+    return result;
+}
+
+FollowedResult trace_every_call(
+    std::span<const std::string> command, std::chrono::seconds limit,
+    const std::function<void(int)>& on_start,
+    const std::function<void(const CallStop&)>& visit) {
+    FollowedResult result;
+    const std::optional<Started> started = start_traced(command, limit, true);
+    if (!started.has_value() ||
+        !begin_trace(started->pid, PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXIT)) {
+        return result;
+    }
+    if (on_start) {
+        on_start(started->pid);
+    }
+    std::map<pid_t, CallStop> calls;
+    result.traced = follow_all(
+        started->pid,
+        Follower{.stopped =
+                     [&](pid_t tid, bool ending) {
+                         visit_stop(started->pid, tid, ending, calls, visit);
+                     },
+                 .ended = [&](pid_t tid) { calls.erase(tid); }},
+        result.exit_code);
     return result;
 }
 

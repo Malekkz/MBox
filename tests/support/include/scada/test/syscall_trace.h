@@ -19,7 +19,9 @@
 // contract): it follows every thread and records those of one name. The
 // marked trace does not follow threads.
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -97,6 +99,43 @@ struct NamedThreadsResult {
 [[nodiscard]] NamedThreadsResult trace_named_threads(
     std::span<const std::string> command, std::string_view name,
     std::chrono::seconds limit, const std::function<void(int)>& on_start = {});
+
+// A stop of a thread followed by `trace_every_call`. The thread does not go
+// on until the visitor returns; the others run.
+struct CallStop {
+    enum class Kind : std::uint8_t {
+        ENTRY,   // before the call: nothing of it has happened
+        RETURN,  // after it, with `result`
+        ENDING,  // the first thread ends: the process's files are still open
+    };
+    Kind kind = Kind::ENTRY;
+    int process = 0;  // the program's process id
+    // The call, at its entry and at its return alike (<sys/syscall.h>).
+    long number = 0;
+    static constexpr std::size_t ARGUMENTS = 6;
+    std::array<std::uint64_t, ARGUMENTS> arguments{};
+    std::int64_t result = 0;  // negative: the error, as the kernel gives it
+};
+
+// What a run followed call by call did.
+struct FollowedResult {
+    // False if the program could not be started or traced to its end.
+    bool traced = false;
+    // The exit code, or nothing if a signal ended the program, which
+    // includes the time limit.
+    std::optional<int> exit_code;
+};
+
+// Runs `command` and follows every thread it starts, as
+// `trace_named_threads` does, but calls `visit` at every system call's entry
+// and return, and once when the first thread ends. Its standard output is
+// the caller's own. For a test that must look at the outside world at a
+// chosen call of a process: what it holds at the entry of a `close`, for
+// one, before the kernel lets it go.
+[[nodiscard]] FollowedResult trace_every_call(
+    std::span<const std::string> command, std::chrono::seconds limit,
+    const std::function<void(int)>& on_start,
+    const std::function<void(const CallStop&)>& visit);
 
 // The markers, for the traced program. Each makes one system call and
 // nothing else.
