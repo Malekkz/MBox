@@ -404,7 +404,11 @@ private:
     // The kinds of the limited records (D-346).
     static constexpr std::size_t WENT = 0;
     static constexpr std::size_t RETURNED = 1;
-    void note(std::size_t index, OpenStatus status) noexcept;
+    // `was`, when given, names what the record's WAS says instead of the
+    // status before: `handed` for a channel taken over by a hand-over
+    // (13.5; DI 11.3), which opened nothing on the hardware.
+    void note(std::size_t index, OpenStatus status,
+              std::string_view was = {}) noexcept;
     // Opens channel `index`, due at `now`: true if its state was handed
     // over, else its next try is set (13.5).
     bool try_open(std::size_t index, std::int64_t now) noexcept;
