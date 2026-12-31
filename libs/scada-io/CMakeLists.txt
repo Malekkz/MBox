@@ -5,6 +5,7 @@ scada_add_library(scada-io
   SOURCES
     src/debounce.cpp
     src/describe.cpp
+    src/files_estimate.cpp
     src/gpio_backend.cpp
     src/gpio_kernel.cpp
     src/handover.cpp
