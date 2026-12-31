@@ -538,8 +538,13 @@ endif()
 # below); the parts leave them out.
 set(scan_own_tests IoIioDummy.*)
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  list(APPEND scan_own_tests IoGpioSim.* IoGpioSimOutputs.* IoGpioSimCrash.*
-    IoGpioBoard.*)
+  # IoGpioSimCrash needs the tracer, so only a native build without a
+  # sanitizer has it.
+  set(gpio_outputs_tests IoGpioSimOutputs.*)
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    list(APPEND gpio_outputs_tests IoGpioSimCrash.*)
+  endif()
+  list(APPEND scan_own_tests IoGpioSim.* ${gpio_outputs_tests} IoGpioBoard.*)
 endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
@@ -616,9 +621,10 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
       "SCADA_IO_SAFE_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_safe_command}"
       "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
   endif()
+  list(JOIN gpio_outputs_tests ":" gpio_outputs_filter)
   add_test(NAME scada-io-gpio-sim-outputs-root-test
     COMMAND scada-driver-scan-integration-test
-      "--gtest_filter=IoGpioSimOutputs.*:IoGpioSimCrash.*")
+      "--gtest_filter=${gpio_outputs_filter}")
   # 120 s until its first run in the pipeline gives a time (D-270).
   set_tests_properties(scada-io-gpio-sim-outputs-root-test PROPERTIES
     LABELS "root;board"
