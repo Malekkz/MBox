@@ -862,12 +862,14 @@ bool ScanRunner::pause() noexcept {
 Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
                            std::vector<ScanBegin> begins,
                            std::vector<EngineCarry> carry, int priority,
-                           std::shared_ptr<LogQueue> scan_log) noexcept {
+                           std::shared_ptr<LogQueue> scan_log,
+                           std::int64_t control_attach_grace_ns) noexcept {
     if (const Status prepared = prepare_rebuild(channels); !prepared.ok()) {
         return prepared;
     }
     return start_rebuild(channels, std::move(begins), std::move(carry),
-                         priority, std::move(scan_log));
+                         priority, std::move(scan_log),
+                         control_attach_grace_ns);
 }
 
 Status ScanRunner::prepare_rebuild(
@@ -894,15 +896,17 @@ Status ScanRunner::prepare_rebuild(
     return {};
 }
 
-Status ScanRunner::start_rebuild(std::span<const CompiledChannel> channels,
-                                 std::vector<ScanBegin> begins,
-                                 std::vector<EngineCarry> carry, int priority,
-                                 std::shared_ptr<LogQueue> scan_log) noexcept {
+Status ScanRunner::start_rebuild(
+    std::span<const CompiledChannel> channels, std::vector<ScanBegin> begins,
+    std::vector<EngineCarry> carry, int priority,
+    std::shared_ptr<LogQueue> scan_log,
+    std::int64_t control_attach_grace_ns) noexcept {
     if (scan_ == nullptr || !scan_->paused() || next_ == nullptr) {
         return {StatusCode::FAILED_PRECONDITION, "no rebuild prepared"};
     }
     if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
-                        std::move(begins), std::move(carry))) {
+                        std::move(begins), std::move(carry),
+                        control_attach_grace_ns)) {
         next_.reset();
         return {StatusCode::FAILED_PRECONDITION,
                 "the scan refused the rebuild"};
@@ -1567,18 +1571,28 @@ bool ScanRunner::give_to_helper(std::size_t index,
 
 HelperStart ScanRunner::to_helper(std::size_t index,
                                   HalChannelState& state) noexcept {
-    if (index >= helpers_.size() || scan_ == nullptr || clock_ == nullptr ||
-        opener_ == nullptr) {
+    // While a rebuild is prepared (#687), only its new opener places a
+    // channel (the old one is paused): the helper is the new records', built
+    // on their channel and mailbox, and moves with them at `take()`.
+    Records* const next = next_.get();
+    std::vector<std::unique_ptr<HelperThread>>& helpers =
+        next != nullptr ? next->helpers : helpers_;
+    const std::span<const CompiledChannel> channels =
+        next != nullptr ? next->channels : channels_;
+    ChannelOpener* const opener =
+        next != nullptr ? next->opener.get() : opener_.get();
+    if (index >= helpers.size() || index >= channels.size() ||
+        scan_ == nullptr || clock_ == nullptr || opener == nullptr) {
         // No thread can be made without its setup.
         return HelperStart::NO_THREAD;
     }
-    std::unique_ptr<HelperThread>& helper = helpers_[index];
+    std::unique_ptr<HelperThread>& helper = helpers[index];
     if (helper == nullptr) {
         const HelperStart started = start_helper_(
             helper,
             HelperThread::Setup{.hal = hal_,
-                                .channel = &channels_[index],
-                                .mailbox = &opener_->mailbox(index),
+                                .channel = &channels[index],
+                                .mailbox = &opener->mailbox(index),
                                 .clock = clock_,
                                 .period = &scan_->period(),
                                 .index = static_cast<std::uint32_t>(index),
@@ -1590,7 +1604,7 @@ HelperStart ScanRunner::to_helper(std::size_t index,
             helper.reset();
             return started;
         }
-        log_helper_started(index);
+        log_helper_started(channels[index].name, index);
     }
     helper->hand_over(&state);
     return HelperStart::STARTED;
@@ -1760,7 +1774,8 @@ bool ScanRunner::remember_moved(std::string_view channel) noexcept {
     }
 }
 
-void ScanRunner::log_helper_started(std::size_t index) noexcept {
+void ScanRunner::log_helper_started(std::string_view channel,
+                                    std::size_t index) noexcept {
     if (log_ == nullptr || clock_ == nullptr) {
         return;
     }
@@ -1769,7 +1784,7 @@ void ScanRunner::log_helper_started(std::size_t index) noexcept {
     (void)log_->push(LogLevel::INFO, clock_->realtime_ns(),
                      "helper thread started for a local channel",
                      {{"MESSAGE_ID", "io-helper-started"},
-                      {"CHANNEL", channels_[index].name},
+                      {"CHANNEL", channel},
                       {"THREAD", thread}});
 }
 
