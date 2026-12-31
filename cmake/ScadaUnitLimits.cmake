@@ -74,12 +74,15 @@ function(scada_unit_limits service)
       "scada_unit_limits(${service}): RTPRIO must be 1 to 99, not '${arg_RTPRIO}'")
   endif()
   # At most 15 digits, so that CMake's integer arithmetic and JSON readers
-  # hold it exactly.
+  # hold it exactly. The digits after the first are spelled out, 14
+  # optional ones, because CMake's regular expressions have no {m,n}.
   if(DEFINED arg_MEMLOCK AND NOT arg_MEMLOCK MATCHES "^[1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?$")
     message(FATAL_ERROR
       "scada_unit_limits(${service}): MEMLOCK must be a positive number of bytes, not '${arg_MEMLOCK}'")
   endif()
-  # As MEMLOCK: no leading zero, at most 15 digits.
+  # As MEMLOCK: no leading zero, at most 15 digits, the 14 after the first
+  # spelled out as optional ones (CMake's regular expressions have no
+  # {m,n}).
   if(DEFINED arg_NOFILE AND NOT arg_NOFILE MATCHES "^[1-9][0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?[0-9]?$")
     message(FATAL_ERROR
       "scada_unit_limits(${service}): NOFILE must be a positive number of descriptors, not '${arg_NOFILE}'")
