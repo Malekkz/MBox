@@ -4885,10 +4885,10 @@ TEST_F(IoControlLost, AReloadKeepsTheRestOfTheGrace) {
     const std::string& err = driver().err();
     const std::size_t written = err.find(R"(EVENT="first_write")");
     ASSERT_NE(written, std::string::npos) << err;
-    const std::int64_t at = number_after(err.substr(written), "MONO_NS=\"");
-    EXPECT_GE(at - before, std::chrono::nanoseconds(GRACE).count()) << err;
-    EXPECT_LT(at - asked, std::chrono::nanoseconds(GRACE - GONE).count() +
-                              std::chrono::nanoseconds(GONE).count() / 2)
+    const std::int64_t wrote = number_after(err.substr(written), "MONO_NS=\"");
+    EXPECT_GE(wrote - before, std::chrono::nanoseconds(GRACE).count()) << err;
+    EXPECT_LT(wrote - asked, std::chrono::nanoseconds(GRACE - GONE).count() +
+                                 std::chrono::nanoseconds(GONE).count() / 2)
         << err;
     EXPECT_LT(err.find(R"(MESSAGE_ID="driver-reload-applied")"), written)
         << err;
