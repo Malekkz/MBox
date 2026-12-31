@@ -60,3 +60,11 @@ if(BUILD_TESTING)
   add_subdirectory(tests)
   add_subdirectory(fuzz)
 endif()
+
+# The descriptor limit the units of this build install (LimitNOFILE,
+# cmake/ScadaUnitLimits.cmake; #107 107-e2b, D-414): from the same variable
+# that renders the unit and writes unit-limits.json, never a second literal.
+# The check mode compares a tree's estimate with it (CW-1015).
+target_compile_definitions(libscada-io PUBLIC
+  SCADA_IO_UNIT_FILES_LIMIT=${SCADA_UNIT_LIMIT_NOFILE}
+  "SCADA_IO_UNIT_FILES_LIMIT_TEXT=\"${SCADA_UNIT_LIMIT_NOFILE}\"")

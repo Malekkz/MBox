@@ -56,6 +56,9 @@ inline constexpr std::uint16_t CW_EVERY_CYCLE = 660;
 inline constexpr std::uint16_t CF_SHARED_LINE = 662;
 inline constexpr std::uint16_t CF_UNTARGETED_OUTPUT = 663;
 inline constexpr std::uint16_t CW_SIMULATED = 664;
+// CS: a process needs more descriptors than its unit allows; given by the
+// check mode against the limit this build installs (#107 107-e2b).
+inline constexpr std::uint16_t CW_UNIT_LIMITS = 1015;
 inline constexpr std::uint16_t CF_PROFILE = 665;
 inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;

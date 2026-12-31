@@ -12,6 +12,8 @@
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
 #include "scada/common/fd.h"
+#include "scada/driver/check.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
 #include "scada/test/compaction.h"
@@ -29,6 +31,7 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 
 #include <charconv>
@@ -2468,6 +2471,9 @@ TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
 class IoFilesLimit : public IoProcess {
 protected:
     static constexpr std::uint64_t INPUTS_ESTIMATE = 29;
+    // The descriptors the process holds whatever its configuration.
+    static constexpr std::uint64_t FIXED_DESCRIPTORS_HERE =
+        scada::io::FIXED_DESCRIPTORS;
 
     // The descriptors process `pid` holds now (/proc/<pid>/fd).
     static std::uint64_t descriptors_of(pid_t pid) {
@@ -2502,6 +2508,92 @@ TEST_F(IoFilesLimit, AFirstConfigurationOverTheLimitEndsTheStartWithExitLimit) {
     EXPECT_TRUE(has(err, R"(LIMIT="28")")) << err;
     EXPECT_TRUE(has(err, R"(FIRST="yes")")) << err;
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-ready")")) << err;
+}
+
+// One estimate (D-414; the C++ ruling on D1): a tree over the limit this
+// build installs (UNIT_FILES_LIMIT, the unit's LimitNOFILE) is CW-1015 in
+// `scada-io --check`, which names its estimate; under RLIMIT_NOFILE at that
+// limit the same version is refused at the start, io-files-short with the
+// same estimate. An IIO channel's points hold one attribute each, so 100
+// more points than the limit pass it whatever the fixed part.
+TEST_F(IoFilesLimit, TheCheckAndTheStartAgreeOnATreeOverTheUnitsLimit) {
+    const std::uint64_t points = scada::io::UNIT_FILES_LIMIT + 100;
+    // In two devices: a YAML collection holds at most 65,536 entries.
+    std::string yaml =
+        "channels:\n"
+        "  - protocol: io\n"
+        "    file: drivers/io/c1.yaml\n"
+        "    channel: { name: c1, backend: iio, device: adc }\n"
+        "    devices:\n";
+    ChannelTags analog{.name = "c1", .tags = {}, .owner = "io.scan"};
+    for (const std::string device : {"d1", "d2"}) {
+        yaml += "      - name: " + device + "\n        points:\n";
+        const std::uint64_t first = device == "d1" ? 0 : points / 2;
+        const std::uint64_t last = device == "d1" ? points / 2 : points;
+        for (std::uint64_t at = first; at < last; ++at) {
+            const std::string name = "a" + std::to_string(at);
+            yaml += "          - { name: " + name +
+                    ", value_type: float64, address: { channel: in_voltage" +
+                    std::to_string(at) + " } }\n";
+            analog.typed_tags.emplace_back(device + "." + name, "float64");
+        }
+    }
+    start_tagd({analog});
+    add_active(1, ID_A, yaml, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+
+    // The check: CW-1015, accepted, with the estimate.
+    const fs::path file = temp_dir() / "store" / "versions" /
+                          scada::confstore::version_name(1) / "expanded" /
+                          "io.json";
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const scada::Fd source(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
+    ASSERT_TRUE(source.valid());
+    std::optional<ChildProcess> check = ChildProcess::start(
+        command_words("SCADA_IO_COMMAND", {"--check"}),
+        scada::test::ChildOptions{.working_directory = {},
+                                  .descriptor_3 = source.get(),
+                                  .nofile = 0});
+    ASSERT_TRUE(check.has_value());
+    const std::optional<int> checked =
+        check->wait_for_exit(std::chrono::seconds(60));
+    ASSERT_TRUE(checked.has_value()) << check->err();
+    EXPECT_EQ(*checked, scada::driver::CHECK_ACCEPTED)
+        << check->out().substr(0, 2000) << check->err().substr(0, 2000);
+    const std::string& out = check->out();
+    const std::size_t at = out.find("CW-1015");
+    ASSERT_NE(at, std::string::npos) << out.substr(0, 2000);
+    const std::size_t needs = out.find("needs ", at);
+    ASSERT_NE(needs, std::string::npos);
+    const std::string estimate =
+        out.substr(needs + 6, out.find(' ', needs + 6) - (needs + 6));
+    EXPECT_EQ(estimate, std::to_string(FIXED_DESCRIPTORS_HERE + points));
+    EXPECT_TRUE(has(out, "its unit allows " +
+                             std::to_string(scada::io::UNIT_FILES_LIMIT) +
+                             " (the limit this build installs)"))
+        << out.substr(at, 300);
+
+    // The start under that limit: refused, with the same estimate. A test
+    // whose own hard limit is lower (an unprivileged one cannot raise it)
+    // starts the process under its hard limit, which the tree also passes;
+    // the estimate is the same either way.
+    rlimit own{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &own), 0);
+    const std::uint64_t limit =
+        own.rlim_max == RLIM_INFINITY
+            ? scada::io::UNIT_FILES_LIMIT
+            : std::min<std::uint64_t>(scada::io::UNIT_FILES_LIMIT,
+                                      own.rlim_max);
+    ASSERT_GT(points + FIXED_DESCRIPTORS_HERE, limit);
+    driver_nofile = limit;
+    ASSERT_TRUE(launch());
+    const std::optional<int> code =
+        driver().wait_for_exit(std::chrono::seconds(120));
+    ASSERT_TRUE(code.has_value()) << driver().err();
+    EXPECT_EQ(*code, 5) << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has(err, "ESTIMATE=\"" + estimate + "\"")) << err;
+    EXPECT_TRUE(has(err, "LIMIT=\"" + std::to_string(limit) + "\"")) << err;
 }
 
 // At exactly its estimate the same configuration starts, runs and stops;

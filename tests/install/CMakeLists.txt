@@ -95,6 +95,7 @@ set(rejected_cases
   "io-unit-missing|${unitdir}/scada-io.service|REMOVE|1"
   "io-no-nofile|${unitdir}/scada-io.service|DELETE|^LimitNOFILE="
   "io-nofile-below-floor|${unitdir}/scada-io.service|DELETE|^LimitNOFILE=|APPEND|LimitNOFILE=1024"
+  "io-nofile-above-the-program|${unitdir}/scada-io.service|DELETE|^LimitNOFILE=|APPEND|LimitNOFILE=70000"
   "io-no-memlock|${unitdir}/scada-io.service|DELETE|^LimitMEMLOCK="
   "io-no-rtprio|${unitdir}/scada-io.service|DELETE|^LimitRTPRIO="
   "io-restarted-after-limit|${unitdir}/scada-io.service.d/stop.conf|DELETE|^RestartPreventExitStatus="

@@ -534,6 +534,34 @@ foreach(pair IN ITEMS
     endif()
   endif()
 endforeach()
+# One descriptor limit (#107 107-e2b, D-414): the limit the staged scada-io
+# says this build installs, which its check mode compares with (CW-1015), is
+# the unit's LimitNOFILE and unit-limits.json's nofile.
+if(EXISTS "${STAGE}/${BINDIR}/scada-io" AND
+   EXISTS "${STAGE}/${UNITDIR}/scada-io.service")
+  execute_process(COMMAND "${STAGE}/${BINDIR}/scada-io" --help
+    OUTPUT_VARIABLE io_help RESULT_VARIABLE io_help_status)
+  string(REPLACE "\n" " " io_help "${io_help}")
+  if(NOT io_help_status EQUAL 0 OR
+     NOT io_help MATCHES "allows ([0-9]+) file descriptors")
+    message(SEND_ERROR "scada-io --help does not state the descriptor limit this build installs")
+  else()
+    set(io_program_nofile "${CMAKE_MATCH_1}")
+    file(STRINGS "${STAGE}/${UNITDIR}/scada-io.service" io_nofile_lines
+      REGEX "^LimitNOFILE=")
+    string(REGEX REPLACE "^LimitNOFILE=" "" io_unit_nofile "${io_nofile_lines}")
+    set(io_json_nofile "")
+    if(NOT limits_json STREQUAL "")
+      string(JSON io_json_nofile ERROR_VARIABLE ignored
+        GET "${limits_json}" units scada-io nofile)
+    endif()
+    if(NOT io_program_nofile STREQUAL io_unit_nofile OR
+       NOT io_program_nofile STREQUAL io_json_nofile)
+      message(SEND_ERROR "the descriptor limits disagree: scada-io says ${io_program_nofile}, its unit ${io_unit_nofile}, unit-limits.json ${io_json_nofile} (D-414)")
+    endif()
+  endif()
+endif()
+
 # D-359's condition, stated on its own: the stop's bound is at least 20 s.
 if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf")
   file(STRINGS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf"

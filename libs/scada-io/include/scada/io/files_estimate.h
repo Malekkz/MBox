@@ -39,6 +39,12 @@ inline constexpr std::uint64_t QUEUE_FILES = 16;
 // With command sources: the command thread's 3 eventfds and its wait set's.
 inline constexpr std::uint64_t COMMAND_DESCRIPTORS = 4;
 
+// The descriptor limit the units of this build install (LimitNOFILE; D-414),
+// from the build's one table: what `scada-io --check` compares with
+// (CW-1015). Not the limit of an installed unit, which a drop-in may raise:
+// the start compares with the process's own RLIMIT_NOFILE.
+inline constexpr std::uint64_t UNIT_FILES_LIMIT = SCADA_IO_UNIT_FILES_LIMIT;
+
 struct FileEstimate {
     std::uint64_t fixed = FIXED_DESCRIPTORS;
     // The command sources' queues and threads, and one order link (a copy
