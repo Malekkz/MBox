@@ -247,19 +247,7 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
             table_->order_accepted(row, now, order.request.source);
         }
     }
-    const bool usable = channel.state != nullptr && channel.hal_ok;
-    for (const std::uint32_t row : channel.rows) {
-        const FailSafePlace& place = places_[row];
-        FailSafeRead read{};
-        channel.served.host->fail_safe_read(place.device, place.output, now,
-                                            read);
-        table_->evaluate(
-            row, now,
-            FailSafeInput{.mode = read.mode,
-                          .control = read.control,
-                          .device_usable = usable,
-                          .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
-    }
+    evaluate_rows(channel, now);
     posted |= send_safe_writes(channel, now);
     posted |= write_orders(channel);
     publish_fail_safe_states(channel);
