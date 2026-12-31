@@ -777,7 +777,10 @@ private:
         Records(const Records&) = delete;
         Records& operator=(const Records&) = delete;
         Records(Records&&) noexcept = default;
-        Records& operator=(Records&&) noexcept = default;
+        // Deleted: a defaulted move assignment would free the old opener
+        // before joining its helpers (members in order), against the
+        // destructor's order (C++ on PR 690).
+        Records& operator=(Records&&) = delete;
         // The helpers first, each stopped and joined, while the opener whose
         // mailboxes and states they use still lives (#687; C++'s review):
         // by this order, not by the members', so a reorder cannot break it.
