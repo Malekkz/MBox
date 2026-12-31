@@ -7,12 +7,14 @@
 #include "channel_thread.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
+#include "helper_thread.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
+#include "scada/driver/hal.h"
 #include "scada/tag/scada_tag.h"
 #include "scan_engine.h"
 #include "scan_hosts.h"
@@ -650,6 +652,45 @@ TEST_F(ScanRunnerRebuild,
     ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
     EXPECT_EQ(scan().channel_name(1), "c2");
     EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
+    EXPECT_TRUE(runner_.release_retired());
+}
+
+// #687: a state handed over to the rebuild, for a channel the new
+// configuration has past the old one's count, placed on a helper. The
+// helper is the new records' (prepared aside), so the placement is taken,
+// the channel is served through it after the swap, and nothing reopens it:
+// the only open after the hand-over is the new opener's of channel 0.
+// Before the fix the old records had no helper for index 1: the placement
+// was refused and the channel closed and opened again.
+TEST_F(ScanRunnerRebuild, AStateHandedOntoAHelperPastTheOldCountIsServed) {
+    ASSERT_TRUE(runner_.pause());
+    ASSERT_TRUE(eventually([&] { return runner_.paused(); }));
+    ASSERT_TRUE(runner_.prepare_rebuild(next_.config.channels).ok());
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(
+        hal_.open_channel(next_.config.channels.at(1), OpenKind::START, state),
+        HalStatus::OK);
+    const std::uint32_t opens = lines_.opens;
+    lines_.placement.helper = true;
+    EXPECT_EQ(runner_.adopt_handed(1, std::move(state)), nullptr);
+    // Built on the new records (C++ on PR 690): their channel 1 and the new
+    // opener's mailbox 1, never the old configuration's.
+    const detail::HelperThread::Setup* const setup = runner_.helper_setup(1);
+    ASSERT_NE(setup, nullptr);
+    EXPECT_EQ(setup->channel, &next_.config.channels.at(1));
+    ASSERT_NE(runner_.target_opener(), nullptr);
+    EXPECT_EQ(setup->mailbox, &runner_.target_opener()->mailbox(1));
+    EXPECT_EQ(setup->index, 1U);
+    std::vector<detail::ScanBegin> begins = one_channel_begin();
+    begins.push_back(one_channel_begin().front());
+    ASSERT_TRUE(runner_
+                    .start_rebuild(next_.config.channels, std::move(begins), {},
+                                   0, nullptr, 0)
+                    .ok());
+    ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
+    EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
+    EXPECT_TRUE(polled_until([&] { return lines_.opens > opens; }));
+    EXPECT_EQ(lines_.opens, opens + 1);  // channel 0's, never channel 1's
     EXPECT_TRUE(runner_.release_retired());
 }
 

@@ -589,6 +589,17 @@ public:
     }
     // The opener `seed`, `adopt_handed` and `reopen_next` go to: a rebuild's
     // prepared one, else the running one.
+    // For tests: the setup of the helper channel `index` runs on, of the
+    // records a rebuild prepared while one is (as `target_opener`), else of
+    // the running ones; null for none.
+    [[nodiscard]] const HelperThread::Setup* helper_setup(
+        std::size_t index) const noexcept {
+        const std::vector<std::unique_ptr<HelperThread>>& helpers =
+            next_ != nullptr ? next_->helpers : helpers_;
+        return index < helpers.size() && helpers[index] != nullptr
+                   ? &helpers[index]->setup()
+                   : nullptr;
+    }
     [[nodiscard]] ChannelOpener* target_opener() const noexcept {
         if (next_ != nullptr && next_->opener != nullptr) {
             return next_->opener.get();
@@ -709,7 +720,9 @@ private:
                   std::int64_t start_ns) noexcept;
     void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
                  std::int64_t start_ns) noexcept;
-    void log_helper_started(std::size_t index) noexcept;
+    // `channel`: its name, of the records the helper was built from (#687).
+    void log_helper_started(std::string_view channel,
+                            std::size_t index) noexcept;
     // `io.h` and at most ten digits.
     static constexpr std::size_t HELPER_NAME_BYTES = 16;
     // `io.h<index>`, the helper's thread name, in `name`'s storage.
@@ -743,6 +756,7 @@ private:
     // by channel, device and output. Built aside for a rebuild, so that the
     // swap is one move on the main thread (C++ (c)).
     struct Records {
+        // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a record the runner moves whole; its destructor only orders the helpers' joins
         std::unique_ptr<ChannelOpener> opener;
         std::vector<std::pair<std::size_t, std::size_t>> keys;
         std::optional<DemotionLog> demotions;
@@ -763,6 +777,20 @@ private:
         std::vector<StallLog::Record> stall_records;
         std::vector<Uncertain> uncertain_records;
         std::vector<std::unique_ptr<HelperThread>> helpers;
+        // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+
+        Records() = default;
+        Records(const Records&) = delete;
+        Records& operator=(const Records&) = delete;
+        Records(Records&&) noexcept = default;
+        // Deleted: a defaulted move assignment would free the old opener
+        // before joining its helpers (members in order), against the
+        // destructor's order (C++ on PR 690).
+        Records& operator=(Records&&) = delete;
+        // The helpers first, each stopped and joined, while the opener whose
+        // mailboxes and states they use still lives (#687; C++'s review):
+        // by this order, not by the members', so a reorder cannot break it.
+        ~Records() { helpers.clear(); }
     };
     // May throw std::bad_alloc.
     [[nodiscard]] Records make_records(
