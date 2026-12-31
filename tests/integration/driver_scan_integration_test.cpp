@@ -1941,6 +1941,86 @@ TEST_F(IoStopStep, AfterARefusedChangeAndACrashTheStepUsesWhatRan) {
     EXPECT_FALSE(step_wrote());
 }
 
+// e2b. A live reload over the descriptor limit is refused, and the running
+// configuration stays (#107 107-e2b; DI 0.xx): no line written or released,
+// the running record unchanged. c1 is SIM_OUTPUT's; c2 has ten analog
+// inputs, on the simulator in A (no descriptor of its own) and on an IIO
+// device in B (one attribute each): the same tags, so B is a live reload.
+// The expanded files name no command source (the requester runs, as for
+// any tree with an output, but nothing sends through it), so A needs at most
+// 29 descriptors (28 and the simulator state), B after A 39.
+std::string files_tree(std::string_view c2_channel, std::string_view prefix) {
+    std::string text(SIM_OUTPUT.substr(0, SIM_OUTPUT.find("outputs:\n")));
+    text +=
+        "  - protocol: io\n"
+        "    file: drivers/io/c2.yaml\n"
+        "    channel: { name: c2, ";
+    text += c2_channel;
+    text +=
+        " }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        points:\n";
+    for (int at = 0; at < 10; ++at) {
+        text += "          - { name: a" + std::to_string(at) +
+                ", value_type: float64, address: { channel: " +
+                std::string(prefix) + std::to_string(at) + " } }\n";
+    }
+    text += SIM_OUTPUT.substr(SIM_OUTPUT.find("outputs:\n"));
+    return text;
+}
+
+class IoFilesReload : public IoStopStep {
+protected:
+    // c1's tags, as the output tests have them, and c2's ten float64
+    // inputs.
+    static std::vector<ChannelTags> tags() {
+        ChannelTags analog{.name = "c2", .tags = {}, .owner = "io.scan"};
+        for (int at = 0; at < 10; ++at) {
+            analog.typed_tags.emplace_back("d2.a" + std::to_string(at),
+                                           "float64");
+        }
+        return {ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.other"},
+                            .typed_tags = {{"other_cmd.failsafe", "int64"}}},
+                analog};
+    }
+};
+
+TEST_F(IoFilesReload, AReloadOverTheLimitIsRefusedAndTheRunningOneStays) {
+    driver_nofile = 34;
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd(tags());
+    add_active(1, ID_A, files_tree("backend: simulator", ""), "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3)) << driver().err();
+    const std::string written = writes();
+    const std::string recorded = record();
+    add_active(2, ID_B, files_tree("backend: iio, device: adc", "in_voltage"),
+               "10ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    const std::string& err = driver().err();
+    const std::string refusal(
+        record_of(err, R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(refusal, "io-files-short")) << refusal;
+    const std::string short_of(
+        record_of(err, R"(MESSAGE_ID="io-files-short")"));
+    EXPECT_TRUE(has(short_of, R"(ESTIMATE="39")")) << short_of;
+    EXPECT_TRUE(has(short_of, R"(LIMIT="34")")) << short_of;
+    EXPECT_TRUE(has(short_of, R"(FIRST="no")")) << short_of;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    // Nothing was written or released, and the record still names A.
+    EXPECT_EQ(writes(), written);
+    EXPECT_EQ(record(), recorded);
+    EXPECT_TRUE(has(record(), ID_A)) << record();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(stops());
+}
+
 // The simulator's lines are locked by the process that opened them (D-307):
 // while it lives the step writes nothing, says so and fails; the kernel
 // frees them at its death, and the step then writes the safe state.
