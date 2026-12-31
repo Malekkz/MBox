@@ -75,6 +75,19 @@ struct ScanTestOptions {
     // `--hold-loads PATH`: while the file PATH exists, a load that ended
     // waits on the loader thread before its result is taken.
     std::string hold_loads;
+    // `--hold-local-ending PATH`, `--hold-local-paused PATH`: a local
+    // reload in place held in its ends, or once its scan paused, while PATH
+    // exists (d2d-2).
+    std::string hold_local_ending;
+    std::string hold_local_paused;
+    std::string hold_local_rebuilt;
+    // `--fail-local-rebuild PATH`: the rebuild fails while PATH exists.
+    std::string fail_local_rebuild;
+    // `--hold-moves PATH`: no move to a helper is finished while PATH exists.
+    std::string hold_moves;
+    // `--fail-local-record PATH`: the record of a local reload in place
+    // counts as failed while PATH exists (C++'s condition 6; d2d-2).
+    std::string fail_local_record;
     // `--gate-takes PATH`: the command thread takes no request while PATH
     // exists (D-335).
     std::string gate_takes;
@@ -94,6 +107,9 @@ struct ScanTestOptions {
     // takes it, so the device goes away while its lines are held, whatever
     // the timing (#636).
     bool gone_at_held_write = false;
+    // `--reconfigure-same`: reconfigure_channel answers OK when every line
+    // is SAME, the hand-over of a reload in place (d2d-2); FAILED otherwise.
+    bool reconfigure_same = false;
     // `--helper`: the test HAL places its channel on a helper thread
     // (13.1, 13.5 `placement`; D-359).
     bool helper = false;
@@ -177,12 +193,32 @@ public:
         HalChannelState& /*state*/) const noexcept override {
         return HalStatus::OK;
     }
+    // FAILED, the framework's fallback; with `--reconfigure-same`, OK
+    // where every line is SAME and the channel's points are as many: the
+    // test HAL's state then serves the new channel as it is.
     [[nodiscard]] HalStatus reconfigure_channel(
-        const CompiledChannel& /*old*/, const CompiledChannel& /*next*/,
-        std::span<const LineChange> /*changes*/,
+        const CompiledChannel& old, const CompiledChannel& next,
+        std::span<const LineChange> changes,
         HalChannelState& /*state*/) const noexcept override {
         reconfigures_.fetch_add(1, std::memory_order_relaxed);
-        return HalStatus::FAILED;
+        if (!reconfigure_same_ || old.devices.size() != next.devices.size()) {
+            return HalStatus::FAILED;
+        }
+        std::size_t points = 0;
+        for (std::size_t device = 0; device < old.devices.size(); ++device) {
+            if (old.devices[device].points.size() !=
+                next.devices[device].points.size()) {
+                return HalStatus::FAILED;
+            }
+            points += next.devices[device].points.size();
+        }
+        if (changes.size() != points ||
+            !std::ranges::all_of(changes, [](const LineChange& change) {
+                return change.kind == LineChangeKind::SAME;
+            })) {
+            return HalStatus::FAILED;
+        }
+        return HalStatus::OK;
     }
     // It claims to reconfigure, so that its FAILED is the fallback's WARNING
     // path (D-404), not the quiet reopen of a backend that does not.
@@ -233,6 +269,7 @@ private:
     mutable std::atomic<std::uint64_t> reconfigures_{0};
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;
+    bool reconfigure_same_;
     // The thread that made the HAL, `main`'s: the one that holds the lines
     // across a generation change. Set once, before any other thread runs.
     std::thread::id main_thread_;

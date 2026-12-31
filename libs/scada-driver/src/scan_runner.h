@@ -529,6 +529,16 @@ public:
                                  std::vector<ScanBegin> begins,
                                  std::vector<EngineCarry> carry, int priority,
                                  std::shared_ptr<LogQueue> scan_log) noexcept;
+    // `rebuild` in two (d2d-2): `prepare_rebuild` builds the opener and the
+    // records aside, then `seed`, `adopt_handed` and `reopen_next` go to
+    // that opener, so that the states handed over are in its slots before
+    // the rebuilt scan's first cycle; `start_rebuild` gives them to the scan.
+    [[nodiscard]] Status prepare_rebuild(
+        std::span<const CompiledChannel> channels) noexcept;
+    [[nodiscard]] Status start_rebuild(
+        std::span<const CompiledChannel> channels,
+        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry,
+        int priority, std::shared_ptr<LogQueue> scan_log) noexcept;
     // A rebuild was given, and `poll` has not yet seen it run.
     [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
     // Once the rebuild runs: frees what it retired, the old opener with
@@ -541,7 +551,10 @@ public:
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
-    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // With `moves` false (tests only: a move held, d2d-2), the channels the
+    // scan set MOVING stay so.
+    std::int64_t poll(std::int64_t now, bool open = true,
+                      bool moves = true) noexcept;
     // Main thread, before channel `place.channel` takes a state handed over:
     // output `place` shows `seed` at its take-over (D-404).
     void seed(const OutputAt& place, const OutputSeed& seed) noexcept;
@@ -550,20 +563,31 @@ public:
     // (D-404), with no open.
     // A state not taken (no opener, or `index` out of range) is given
     // back, for its close (13.5): never dropped.
+    // NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
     [[nodiscard]] std::unique_ptr<HalChannelState> adopt_handed(
         std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
-        if (!opener_) {
+        ChannelOpener* const opener = target_opener();
+        if (opener == nullptr) {
             return state;
         }
-        return opener_->adopt_handed(index, std::move(state));
+        return opener->adopt_handed(index, std::move(state));
     }
     // Main thread, after `assign` and before the first `poll`: channel
     // `index`'s opens are reopens until one succeeds (D-351): its device
     // answered GONE while its lines were held (KeptLines::reopens).
+    // NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
     void reopen_next(std::size_t index) noexcept {
-        if (opener_) {
-            opener_->reopen_next(index);
+        if (ChannelOpener* const opener = target_opener()) {
+            opener->reopen_next(index);
         }
+    }
+    // The opener `seed`, `adopt_handed` and `reopen_next` go to: a rebuild's
+    // prepared one, else the running one.
+    [[nodiscard]] ChannelOpener* target_opener() const noexcept {
+        if (next_ != nullptr && next_->opener != nullptr) {
+            return next_->opener.get();
+        }
+        return opener_.get();
     }
     // Main thread: what scada_tag_map_status returned just now, for rule 2
     // of control lost (#308; D-272), stamped with the clock given at the
@@ -590,6 +614,17 @@ public:
     // the bound has passed, and when nothing was begun; then the scan thread
     // is stopped and joined, and `close_all` ends it.
     [[nodiscard]] bool step_end(std::int64_t now) noexcept;
+    // Main thread, at a reload in place (d2d-2; D-404), once `step_end`
+    // answered true, the scan paused and `keep` took the lines it keeps:
+    // the end's journal posted, the channels left in the opener (removed
+    // ones) closed after their ends, as `close_all` does; then another end
+    // may be begun at the next reload. The count of states closed that the
+    // scan had not taken over.
+    std::size_t finish_reload_end() noexcept;
+    // Main thread, at a stop while a reload's end runs (d2d-2): that end is
+    // dropped, its journal posted, so that `begin_stop` begins the stop's,
+    // which ends every output. Closes nothing.
+    void abandon_end() noexcept;
     // Main thread, while the scan runs: the limit of the generation change
     // passed before it was joined (CS 13.5, G6): every row that does not end
     // goes safe.

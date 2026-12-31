@@ -57,10 +57,14 @@ constexpr std::string_view USAGE =
     "           [--slow-read-ms N] [--slow-read-count N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
+    "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
+    "           [--fail-local-record PATH] [--hold-local-rebuilt PATH]\n"
+    "           [--fail-local-rebuild PATH] [--hold-moves PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
     "           [--gone-at-held-write] [--assume-realtime]\n"
+    "           [--reconfigure-same]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -79,6 +83,14 @@ constexpr std::string_view USAGE =
     "the process at once.\n"
     "--fault-loads makes a load end as one of files not readable now while\n"
     "PATH holds a count above 0, taking one each time.\n"
+    "--hold-local-ending and --hold-local-paused hold a reload in place of\n"
+    "the local channels in its ends, or once its scan paused, while the\n"
+    "file PATH exists, and --hold-local-rebuilt once its rebuilt scan\n"
+    "runs; a stop never waits for them. --fail-local-rebuild makes the\n"
+    "scan's rebuild fail while the file PATH exists. --hold-moves keeps a\n"
+    "channel the scan set MOVING so, unmoved, while the file PATH exists.\n"
+    "--fail-local-record makes the running record of such a reload fail\n"
+    "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
     "exists.\n"
     "--gate-takes makes the command thread take no request while PATH\n"
@@ -102,7 +114,8 @@ constexpr std::string_view USAGE =
     "level=G reconfigures=H` is printed on standard error once the HAL is\n"
     "destroyed, before the tag database is detached: E and F count the opens\n"
     "by kind, G the STARTs with an output at the level written last, H the\n"
-    "calls of reconfigure_channel (each answered FAILED).\n"
+    "calls of reconfigure_channel (each answered FAILED, but with\n"
+    "--reconfigure-same one whose lines are all SAME, answered OK).\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -232,11 +245,35 @@ private:
             options_.settings.assume_realtime_for_tests = true;
             return true;
         }
+        if (arg == "--reconfigure-same") {
+            options_.reconfigure_same = true;
+            return true;
+        }
+        return std::nullopt;
+    }
+
+    // The holds and faults of a local reload in place (d2d-2).
+    std::optional<bool> reload_option(std::string_view arg) {
+        for (const auto& [flag, path] :
+             {std::pair<std::string_view, std::string*>{
+                  "--hold-local-ending", &options_.hold_local_ending},
+              {"--hold-local-paused", &options_.hold_local_paused},
+              {"--hold-local-rebuilt", &options_.hold_local_rebuilt},
+              {"--fail-local-rebuild", &options_.fail_local_rebuild},
+              {"--fail-local-record", &options_.fail_local_record},
+              {"--hold-moves", &options_.hold_moves}}) {
+            if (arg == flag) {
+                return text(*path);
+            }
+        }
         return std::nullopt;
     }
 
     bool option(std::string_view arg) {
         if (const std::optional<bool> taken = read_option(arg)) {
+            return *taken;
+        }
+        if (const std::optional<bool> taken = reload_option(arg)) {
             return *taken;
         }
         DriverSettings& settings = options_.settings;
@@ -380,6 +417,7 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       fail_left_(options.fail_opens),
       absent_left_(options.absent_opens),
       gone_armed_(options.gone_at_held_write),
+      reconfigure_same_(options.reconfigure_same),
       main_thread_(std::this_thread::get_id()) {}
 
 ScriptedHal::~ScriptedHal() {
@@ -572,6 +610,49 @@ SCADA_RT HalStatus ScriptedHal::set_safe_state(
     return inner_.set_safe_state(channel, inner_of(state), writes, results);
 }
 
+// The holds and faults of a local reload in place, from `options` (d2d-2):
+// each looks at its file while it exists.
+void wire_local_reload(ScanTestOptions& options) {
+    const auto exists = [](const std::string& path) {
+        std::error_code error;
+        return !path.empty() && std::filesystem::exists(path, error);
+    };
+    if (!options.hold_local_ending.empty() ||
+        !options.hold_local_paused.empty() ||
+        !options.hold_local_rebuilt.empty()) {
+        options.settings.local_reload_hold =
+            [exists, ending = options.hold_local_ending,
+             paused = options.hold_local_paused,
+             rebuilt =
+                 options.hold_local_rebuilt](DriverSettings::LocalHold place) {
+                switch (place) {
+                    case DriverSettings::LocalHold::ENDING:
+                        return exists(ending);
+                    case DriverSettings::LocalHold::PAUSED:
+                        return exists(paused);
+                    case DriverSettings::LocalHold::REBUILT:
+                        return exists(rebuilt);
+                }
+                return false;
+            };
+    }
+    if (!options.fail_local_rebuild.empty()) {
+        options.settings.local_rebuild_fault =
+            [exists, path = options.fail_local_rebuild] {
+                return exists(path);
+            };
+    }
+    if (!options.hold_moves.empty()) {
+        options.settings.move_hold = [exists, path = options.hold_moves] {
+            return exists(path);
+        };
+    }
+    if (!options.fail_local_record.empty()) {
+        options.settings.local_record_fault =
+            [exists, path = options.fail_local_record] { return exists(path); };
+    }
+}
+
 int scan_test_run(int argc, char** argv) {
     // First, before the logger's thread (driver.h).
     if (!block_stop_signals().ok()) {
@@ -623,6 +704,7 @@ int scan_test_run(int argc, char** argv) {
             return !std::filesystem::exists(path, error);
         };
     }
+    wire_local_reload(*options);
     if (!options->hold_loads.empty()) {
         options->settings.load_hold = [path = options->hold_loads] {
             // Looked at each millisecond until the test removes it.

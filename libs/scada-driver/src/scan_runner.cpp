@@ -669,7 +669,9 @@ bool ScanThread::rebuild_now() noexcept {
                      .worker = std::move(worker_holder_)};
     retired_held_.store(true, std::memory_order_release);
     priority_ = given_priority_;
-    log_ = std::move(given_log_);
+    if (given_log_ != nullptr) {  // none given: the queue it logs into
+        log_ = std::move(given_log_);
+    }
     publish_built(built);
     if (rebuilt_hold_ != nullptr) {
         rebuilt_hold_(rebuilt_hold_context_);
@@ -862,6 +864,15 @@ Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
                            std::vector<ScanBegin> begins,
                            std::vector<EngineCarry> carry, int priority,
                            std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (const Status prepared = prepare_rebuild(channels); !prepared.ok()) {
+        return prepared;
+    }
+    return start_rebuild(channels, std::move(begins), std::move(carry),
+                         priority, std::move(scan_log));
+}
+
+Status ScanRunner::prepare_rebuild(
+    std::span<const CompiledChannel> channels) noexcept {
     if (scan_ == nullptr || !scan_->paused() || next_ != nullptr ||
         channels.empty()) {
         return {StatusCode::FAILED_PRECONDITION, "the scan is not paused"};
@@ -878,7 +889,19 @@ Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
     }
     next_->opener->set_helper_host(this);
     next_->opener->set_log(log_);
+    // The channels moved to a helper stay on one (D-410): marked in the
+    // new opener before any state is handed over into it.
     mark_moved(channels, *next_->opener);
+    return {};
+}
+
+Status ScanRunner::start_rebuild(std::span<const CompiledChannel> channels,
+                                 std::vector<ScanBegin> begins,
+                                 std::vector<EngineCarry> carry, int priority,
+                                 std::shared_ptr<LogQueue> scan_log) noexcept {
+    if (scan_ == nullptr || !scan_->paused() || next_ == nullptr) {
+        return {StatusCode::FAILED_PRECONDITION, "no rebuild prepared"};
+    }
     if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
                         std::move(begins), std::move(carry))) {
         next_.reset();
@@ -924,7 +947,8 @@ Status ScanRunner::retime(ChannelThread& thread,
     return {};
 }
 
-std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
+std::int64_t ScanRunner::poll(std::int64_t now, bool open,
+                              bool moves) noexcept {
     if (opener_ == nullptr) {
         return NEVER_NS;
     }
@@ -936,7 +960,9 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     }
     // Before the opener: a move is not an open, and goes at every poll, a
     // stop's included (13.1; D-410).
-    finish_moves();
+    if (moves) {
+        finish_moves();
+    }
     const std::int64_t next = opener_->poll(now, open);
     if (log_ != nullptr) {
         // Each helper's start records, once it runs (D-359).
@@ -1370,17 +1396,44 @@ bool ScanRunner::step_end(std::int64_t now) noexcept {
     return !ending_.has_value() || ending_->step(now);
 }
 
+void ScanRunner::abandon_end() noexcept {
+    if (ending_.has_value()) {
+        drain_journal(true);
+        ending_.reset();
+    }
+}
+
+std::size_t ScanRunner::finish_reload_end() noexcept {
+    if (!ending_.has_value()) {
+        return 0;
+    }
+    drain_journal(true);
+    const std::size_t unadopted =
+        ending_
+            ->finish([this](const FailSafeRecord& record) {
+                if (journal_ != nullptr && scan_ != nullptr &&
+                    scan_->engine() != nullptr) {
+                    journal_->wait_for_room();
+                    journal_->record(*scan_->engine(), record);
+                }
+            })
+            .unadopted;
+    ending_.reset();
+    return unadopted;
+}
+
 void ScanRunner::generation_limit() noexcept {
     if (scan_ != nullptr && scan_->engine() != nullptr) {
         scan_->engine()->request_generation_limit();
     }
 }
 
+// NOLINTNEXTLINE(readability-make-member-function-const): it changes the opener, which it reaches by a pointer
 void ScanRunner::seed(const OutputAt& place, const OutputSeed& seed) noexcept {
     // In the channel's slot, not the engine: the scan thread may not have
     // built its engine yet (D-404's hazard 5).
-    if (opener_) {
-        opener_->seed(place, seed);
+    if (ChannelOpener* const opener = target_opener()) {
+        opener->seed(place, seed);
     }
 }
 
@@ -1405,6 +1458,15 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
                 // and the next configuration reopens it (D-351, D-406).
                 kept.hold(index, nullptr, true);
                 continue;
+            }
+            // MOVING at a reload's pause (D-410; C++'s revised ruling on PR
+            // 683): the slow-call verdict stands, as at a generation's end.
+            // No helper holds the state (the poll that would give it one
+            // did not run): it is taken here as any open one's, the channel
+            // remembered as moved, and the new opener's hand-over places it
+            // on a helper.
+            if (opener_->slot(index).status() == OpenStatus::MOVING) {
+                note_moved(index, "none");
             }
             // A GONE answered after the scan's last cycle (D-406): before
             // the state is held as live, its helper's result is taken.
