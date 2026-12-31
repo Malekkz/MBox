@@ -2556,7 +2556,9 @@ Per device, `sys.dev.<device>.<signal>`, owner its channel's worker:
 | `refresh_failures` | UINT64 | count | Phase 5, devices with a refreshed output (8.12) |
 
 For a local channel (13; 0.36, D-344) the scan thread writes them, owner
-`io.scan`, at the same rates and with no allocation: `state` 2 once the
+`io.scan`, at the same rates and with no allocation: its counters,
+`last_ok_time` and averages every 10 s, not every second, and its states,
+`last_status` and `points_absent` as they change (0.xx, D-389). `state` 2 once the
 channel's open is taken over, else 0; `connects` the opens taken over;
 `requests_per_s` from the `read_inputs`, `write_outputs` and
 `set_safe_state` calls (0.44); every `period.<group>` is

@@ -1967,10 +1967,16 @@ std::function<bool(const scada_value&)> stored(std::uint64_t expected) {
     };
 }
 
+// The tests of IoProcess that must see the system tags' counters or
+// averages written while scada-io runs, every 10 s (DI 11.1, D-389), and
+// the 4 s helper call: a suite of their own, so that its part of the
+// CTest tests has room for their waits (D-270; the C++ review of PR 627).
+class IoCounters : public IoProcess {};
+
 // j1. The system tags of a local channel and its device (DI 11.1; #518,
 // D-344): GOOD with their values while scada-io runs, each counter within
-// a second or so of its change.
-TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
+// its period of 10 s or so of its change (D-389).
+TEST_F(IoCounters, TheSystemTagsReadGoodWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));
@@ -1986,7 +1992,7 @@ TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
 
 // j1a. The counters, times and averages move at most once a second: 10 ms
 // reads, 1 s writes.
-TEST_F(IoProcess, TheCountersMoveWhileRunning) {
+TEST_F(IoCounters, TheCountersMoveWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     EXPECT_TRUE(
@@ -2020,7 +2026,7 @@ std::function<bool(const scada_value&)> near_period(double period_ms) {
 
 // j1a2. Every group's period is the scan period, and follows a live
 // re-time (the committee's ruling on #518, condition (2)).
-TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
+TEST_F(IoCounters, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io("50ms"));
     EXPECT_TRUE(reads_so("sys.drv.c1.period.fast", near_period(50.0)));
@@ -2078,7 +2084,7 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
 // on 107-f1b, A and S2: the stall is measured per call). The inputs arrive
 // late but GOOD, the device stays RUNNING through two whole delayed calls,
 // and no `io-helper-stalled` is logged.
-TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
+TEST_F(IoCounters, AFourSecondCallOnAHelperIsNotAStall) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     std::string yaml(SIM_INPUTS);
     const std::string backend = "backend: simulator";
