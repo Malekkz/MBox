@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -93,12 +94,20 @@ bool give_descriptor_3(int descriptor) noexcept {
     return ::dup2(descriptor, THIRD) == THIRD;
 }
 
+// In the child, between fork and exec: its RLIMIT_NOFILE, soft and hard.
+bool limit_files(std::uint64_t nofile) noexcept {
+    const rlimit files{.rlim_cur = static_cast<rlim_t>(nofile),
+                       .rlim_max = static_cast<rlim_t>(nofile)};
+    return ::setrlimit(RLIMIT_NOFILE, &files) == 0;
+}
+
 // In the child, between fork and exec: only async-signal-safe calls.
 // Never returns. If the program could not be started, writes one byte to
 // `status` and exits with code 127.
 [[noreturn]] void become_command(const char* program, char* const* argv,
                                  const char* directory, pid_t parent, int out,
-                                 int err, int status, int descriptor_3) {
+                                 int err, int status, int descriptor_3,
+                                 std::uint64_t nofile) {
     // The status pipe must survive the move to descriptor 3, so that a
     // failed exec is still reported.
     if (descriptor_3 >= 0 && status == THIRD) {
@@ -119,7 +128,8 @@ bool give_descriptor_3(int descriptor) noexcept {
             ::dup2(out, STDOUT_FILENO) >= 0 &&
             ::dup2(err, STDERR_FILENO) >= 0 &&
             give_descriptor_3(descriptor_3) &&
-            (directory == nullptr || ::chdir(directory) == 0)) {
+            (directory == nullptr || ::chdir(directory) == 0) &&
+            (nofile == 0 || limit_files(nofile))) {
             ::execve(program, argv, environ);
         }
     }
@@ -241,7 +251,7 @@ std::optional<ChildProcess> ChildProcess::start(
                            : options.working_directory.c_str(),
                        parent, out_pipe->write_end.get(),
                        err_pipe->write_end.get(), status_pipe->write_end.get(),
-                       options.descriptor_3);
+                       options.descriptor_3, options.nofile);
     }
 
     // From here on a failure destroys `child`, which kills and reaps the

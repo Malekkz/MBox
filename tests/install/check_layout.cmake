@@ -519,7 +519,7 @@ if(io_restricts)
   endforeach()
 endif()
 foreach(pair IN ITEMS
-    "stop.conf|[Service];TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
+    "stop.conf|[Service];RestartPreventExitStatus=5;TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
     "runtime.conf|[Service];RuntimeDirectory=scada-io;RuntimeDirectoryMode=0750;RuntimeDirectoryPreserve=restart"
     "environment.conf|[Service];Environment=MALLOC_ARENA_MAX=1")
   string(FIND "${pair}" "|" bar)

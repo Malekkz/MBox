@@ -2381,6 +2381,62 @@ TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
     EXPECT_TRUE(stops());
 }
 
+// e2b. scada-io's file descriptors against RLIMIT_NOFILE (#107 107-e2b; the
+// committee's rulings on the e2b design; DI 0.xx). The simulator's inputs
+// tree needs at most 29: the 28 the process holds whatever its
+// configuration, and the simulator state's file.
+class IoFilesLimit : public IoProcess {
+protected:
+    static constexpr std::uint64_t INPUTS_ESTIMATE = 29;
+
+    // The descriptors process `pid` holds now (/proc/<pid>/fd).
+    static std::uint64_t descriptors_of(pid_t pid) {
+        std::error_code error;
+        std::uint64_t count = 0;
+        for (std::filesystem::directory_iterator each(
+                 "/proc/" + std::to_string(pid) + "/fd", error);
+             !error && each != std::filesystem::directory_iterator();
+             each.increment(error)) {
+            ++count;
+        }
+        return count;
+    }
+};
+
+// A first configuration over the limit ends the start: EXIT_LIMIT (5), which
+// the unit's RestartPreventExitStatus= names, after the ERROR io-files-short
+// with the estimate and the limit; no channel is opened.
+TEST_F(IoFilesLimit, AFirstConfigurationOverTheLimitEndsTheStartWithExitLimit) {
+    driver_nofile = INPUTS_ESTIMATE - 1;
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, SIM_INPUTS, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    const std::optional<int> code =
+        driver().wait_for_exit(std::chrono::seconds(10));
+    ASSERT_TRUE(code.has_value()) << driver().err();
+    EXPECT_EQ(*code, 5) << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="io-files-short")")) << err;
+    EXPECT_TRUE(has(err, R"(ESTIMATE="29")")) << err;
+    EXPECT_TRUE(has(err, R"(LIMIT="28")")) << err;
+    EXPECT_TRUE(has(err, R"(FIRST="yes")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-ready")")) << err;
+}
+
+// At exactly its estimate the same configuration starts, runs and stops;
+// the descriptors it holds while it runs are no more than the estimate.
+TEST_F(IoFilesLimit, AFirstConfigurationAtTheLimitStartsAndStaysUnderIt) {
+    driver_nofile = INPUTS_ESTIMATE;
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads("d1.button", 0));
+    const std::uint64_t held = descriptors_of(driver().pid());
+    EXPECT_GT(held, 3U);
+    EXPECT_LE(held, INPUTS_ESTIMATE);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-files-short")"));
+    EXPECT_TRUE(stops());
+}
+
 #ifdef SCADA_IO_TIMED
 // A thread that waits on the changes of one owner and, for each change of
 // one tag's value, records the time from its `update_mono_ns` to its own

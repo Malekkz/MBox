@@ -4,8 +4,10 @@
 
 #include "scada/io/files_estimate.h"
 #include "io_fixture.h"
+#include "scada/common/status.h"
 #include "scada/driver/compiled.h"
 #include "scada/io/binding.h"
+#include "scada/io/io_hal.h"
 
 #include <gtest/gtest.h>
 
@@ -100,6 +102,39 @@ TEST(FilesEstimate, CommandSourcesAddTheirQueuesThreadAndOneLinkPerChannel) {
     const FileEstimate estimate = estimate_files(nullptr, two.config);
     // 2 x (1 result queue + 16 command queue files) + 4 + 1 channel.
     EXPECT_EQ(estimate.commands, (2 * (1 + QUEUE_FILES)) + 4 + 1);
+}
+
+// The HAL's admission uses this estimate and no other: admitted at a limit
+// of exactly the estimate, refused one under it, at the start and at a
+// reload alike.
+TEST(IoHalAdmit, RefusesExactlyWhenTheEstimateExceedsTheLimit) {
+    const IoCompiled first = compiled("backend: simulator", inputs(3));
+    IoCompiled second = compiled("backend: simulator", inputs(3));
+    second.config.sources = {"cmd"};
+    const test::TestClock clock;
+    IoHal hal(clock);
+    const std::uint64_t start = estimate_files(nullptr, first.config).total();
+    hal.limit_files_for_test(start);
+    EXPECT_TRUE(hal.admit(nullptr, first.config).ok());
+    hal.limit_files_for_test(start - 1);
+    const Status refused = hal.admit(nullptr, first.config);
+    EXPECT_EQ(refused.code(), StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_TRUE(refused.message().starts_with("io-files-short"));
+
+    const std::uint64_t reload =
+        estimate_files(&first.config, second.config).total();
+    EXPECT_GT(reload, start);
+    hal.limit_files_for_test(reload);
+    EXPECT_TRUE(hal.admit(&first.config, second.config).ok());
+    hal.limit_files_for_test(reload - 1);
+    EXPECT_FALSE(hal.admit(&first.config, second.config).ok());
+}
+
+TEST(IoHalAdmit, TheProcessLimitAdmitsASmallConfiguration) {
+    const IoCompiled small = compiled("backend: simulator", inputs(1));
+    const test::TestClock clock;
+    const IoHal hal(clock);
+    EXPECT_TRUE(hal.admit(nullptr, small.config).ok());
 }
 
 #if SCADA_IO_GPIO_V2
