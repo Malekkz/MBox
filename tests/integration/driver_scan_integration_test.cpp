@@ -2510,6 +2510,78 @@ TEST_F(IoFilesLimit, AFirstConfigurationOverTheLimitEndsTheStartWithExitLimit) {
     EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-ready")")) << err;
 }
 
+// A channel placed on a helper thread adds no descriptor (its mailbox is
+// atomic, D-359): the same tree with `scan: helper` stays under the same
+// estimate while it runs (the C++ condition on the e2b estimate).
+TEST_F(IoFilesLimit, AHelperChannelStaysUnderTheSameEstimate) {
+    std::string helper(SIM_INPUTS);
+    constexpr std::string_view BACKEND = "backend: simulator";
+    helper.replace(helper.find(BACKEND), BACKEND.size(),
+                   "backend: simulator, scan: helper");
+    driver_nofile = INPUTS_ESTIMATE;
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, helper, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 0));
+    ASSERT_TRUE(has_thread_named(driver().pid(), "io.h0")) << driver().err();
+    const std::uint64_t held = descriptors_of(driver().pid());
+    EXPECT_LE(held, INPUTS_ESTIMATE);
+    EXPECT_TRUE(stops());
+}
+
+// During a hand-over (D-404) the process holds the larger of a channel's old
+// and new descriptors, and the set retired by the rebuild holds none: held
+// with its rebuilt scan running (scada-io-held), a reload in place of the
+// inputs tree stays under its estimate (the C++ condition on the e2b
+// estimate).
+class IoFilesHandOver : public IoFilesLimit {
+protected:
+    IoFilesHandOver() { driver_command = "SCADA_IO_HELD_COMMAND"; }
+
+    void SetUp() override {
+        IoFilesLimit::SetUp();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        ASSERT_EQ(::setenv("SCADA_IO_HOLD_REBUILT", gate().c_str(), 1), 0);
+    }
+
+    void TearDown() override {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): every child has ended
+        ::unsetenv("SCADA_IO_HOLD_REBUILT");
+        IoFilesLimit::TearDown();
+    }
+
+    [[nodiscard]] fs::path gate() const { return temp_dir() / "hold-rebuilt"; }
+};
+
+TEST_F(IoFilesHandOver, AReloadInPlaceHeldRebuiltStaysUnderTheEstimate) {
+    driver_nofile = INPUTS_ESTIMATE;
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 0));
+    std::ofstream(gate()) << "held\n";
+    std::string slower(SIM_INPUTS);
+    constexpr std::string_view RECONNECT = "reconnect: { min: 1s, max: 2s }";
+    slower.replace(slower.find(RECONNECT), RECONNECT.size(),
+                   "reconnect: { min: 2s, max: 4s }");
+    add_active(2, ID_B, slower, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rebuilt")"))
+        << driver().err();
+    // Held now with the rebuilt scan running, before the hand-over is
+    // settled; read the count a few times.
+    for (int look = 0; look < 5; ++look) {
+        EXPECT_LE(descriptors_of(driver().pid()), INPUTS_ESTIMATE);
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-handed")"));
+    fs::remove(gate());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_LE(descriptors_of(driver().pid()), INPUTS_ESTIMATE);
+    EXPECT_TRUE(stops());
+}
+
 // One estimate (D-414; the C++ ruling on D1): a tree over the limit this
 // build installs (UNIT_FILES_LIMIT, the unit's LimitNOFILE) is CW-1015 in
 // `scada-io --check`, which names its estimate; under RLIMIT_NOFILE at that

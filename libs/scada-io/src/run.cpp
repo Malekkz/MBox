@@ -221,6 +221,7 @@ int run_process_throwing(std::span<const char* const> argv,
     settings.load_hold = hooks.load_hold;
     settings.load_open_hold = hooks.load_open_hold;
     settings.take_gate = hooks.take_gate;
+    settings.local_reload_hold = hooks.local_reload_hold;
     driver::SystemClock clock;
     // Both held so that they are destroyed in the order of D-305: the HAL
     // (step 6), then the Driver, which detaches (step 7). The Driver is
