@@ -82,10 +82,11 @@ CompiledOutput make_output() {
 // One output, attached at 0, with the grace of 60 s.
 // NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
 struct Rig {
-    explicit Rig(CompiledOutput made = make_output(), std::size_t journal = 64)
+    explicit Rig(CompiledOutput made = make_output(), std::size_t journal = 64,
+                 std::int64_t attach_ns = 0)
         : output(std::move(made)),
           pointers{&output},
-          table(pointers, GRACE_NS, 0, journal) {}
+          table(pointers, GRACE_NS, attach_ns, journal) {}
 
     // One cycle at `now`: evaluate, then the write if one is due.
     bool step(std::int64_t now, const FailSafeInput& read) {
@@ -336,6 +337,118 @@ TEST(FailSafeGrace, AnotherOutputKeepsItsGrace) {
     }
     EXPECT_EQ(table.condition(0), FailSafeCondition::CONTROL_LOST);
     EXPECT_EQ(table.condition(1), FailSafeCondition::NONE);
+}
+
+// --- A reload in place carries the rows (d2d-2; D-404, SCADA) ------------
+
+// A rig whose row is APPLIED under control lost, at 2 s.
+Rig& applied_lost(Rig& rig) {
+    seen_up(rig);
+    EXPECT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    return rig;
+}
+
+// The same action: the row carries over APPLIED, its condition and its
+// grace over; nothing is written again and nothing journalled.
+TEST(FailSafeCarry, AnAppliedRowWithTheSameActionStaysApplied) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+    EXPECT_TRUE(rig.records().empty());
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+// The safe value changed: the row goes back to PENDING, journalled, and
+// the new value is written once.
+TEST(FailSafeCarry, AChangedSafeValueIsWrittenOnce) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    CompiledOutput changed = make_output();
+    changed.fail_safe.safe = OrderChoice{
+        .list = OrderList::VALUE, .pattern = RELEASE_PATTERN, .width = 1};
+    Rig rig(changed);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().from, FailSafeState::APPLIED);
+    EXPECT_EQ(records.front().to, FailSafeState::PENDING);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.write.choice.pattern, RELEASE_PATTERN);
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// The action is now `hold`: nothing is written, the row stays APPLIED,
+// and the change is journalled.
+TEST(FailSafeCarry, AnActionNowHoldWritesNothingAndIsJournalled) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    CompiledOutput held = make_output();
+    held.fail_safe.on_control_loss = FailSafeAction::HOLD;
+    Rig rig(held);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().from, FailSafeState::APPLIED);
+    EXPECT_EQ(records.front().to, FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// A grace already over before the reload stays over (C++ on PR 626): the
+// row saw control UP at 1 s, inside the grace counted from the attach at 0,
+// and is carried at 2 s. A DOWN read at 3 s, still inside that grace, is
+// control lost at once: the row's grace flag came with it, and neither the
+// carry nor `carry_attach` reset it, since a live reload does not attach.
+TEST(FailSafeCarry, AGraceAlreadyOverStaysOver) {
+    Rig old_rig;
+    seen_up(old_rig);
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 2 * SECOND_NS);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+// The same for a grace that an AUTO order ended, with no UP ever read
+// (D-380; C++ on PR 626): the new table gives the output no grace, and the
+// request's hold (3 s here) still counts from the request.
+TEST(FailSafeCarry, AGraceAnAutoOrderEndedStaysOver) {
+    Rig old_rig;
+    old_rig.table.order_accepted(0, SECOND_NS, SCADA_SOURCE_AUTO);
+    old_rig.table.order_answered(0, true);
+    EXPECT_FALSE(old_rig.step(SECOND_NS, input(ControlRead::DOWN)));
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 2 * SECOND_NS);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+// The grace does not start again: the new table, made at the reload long
+// after the old one's attach, keeps that attach, so a row carried before
+// any UP read sees control lost at once, not a grace later.
+TEST(FailSafeCarry, TheGraceDoesNotStartAgain) {
+    constexpr std::size_t JOURNAL = 64;
+    const Rig old_rig;
+    Rig rig(make_output(), JOURNAL, GRACE_NS + SECOND_NS);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, GRACE_NS + SECOND_NS);
+    EXPECT_TRUE(rig.step(GRACE_NS + SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
 }
 
 // --- The ends of control lost -----------------------------------------------

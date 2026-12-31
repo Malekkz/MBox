@@ -1,5 +1,7 @@
 #include "scan_engine.h"
 
+#include "scada/driver/reload.h"
+
 #include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
@@ -218,6 +220,58 @@ void ScanEngine::publish_first() noexcept {
     }
 }
 
+std::vector<EngineCarry> engine_carry(const ReloadPlan& plan,
+                                      const CompiledConfig& old,
+                                      const CompiledConfig& now) {
+    std::vector<EngineCarry> carry(now.channels.size());
+    for (const ChannelPlan& channel : plan.channels) {
+        if (channel.new_index >= now.channels.size() ||
+            channel.old_index >= old.channels.size()) {
+            continue;
+        }
+        const CompiledChannel& after = now.channels[channel.new_index];
+        const CompiledChannel& before = old.channels[channel.old_index];
+        EngineCarry& each = carry[channel.new_index];
+        each.old_channel = channel.old_index;
+        // Each device's first point in its channel, in both versions.
+        std::vector<std::uint32_t> first_new;
+        std::vector<std::uint32_t> first_old;
+        std::uint32_t total = 0;
+        for (const CompiledDevice& device : after.devices) {
+            first_new.push_back(total);
+            total += static_cast<std::uint32_t>(device.points.size());
+        }
+        each.old_points.assign(total, NO_CARRY);
+        each.old_devices.assign(after.devices.size(), NO_CARRY);
+        std::uint32_t old_total = 0;
+        for (const CompiledDevice& device : before.devices) {
+            first_old.push_back(old_total);
+            old_total += static_cast<std::uint32_t>(device.points.size());
+        }
+        for (const DevicePlan& device : channel.devices) {
+            if (device.reset || device.enable != EnableChange::NONE ||
+                device.new_index >= first_new.size() ||
+                device.old_index >= first_old.size()) {
+                continue;  // starts as at a start
+            }
+            each.old_devices[device.new_index] = device.old_index;
+            const std::size_t old_points =
+                before.devices[device.old_index].points.size();
+            for (std::size_t point = 0;
+                 point < device.point_from.size() &&
+                 point < after.devices[device.new_index].points.size();
+                 ++point) {
+                const std::uint32_t from = device.point_from[point];
+                if (from < old_points) {
+                    each.old_points[first_new[device.new_index] + point] =
+                        first_old[device.old_index] + from;
+                }
+            }
+        }
+    }
+    return carry;
+}
+
 void ScanEngine::carry_from(const ScanEngine& old,
                             std::span<const EngineCarry> carry) noexcept {
     const std::size_t count = std::min(carry.size(), channels_.size());
@@ -233,27 +287,7 @@ void ScanEngine::carry_from(const ScanEngine& old,
         channel.local.requests = before.local.requests;
         channel.local.write_calls = before.local.write_calls;
         channel.local.periods = before.local.periods;
-        const CompiledChannel& compiled = *channel.served.compiled;
-        const CompiledChannel& was = *before.served.compiled;
-        for (std::size_t device = 0; device < compiled.devices.size() &&
-                                     device < channel.local.devices.size();
-             ++device) {
-            for (std::size_t old_device = 0;
-                 old_device < was.devices.size() &&
-                 old_device < before.local.devices.size();
-                 ++old_device) {
-                if (was.devices[old_device].name !=
-                    compiled.devices[device].name) {
-                    continue;
-                }
-                // Its own: what the new configuration reads of it.
-                const std::uint64_t per_scan =
-                    channel.local.devices[device].requests_per_scan;
-                channel.local.devices[device] =
-                    before.local.devices[old_device];
-                channel.local.devices[device].requests_per_scan = per_scan;
-            }
-        }
+        carry_devices(channel, before, each);
         const std::size_t points =
             std::min(each.old_points.size(), channel.states.size());
         for (std::size_t point = 0; point < points; ++point) {
@@ -263,6 +297,92 @@ void ScanEngine::carry_from(const ScanEngine& old,
             }
             channel.states[point] = before.states[from];
             channel.written[point] = before.written[from];
+        }
+        carry_rows(old, channel, before, each);
+    }
+    // The grace is not started again by a reload (SCADA): the old table's
+    // attach time is kept.
+    if (table_ != nullptr && old.table_ != nullptr) {
+        table_->carry_attach(*old.table_);
+    }
+}
+
+std::uint32_t ScanEngine::row_at_point(const Channel& channel,
+                                       std::uint32_t point) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size() &&
+                                   device < channel.first_point.size();
+         ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            if (channel.first_point[device] + each.outputs[output].point ==
+                point) {
+                return row_of(channel, device, output);
+            }
+        }
+    }
+    return NO_FAIL_SAFE_ROW;
+}
+
+void ScanEngine::carry_devices(Channel& channel, const Channel& before,
+                               const EngineCarry& each) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const CompiledChannel& was = *before.served.compiled;
+    for (std::size_t device = 0; device < compiled.devices.size() &&
+                                 device < channel.local.devices.size();
+         ++device) {
+        // By the plan's pairing; with none, by the device's name.
+        std::size_t from = before.local.devices.size();
+        if (!each.old_devices.empty()) {
+            if (device < each.old_devices.size()) {
+                from = each.old_devices[device];
+            }
+        } else {
+            for (std::size_t old_device = 0;
+                 old_device < was.devices.size() &&
+                 old_device < before.local.devices.size();
+                 ++old_device) {
+                if (was.devices[old_device].name ==
+                    compiled.devices[device].name) {
+                    from = old_device;
+                }
+            }
+        }
+        if (from >= before.local.devices.size()) {
+            continue;  // starts as at a start
+        }
+        // Its own: what the new configuration reads of it.
+        const std::uint64_t per_scan =
+            channel.local.devices[device].requests_per_scan;
+        channel.local.devices[device] = before.local.devices[from];
+        channel.local.devices[device].requests_per_scan = per_scan;
+    }
+}
+
+void ScanEngine::carry_rows(const ScanEngine& old, const Channel& channel,
+                            const Channel& before,
+                            const EngineCarry& each) noexcept {
+    if (table_ == nullptr || old.table_ == nullptr) {
+        return;
+    }
+    const std::int64_t now = clock_->monotonic_ns();
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& outputs = compiled.devices[device];
+        for (std::uint32_t output = 0; output < outputs.outputs.size();
+             ++output) {
+            const std::size_t point =
+                channel.first_point[device] + outputs.outputs[output].point;
+            if (point >= each.old_points.size() ||
+                each.old_points[point] == NO_CARRY) {
+                continue;  // a new output: a new row
+            }
+            const std::uint32_t row = row_of(channel, device, output);
+            const std::uint32_t old_row =
+                row_at_point(before, each.old_points[point]);
+            if (row != NO_FAIL_SAFE_ROW && old_row != NO_FAIL_SAFE_ROW) {
+                table_->carry(row, *old.table_, old_row, now);
+            }
         }
     }
 }
