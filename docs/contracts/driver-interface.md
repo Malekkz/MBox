@@ -2720,11 +2720,15 @@ log at configure), counts per exception code (the log:
   - `io-channel-placement` (INFO, 0.38; BUS 0.68): once per OK open,
     CHANNEL, PLACEMENT (`scan` or `helper`), WHY (the `HalPlacement` reason
     of 13.5: `scan_explicit`, `helper_explicit`, `iio`, `auto_platform` or
-    `auto_off_platform`), CALL_BOUND_NS (13.5, `placement`) and BUS (the
-    `HalPlacement` bus of 13.5, what the call bound was derived from:
-    `platform`, `i2c`, `spi`, `usb`, `other`, `unknown`, or `none` for a
-    channel on no bus, such as the simulator's). A channel moved by 13.1's
-    slow-call rule is `io-channel-moved`'s.
+    `auto_off_platform`; or `moved`, 0.69, for a channel 13.1's slow-call
+    rule moved in this run of `scada-io`, placed on a helper whatever the
+    reason), CALL_BOUND_NS (13.5, `placement`) and BUS (the `HalPlacement`
+    bus of 13.5, what the call bound was derived from: `platform`, `i2c`,
+    `spi`, `usb`, `other`, `unknown`, or `none` for a channel on no bus,
+    such as the simulator's). The move itself is `io-channel-moved`'s. At
+    a move that found no helper thread (13.1; D-410), a WARNING: CHANNEL,
+    PLACEMENT `scan`, WHY `move_failed` (0.69: the channel did not move)
+    and REASON, the cause: `out of memory` or `thread creation failed`.
   - `io-helper-started` (INFO, 0.38): a helper thread started, CHANNEL
     and THREAD.
   - `io-helper-stuck` (ERROR, 0.38; its fields 0.46): a helper given up on
@@ -2748,16 +2752,29 @@ log at configure), counts per exception code (the log:
     be set: CHANNEL and ERRNO. It stops nothing.
   - `io-channel-moved` (NOTICE, 0.38): a channel moved from the scan
     thread to a helper by 13.1's slow-call rule, under SCHED_FIFO:
-    CHANNEL, SLOW_CALLS and CYCLES (the window), and THREAD. It lasts
-    until `scada-io` restarts.
+    CHANNEL, SLOW_CALLS and CYCLES (the window: 3, and the cycles from the
+    oldest of the three to the newest, 0.69), and THREAD. It lasts until
+    `scada-io` restarts. Logged once per move, by the main thread when it
+    gives the channel to its helper, after that helper's
+    `io-helper-started`, with the same THREAD. THREAD is `none` when the
+    generation ended first: the record is written before the helper has a
+    name, the next generation places the channel, and its
+    `io-helper-started` for the same CHANNEL names the thread (0.69;
+    D-410).
   - `io-slow-calls` (WARNING, 0.38): a channel's HAL calls on the scan
-    thread above 1 ms, counted and not moved (the normal scheduler, or an
-    explicit `every_cycle`): CHANNEL, SLOW_CALLS and CYCLES since the last
+    thread above 1 ms, counted and not moved (the normal scheduler, an
+    explicit `every_cycle`, or a channel that serves an output, 0.69):
+    CHANNEL, SLOW_CALLS and CYCLES since the last
     record, and MAX_US, the slowest of them in microseconds (0.62); per
     channel the first at once, then at most one summary per 10 s. Only
     the scan thread's calls: a helper's are never counted toward it. A
-    channel whose rule is armed has the record too until the move is
-    built (0.62; D-410).
+    channel whose rule is armed has no such record: its slow calls are
+    13.1's window's, and its move `io-channel-moved`'s (0.69; D-410;
+    0.62 logged them until the move was built).
+  - `io-slow-call-move-refused` (NOTICE, 0.69; D-411): 13.1's slow-call
+    rule held, under `SCHED_FIFO`, for a channel that serves an output,
+    which is never moved: CHANNEL, and REASON `outputs`. Once per channel
+    and generation; its slow calls stay `io-slow-calls`'.
   - `io-realtime-assumed` (WARNING, 0.62; D-410): once at the scan's
     start, no fields, when a test's command line armed 13.1's slow-call
     rule without `SCHED_FIFO` (`scada-drv-scan-test --assume-realtime`).
@@ -3153,12 +3170,17 @@ CS annex B.
   at a stop is at most 11 s (2 × 5 s + 1 s, below).
 - **Slow calls on the scan thread.** A HAL call that takes longer than 1 ms
   is counted. Under `SCHED_FIFO`, 3 such calls in 1,000 cycles move the
-  channel to a helper until `scada-io` next starts, with a log record and
-  the channel's state; under the normal scheduler (the fallback mode, every
-  test runner) and for an explicit `every_cycle`, they are counted and
-  alarmed (`io-slow-calls`, 11.3), never moved, so that one preemption does
-  not change the behaviour of a tree. Until the move is built (D-410), a
-  channel whose rule is armed is alarmed the same way (0.62; D-410):
+  channel to a helper until `scada-io` next starts, with a log record
+  (`io-channel-moved`, 11.3; the channel's state stays open, 0.69); under
+  the normal scheduler (the fallback mode, every test runner) and for an
+  explicit `every_cycle`, they are counted and alarmed (`io-slow-calls`,
+  11.3), never moved, so that one preemption does not change the behaviour
+  of a tree (0.62; D-410). A channel that serves an output (an enabled,
+  run channel with an enabled device that has one) is never moved either:
+  its slow calls are counted and alarmed the same way, and a held rule is
+  logged once as a refusal (`io-slow-call-move-refused`, 11.3; 0.69,
+  D-411), so that no output runs on a helper before D-355's and D-359's
+  conditions for one are met:
   - Each call counts, two in one cycle as two, of any of the three calls
     (`read_inputs`, `write_outputs`, `set_safe_state`), on a channel the
     scan thread serves; a helper's calls are not counted toward it.
@@ -3169,6 +3191,31 @@ CS annex B.
     command line can, and the scheduling itself is not changed:
     `io-scan-realtime` and the system tags report the real policy, and
     `io-realtime-assumed` (11.3) is logged.
+  - The move (0.69; D-410). At the end of the cycle the rule holds in, the
+    scan thread makes no further HAL call on the channel and marks it
+    moving. The main thread, at its next poll of the local channels, gives
+    the open state to the channel's helper, starting it if needed; that
+    poll comes at most one heartbeat period later (100 ms by default),
+    during a stop or a channel end too. The scan takes the channel up on
+    the helper at its next cycle. It is not a reopen and not a take-over:
+    no `close_channel` or `open_channel`, the devices keep their state and
+    epoch, the points their states, and `sys.drv.<channel>.state` stays 1
+    (open).
+  - While the channel moves, its inputs are not read (a STALE time runs
+    on). Its orders and READ_NOWs wait for the helper's first exchange,
+    and each still ends at its own expiry. Its fail-safe rows are evaluated
+    every cycle: a write that falls due goes at the helper's first
+    exchange, and is journalled once.
+  - A moved channel stays on a helper until `scada-io` restarts: each
+    later open, after a GONE, a reload or a generation change, places it on
+    a helper whatever `placement` answers (13.5), with the placement's call
+    bound, logged `io-channel-placement` WHY `moved`. A channel still
+    moving when its generation ends is placed so by the next generation.
+  - If no helper thread can be had, the channel stays on the scan thread,
+    is not moved again until the next generation (a reload, a generation
+    change or a restart), which retries the move, and the rule's failure
+    is logged (`io-channel-placement`, WARNING, WHY `move_failed`, REASON
+    naming the cause).
 
   Validation never depends on the hardware present: whether a chip exists
   is a run-time state of the channel (CS B.1).
@@ -4684,6 +4731,7 @@ match, so these are no longer differences from the reference in force.
 | 0.66 | 2026-12-29 | #107 107-h3, part 1 (D-412; the SCADA and C++ reviews of the 107-h3 plan, relayed by the lead on 2026-12-28). **Review by a person: the conditioned value feeds interlocks and fail-safe conditions through other points' rules (5.5).** 5.1 step 4 gains the analog rule: after the scale, the FLOAT64 value is clamped to `[min, max]` (UNCERTAIN with OUT_OF_RANGE while the current sample is clamped), then filtered by a first-order backward-Euler filter of time constant τ, seeded by the first valid sample and again after a BAD one (a held value turned BAD past `max_age` included, by the next answer or the boundary check), left by a held value, started again at a reopen and with each generation; a non-finite output is BAD with OVERFLOW. Only a local protocol's `configure` sets the rule. 13.5: the `iio` read says the framework applies `filter` and `clamp`, and validation refuses them until `io` sets the rule. Conformance test 5 gains its vectors. **Migration:** none: no protocol sets the rule in this version, so every point is processed as before; `io` sets it in part 2 (configuration schemas, CF-670 withdrawn). No key, tag or `config_hash` changes. |
 | 0.67 | 2026-12-29 | #107 107-g3d-1 (D-411; the committee's rulings on the 107-g3d plan, under the owner's delegation). **Review by a person: fail-safe output behaviour, shutdown behaviour.** 13.1 and 13.5: a helper thread serves no output: a `gpio` channel that serves an output and needs a helper is FAILED at its open, and at the first half of a hand-over, before any line is requested or released. 11.3: `io-outputs-not-served` stated, which D-305 and D-355 brought, now also from the open, once per reason. 13.4: the step opens a channel only if it has something to write; an inputs-only channel is no longer opened by the stop step, so it no longer appears in CHANNELS_ABSENT; scada-io reports absent channels at run time. **Migration:** none for a backend. No build serves a `gpio` output yet, so no channel that ran is refused. The step's CHANNELS_ABSENT, CHANNELS_NOT_SERVED and `io-safe-channel` no longer count or name a channel with nothing to write, and such a channel no longer fails the step. No key, default, tag, layout or `config_hash` changes. |
 | 0.68 | 2026-12-30 | Ruled by the committee (systems) at the owner's delegation on 2026-12-27 (#107, 107-f3, Q1 of its plan; D-407). 13.5: `HalPlacement` gains `bus` (`PlacementBus`: `none`, `platform`, `i2c`, `spi`, `usb`, `other`, `unknown`), the bus the open found; where the open cannot read what a call bound derives from (a GPIO chip off the platform bus), the bound is the cap, and a backend reports a smaller one only once it is known never to fall below what the kernel can take. 13.1 says the same. 11.3: `io-channel-placement` gains BUS, the field DI 0.46 deferred to 107-f3. **Migration:** a backend that sets no `bus` reports `none` (the default), so the simulator and the test HAL are unchanged; a tool that reads `io-channel-placement` sees one more field. The `gpio` backend now opens a channel of inputs only on a chip off the platform bus, or with `scan: helper`, on a helper thread with a call bound of 5 s, where it refused it; a tree with such a channel that failed to open now runs it. A channel that serves an output and needs a helper is still FAILED (0.67). At a hand-over, the placement is `next`'s from the second half on (13.5). No key, default, tag or `config_hash` changes. |
+| 0.69 | 2026-12-30 | #107, 107-f2b-2: the move of the committee's ruling on the 107-f2b plan (D-410, Q2 and Q3), under D-359's slices. **Review by a person: fail-safe output behaviour, command handling.** 13.1: the move stated. At the end of the cycle the rule holds in the scan thread makes no further call on the channel; the main thread gives the state to the channel's helper at its next poll, at most one heartbeat period later (100 ms by default), a stop's and a channel end's included; the scan takes the channel up there at its next cycle, with no reopen or take-over: the devices keep their state and epoch, and `sys.drv.<channel>.state` stays 1. While it moves, the inputs are not read, orders and READ_NOWs wait and each ends at its own expiry, and the fail-safe rows are evaluated every cycle, a write due going at the helper's first exchange, journalled once. A moved channel is placed on a helper at every later open until `scada-io` restarts, a reload's and a generation change's included, whatever `placement` answers; with no helper thread it stays on the scan thread until the next generation (a reload, a generation change or a restart), which retries the move. 11.3: `io-slow-calls` is no longer logged for a channel whose rule is armed: its slow calls are the window's, and its move is `io-channel-moved`'s (SCADA's interim record of 0.62 ends); `io-channel-placement` WHY `moved`, and its WARNING when no helper could be had, WHY `move_failed` and REASON `out of memory` or `thread creation failed`; `io-channel-moved`'s SLOW_CALLS and CYCLES stated, logged once per move by the main thread after the helper's `io-helper-started`, THREAD `none` when the generation ended first, the next generation's `io-helper-started` naming the thread. **Migration:** none for a backend, a key, a default, a tag or a `config_hash`. Under `SCHED_FIFO`, a channel placed on the scan thread by `auto` whose HAL calls take over 1 ms 3 times within 1,000 cycles now runs on a helper until `scada-io` restarts, its orders and fail-safe writes one helper exchange later, and `io-channel-moved` is logged; before, it stayed on the scan thread, counted only. An explicit `every_cycle` and the normal scheduler are unchanged. **The outputs guard (D-411; the committee's ruling on g3d's Q2):** 13.1 and 11.3: a channel that serves an output is never moved, under `SCHED_FIFO` included; its slow calls stay `io-slow-calls`', and the held rule is logged once per channel and generation as the new `io-slow-call-move-refused` (NOTICE, REASON `outputs`). The predicate is the framework's one `serves_outputs` (an enabled, run channel with an enabled device that has an output). **Migration:** a channel with outputs behaves as before 0.69; a log reader accepts the new message. |
 | 0.70 | 2026-12-30 | #107 107-d2d-2, SCADA's ruling on the hand-over record (D-404). 11.3: `io-channel-open`'s WAS takes `handed`, for a channel taken over by a hand-over (13.5) at a reload in place or a generation change; nothing was opened on the hardware. **Migration:** a consumer that counts real opens of a channel leaves out the records with WAS `handed`; before this version such a take-over logged WAS `not tried`. |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |

@@ -3459,7 +3459,9 @@ void Driver::Impl::poll_local(std::int64_t now) noexcept {
         kept_lines_->close();
         kept_lines_.reset();
     }
-    (void)scan_->poll(now, recorded && !local_reloading());
+    // Tests only: a move held, so that a reload finds it MOVING (d2d-2).
+    const bool moves = !settings_.move_hold || !settings_.move_hold();
+    (void)scan_->poll(now, recorded && !local_reloading(), moves);
     log_end_failures();
     apply_scan_retimes();
 }

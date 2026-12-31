@@ -59,6 +59,9 @@ struct ScanTestOptions {
     // `--slow-read-ms N`: how long that read is held (default 1500 ms), so
     // that a stop or a reload can find its helper still in it (D-359).
     std::uint32_t slow_read_ms = DEFAULT_SLOW_READ_MS;
+    // `--slow-read-count N`: that many reads from there on are held, each
+    // as long (default 1), so that 13.1's slow-call rule can hold (D-410).
+    std::uint32_t slow_read_count = 1;
     // `--destroy-unjoined`: a run whose threads are not joined destroys the
     // Driver anyway, then prints the HAL's counts without destroying the
     // HAL (a thread may still call it) and ends the process at once. The
@@ -80,6 +83,8 @@ struct ScanTestOptions {
     std::string hold_local_rebuilt;
     // `--fail-local-rebuild PATH`: the rebuild fails while PATH exists.
     std::string fail_local_rebuild;
+    // `--hold-moves PATH`: no move to a helper is finished while PATH exists.
+    std::string hold_moves;
     // `--fail-local-record PATH`: the record of a local reload in place
     // counts as failed while PATH exists (C++'s condition 6; d2d-2).
     std::string fail_local_record;
@@ -250,6 +255,7 @@ private:
     std::uint32_t hold_reads_after_;
     mutable std::atomic<std::uint64_t> held_reads_{0};
     std::uint32_t slow_read_after_;
+    std::uint32_t slow_read_count_;
     std::int64_t slow_read_ns_;
     mutable std::atomic<std::uint64_t> slow_reads_{0};
     // Main thread only, but read by the destructor: atomics keep that

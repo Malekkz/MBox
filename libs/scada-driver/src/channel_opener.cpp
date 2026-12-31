@@ -39,6 +39,8 @@ namespace {
             return "open";
         case OpenStatus::GONE:
             return "gone";
+        case OpenStatus::MOVING:
+            return "moving";
         case OpenStatus::NOT_TRIED:
             break;
     }
@@ -393,7 +395,13 @@ std::string_view bus_name(PlacementBus bus) noexcept {
 
 bool ChannelOpener::place(std::size_t index, HalChannelState& state,
                           TakeOver take_over) noexcept {
-    const HalPlacement placed = hal_->placement(channels_[index], state);
+    HalPlacement placed = hal_->placement(channels_[index], state);
+    if (entries_[index].moved) {
+        // Moved by 13.1's slow-call rule: on a helper until the process
+        // restarts, whatever the placement answers (D-410). The bound is
+        // still the backend's, which the cap below checks.
+        placed.helper = true;
+    }
     if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
         // 13.1: a call bound above the cap fails the open, so that the stop
         // budget stays fixed (D-359).
@@ -411,9 +419,14 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
     if (take_over == TakeOver::HANDED) {
         slots_[index]->forget_found_of_seeded();
     }
+    // 13.1's rule may move a channel not placed on the scan thread
+    // explicitly; never one that serves an output (D-410, D-411).
+    const bool may_move = !entries_[index].moved &&
+                          placed.reason != PlacementReason::SCAN_EXPLICIT;
+    const bool outputs = serves_outputs(channels_[index]);
     slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
-                             take_over,
-                             placed.reason != PlacementReason::SCAN_EXPLICIT);
+                             take_over, may_move && !outputs,
+                             may_move && outputs);
     log_placement(index, placed, {});
     return true;
 }
@@ -437,7 +450,7 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                          {{"MESSAGE_ID", "io-channel-placement"},
                           {"CHANNEL", channels_[index].name},
                           {"PLACEMENT", where},
-                          {"WHY", reason_name(placed.reason)},
+                          {"WHY", why(index, placed)},
                           {"BUS", bus_name(placed.bus)},
                           {"CALL_BOUND_NS", bound_ns},
                           {"REASON", failure}});
@@ -449,9 +462,14 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                      {{"MESSAGE_ID", "io-channel-placement"},
                       {"CHANNEL", channels_[index].name},
                       {"PLACEMENT", where},
-                      {"WHY", reason_name(placed.reason)},
+                      {"WHY", why(index, placed)},
                       {"BUS", bus_name(placed.bus)},
                       {"CALL_BOUND_NS", bound_ns}});
+}
+
+std::string_view ChannelOpener::why(std::size_t index,
+                                    const HalPlacement& placed) const noexcept {
+    return entries_[index].moved ? "moved" : reason_name(placed.reason);
 }
 
 void ChannelOpener::note(std::size_t index, OpenStatus status,
