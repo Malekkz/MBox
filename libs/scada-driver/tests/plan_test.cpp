@@ -80,6 +80,17 @@ void expect_refused(const std::vector<PlanPoint>& points,
               StatusCode::INVALID_ARGUMENT);
 }
 
+// Points that cannot be read within the request limits: OUT_OF_RANGE, the
+// only refusal of the planner with that code, which the compile reports
+// with the protocol's own (6.6, 17.1; #136 D-6, D-384).
+void expect_beyond_one_request(const std::vector<PlanPoint>& points,
+                               const ReadRules& rules,
+                               std::uint32_t groups = 1) {
+    ReadPlan plan;
+    EXPECT_EQ(plan_blocks(points, rules, groups, plan).code(),
+              StatusCode::OUT_OF_RANGE);
+}
+
 // plan_blocks is called from a protocol's noexcept `plan`: it never
 // throws, and out of memory is RESOURCE_EXHAUSTED (DI 2.2; #299, D-250).
 static_assert(noexcept(plan_blocks(std::span<const PlanPoint>{},
@@ -312,7 +323,7 @@ TEST(Plan, ASideEffectRangeIsReadOverItsPointsOnceAndMayBeMerged) {
               (std::vector<Span>{{30, 1}, {32, 1}}));
     // Its points that do not fit one request: refused.
     rules.ranges = {range(Kind::SIDE_EFFECT, 0, 199)};
-    expect_refused({at(0, 0), at(1, 150)}, rules);
+    expect_beyond_one_request({at(0, 0), at(1, 150)}, rules);
     // A gap is never bridged into it.
     ReadRules bridging{.max_units = LARGE, .max_gap = 10};
     bridging.ranges = {range(Kind::SIDE_EFFECT, 4, 6)};
@@ -479,12 +490,12 @@ TEST(Plan, MaxValuesHoldsForEveryRequest) {
     // overlapping points count each.
     ReadRules rules{.max_units = LARGE, .max_values = 2};
     rules.ranges = {range(Kind::ATOMIC, 0, 5)};
-    expect_refused({at(0, 0), at(1, 2), at(2, 4)}, rules);
+    expect_beyond_one_request({at(0, 0), at(1, 2), at(2, 4)}, rules);
     rules.ranges = {};
-    expect_refused({at(0, 0, 3), at(1, 1), at(2, 2)}, rules);
+    expect_beyond_one_request({at(0, 0, 3), at(1, 1), at(2, 2)}, rules);
     // A side-effect range whose points exceed it: refused too.
     rules.ranges = {range(Kind::SIDE_EFFECT, 0, 9)};
-    expect_refused({at(0, 0), at(1, 3), at(2, 6)}, rules);
+    expect_beyond_one_request({at(0, 0), at(1, 3), at(2, 6)}, rules);
 }
 
 TEST(Plan, APointAcrossTheEdgeOfAnExclusiveRangeIsRefused) {
@@ -588,7 +599,7 @@ TEST(Plan, ASideEffectCompanionIsReadLastInItsChain) {
                     range(Kind::SIDE_EFFECT, 200, 200)};
     PlanPoint other = at(2, 200);
     other.cluster = 0;
-    expect_refused({at(0, 100), status, other}, rules);
+    expect_beyond_one_request({at(0, 100), status, other}, rules);
 }
 
 TEST(Plan, ADeviceWhoseRequestsAreAllChainedStillHasAKeepAlive) {

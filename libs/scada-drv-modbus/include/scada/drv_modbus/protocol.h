@@ -56,6 +56,9 @@ public:
     [[nodiscard]] Status plan(const driver::CompiledDevice& device,
                               const driver::ReadRules& rules,
                               driver::ReadPlan& out) const noexcept override;
+    // CF-650 (A.6; #136 D-6, D-384): points the planner cannot read within
+    // max_registers, max_bits and the ranges.
+    [[nodiscard]] std::uint16_t plan_refusal_code() const noexcept override;
 
     // A read of functions 1 to 4, or a write of 5, 6, 15 or 16, in the
     // attempt's framing: TCP with a new transaction id, or RTU (a serial
