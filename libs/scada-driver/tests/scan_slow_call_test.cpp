@@ -322,9 +322,20 @@ TEST_F(SlowCallWindowTest, AHelperChannelsSlowCallsAreNotTheScanThreads) {
     }
     EXPECT_GE(counts().slow_calls, 3U);
     EXPECT_EQ(counts().scan_slow_calls, 0U);
-    EXPECT_EQ(counts().scan_slow_unarmed, 0U);
     EXPECT_FALSE(counts().move_wanted);
     EXPECT_EQ(slowest(), 0);
+}
+
+// Nor are they `io-slow-calls`' count: that count is the scan thread's
+// calls the rule does not count (D-410; the two timing faults).
+TEST_F(SlowCallWindowTest, AHelperChannelsSlowCallsAreNotTheRecordsCount) {
+    open(true, PlacementReason::AUTO_OFF_PLATFORM);
+    for (int each = 0; each < 5; ++each) {
+        slow_helper_read();
+        ASSERT_FALSE(HasFatalFailure());
+    }
+    EXPECT_GE(counts().slow_calls, 3U);
+    EXPECT_EQ(counts().scan_slow_unarmed, 0U);
 }
 
 // Under the normal scheduler (the rule not armed): counted, never wanted.
