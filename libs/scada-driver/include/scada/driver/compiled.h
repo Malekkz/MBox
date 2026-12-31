@@ -22,6 +22,7 @@
 #include "scada/driver/timing.h"
 #include "scada/driver/zone_table.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -221,7 +222,16 @@ enum class FailSafeAction : std::uint8_t {
 // never compiled: the framework sets it for the open that follows a
 // generation change, so that an output both versions have is requested at
 // `start_level`, the level this process wrote last (13.5; D-355).
-enum class AtStart : std::uint8_t { NOT_COMPILED = 0, HOLD, SAFE, LEVEL };
+// NOT_REQUESTED is never compiled either: the stop step sets it for each
+// output it does not write, and the backend then does not request the line
+// (13.4, 13.5; D-411).
+enum class AtStart : std::uint8_t {
+    NOT_COMPILED = 0,
+    HOLD,
+    SAFE,
+    LEVEL,
+    NOT_REQUESTED
+};
 
 struct OutputFailSafe {
     FailSafeAction on_shutdown = FailSafeAction::NOT_COMPILED;
@@ -463,6 +473,17 @@ struct CompiledChannel {
     RowDigests digests{};
     std::unique_ptr<ProtocolData> protocol;
 };
+
+// True if the channel is enabled, is run (`not_run` empty), and has an enabled
+// device with at least one output (D-411).
+[[nodiscard]] inline bool serves_outputs(
+    const CompiledChannel& channel) noexcept {
+    return channel.enabled && channel.not_run.empty() &&
+           std::ranges::any_of(
+               channel.devices, [](const CompiledDevice& device) {
+                   return device.enabled && !device.outputs.empty();
+               });
+}
 
 // Every compiled channel of one configuration version. Move-only: the
 // protocol parts are owned.

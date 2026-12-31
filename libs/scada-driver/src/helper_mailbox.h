@@ -170,11 +170,17 @@ private:
 // write_outputs, which the stop's rows need. Once `abandoned` is set (the
 // main thread gave up waiting for this helper), nothing more is done after
 // the call in progress: no further call, and no answer.
+// GONE (13.5; D-406): the call that answers it is the channel's last. No
+// further call is made in the request (a write call not made reads as not
+// written), `holder`, if given, is cleared with release, then the answer is
+// published, so that the helper never touches the state again before the
+// main thread hands it a new one. An abandoned helper does neither.
 SCADA_RT bool serve_request(
     const Hal& hal, const CompiledChannel& channel, HalChannelState& state,
     HelperMailbox& mailbox, const Clock& clock,
     const std::atomic<bool>* stop = nullptr,
-    const std::atomic<bool>* abandoned = nullptr) noexcept;
+    const std::atomic<bool>* abandoned = nullptr,
+    std::atomic<HalChannelState*>* holder = nullptr) noexcept;
 
 }  // namespace scada::driver::detail
 

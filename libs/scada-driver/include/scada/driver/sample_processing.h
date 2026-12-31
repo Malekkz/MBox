@@ -83,9 +83,16 @@ struct PointState {
     bool counter_has_previous = false;
     std::uint64_t counter_previous = 0;
     bool counter_holding = false;
+    // An analog rule's filter (D-412): seeded by the first valid sample,
+    // and unseeded by a BAD one, so that no value from before an outage is
+    // averaged in; its output and the receive time (monotonic) of the
+    // sample it last took are below.
+    bool filter_seeded = false;
     TagValue counter_held{};
     // The bits' last values, bit n of `bits` for bit rule n.
     std::uint64_t bit_values = 0;
+    double filter_value = 0.0;
+    std::int64_t filter_mono_ns = 0;
     // STRING points: the last text written; its capacity is reserved by
     // init_point_state and never grows.
     std::vector<char> text;
@@ -126,6 +133,9 @@ struct SampleCounts {
     bool counter_reset = false;  // `on_decrease: reset` applied
     bool became_absent = false;  // the point went ABSENT
     bool left_absent = false;    // the point was ABSENT and is no longer
+    // A VALUE whose kind is not the point's raw type (DI 5.1; D-376): the
+    // point is BAD with OUT_OF_RANGE, a protocol fault the caller records.
+    bool kind_mismatch = false;
 };
 
 // The result of processing one sample of a point. The caller keeps one and
@@ -166,7 +176,8 @@ struct SampleTimes {
 // `state`, and is valid until the next call with `state`. Rules that
 // validate_point_rules refuses give BAD with OUT_OF_RANGE for every outcome,
 // the value kept, never undefined behaviour: no marker, hold or companion
-// rule is applied to them (#169).
+// rule is applied to them (#169). So does a VALUE whose kind is not
+// `rules.raw_kind` (DI 5.1; D-376), with `out.counts.kind_mismatch` set.
 SCADA_RT void process_sample(const PointRules& rules, PointState& state,
                              const RawSample& sample,
                              std::span<const CompanionInput> companions,

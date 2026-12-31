@@ -123,6 +123,16 @@ public:
         burst_after_ns_ = after_ns;
         burst_length_ns_ = length_ns;
     }
+    // The next answer of `unit_id` arrives in pieces of `chunk_bytes`, the
+    // first after the unit's latency and each next one `gap_ns` later: a
+    // gateway that forwards a serial line's answer as it comes (7.1;
+    // D-372).
+    void chunked(std::uint8_t unit_id, std::size_t chunk_bytes,
+                 std::int64_t gap_ns) noexcept {
+        chunk_unit_ = unit_id;
+        chunk_bytes_ = chunk_bytes;
+        chunk_gap_ns_ = gap_ns;
+    }
     // Bytes from `from_ns` to `to_ns`, one every millisecond.
     void noise(std::int64_t from_ns, std::int64_t to_ns);
     [[nodiscard]] std::size_t collided() const noexcept { return collided_; }
@@ -194,6 +204,9 @@ private:
     int refusals_ = 0;
     std::int64_t refuse_ns_ = 0;
     std::int64_t connect_delay_ns_ = 0;
+    std::uint8_t chunk_unit_ = 0;  // 0: no answer is chunked
+    std::size_t chunk_bytes_ = 0;
+    std::int64_t chunk_gap_ns_ = 0;
     int closing_connects_ = 0;
     int partial_sends_ = 0;
     int failures_ = 0;

@@ -274,10 +274,12 @@ The compile gives the first two after the plans, per poll group, when
 the channel's pacing or, on a serial line, the line time of one period's
 requests exceeds the group's period (`pacing_warnings.h`, D-341), and
 CW-609 per enabled device that no request can probe without reading a
-`side_effect` or `exclusive` range (`probeable`, plan.h; D-366), and
-CW-642 once a unit whose longest write list holds it, (n − 1) write
-intervals, longer than its shortest poll period, `idle_timeout` or
-`keepalive` (`write_list_warnings.h`, D-385). They never refuse a tree.
+`side_effect` or `exclusive` range (`probeable`, plan.h; D-366), CW-641
+per enabled device with `keepalive` on whose plan has no keep-alive request
+(DI 6.5, 17.1; D-383), and CW-642 once a unit whose longest write list
+holds it, (n − 1) write intervals, longer than its shortest poll period,
+`idle_timeout` or `keepalive` (`write_list_warnings.h`, D-385). They never
+refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
 system calls and checks each descriptor it opens
@@ -614,6 +616,13 @@ longest group's period without a restart. When each rule is wrong:
   (5.1). A chain of companions copies its held answers' text into the
   device's chain text room, so a held string keeps its own text (5.5,
   #302; D-255).
+- An analog rule (`PointRules::analog`, D-412), which only a local
+  protocol's `configure` sets, conditions a FLOAT64 value after the scale:
+  clamped to `[min, max]` (UNCERTAIN with OUT_OF_RANGE while the sample is
+  clamped), then a first-order backward-Euler filter whose state is the
+  point's (`PointState::filter_*`), seeded by the first valid sample and
+  again after a BAD one. The test HAL's `analog: true` point sets it from
+  `filter_ms`, `clamp_min` and `clamp_max`.
 - `check_stale` adds STALE once to a point that no read confirmed within
   its `max_age`, and turns a held value (`keep_last`, DEVICE_INVALID) BAD
   after `max_age`.

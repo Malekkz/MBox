@@ -8,8 +8,11 @@
 #include "scada/driver/transport.h"
 #include "scan_engine.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -71,6 +74,10 @@ std::string_view event_word(FailSafeEvent event) noexcept {
             return "late_write";
         case FailSafeEvent::LEVEL_UNKNOWN:
             return "level_unknown";
+        case FailSafeEvent::REOPEN:
+            return "reopen";
+        case FailSafeEvent::REPLACED:
+            return "replaced";
     }
     return "unknown";
 }
@@ -111,6 +118,12 @@ std::string_view message_of(const FailSafeRecord& record) noexcept {
         case FailSafeEvent::LEVEL_UNKNOWN:
             return "output's channel went away: the level of its fail-safe "
                    "write is not known, and it is sent again at the reopen";
+        case FailSafeEvent::REOPEN:
+            return "output's level set by the reopen: its channel's open "
+                   "requested it at its safe value";
+        case FailSafeEvent::REPLACED:
+            return "output's new line set by the hand-over: requested at its "
+                   "safe value by its at_start";
     }
     return "output's fail-safe journal record";
 }
@@ -144,7 +157,9 @@ void FailSafeLog::record(const ScanEngine& engine,
         fields.push_back({"EVENT", event_word(record.event)});
         fields.push_back({"CONDITION", condition_word(record.condition)});
         if (record.event == FailSafeEvent::STATE ||
-            record.event == FailSafeEvent::LEVEL_UNKNOWN) {
+            record.event == FailSafeEvent::LEVEL_UNKNOWN ||
+            record.event == FailSafeEvent::REOPEN ||
+            record.event == FailSafeEvent::REPLACED) {
             fields.push_back({"FROM", state_word(record.from)});
             fields.push_back({"TO", state_word(record.to)});
         }
@@ -161,12 +176,50 @@ void FailSafeLog::record(const ScanEngine& engine,
     }
 }
 
+bool FailSafeLog::full() const noexcept {
+    return log_ != nullptr && log_->full();
+}
+
 std::size_t FailSafeLog::drain(ScanEngine& engine) noexcept {
+    // Half the queue at a look, so that a burst leaves room for the main
+    // thread's other records.
+    const std::size_t most =
+        log_ == nullptr ? std::numeric_limits<std::size_t>::max()
+                        : std::max<std::size_t>(log_->capacity() / 2, 1);
+    std::size_t taken = 0;
+    FailSafeRecord one{};
+    while (taken < most && !full() && engine.take_fail_safe_record(one)) {
+        ++taken;
+        record(engine, one);
+    }
+    log_counts(engine);
+    return taken;
+}
+
+std::size_t FailSafeLog::drain_last(ScanEngine& engine) noexcept {
     std::size_t taken = 0;
     FailSafeRecord one{};
     while (engine.take_fail_safe_record(one)) {
         ++taken;
+        wait_for_room();
         record(engine, one);
+    }
+    wait_for_room();
+    log_counts(engine);
+    return taken;
+}
+
+void FailSafeLog::wait_for_room() noexcept {
+    while (full() && waits_left_ > 0) {
+        --waits_left_;
+        const timespec pause{.tv_sec = 0, .tv_nsec = ROOM_WAIT_NS};
+        (void)::nanosleep(&pause, nullptr);
+    }
+}
+
+void FailSafeLog::log_counts(ScanEngine& engine) noexcept {
+    if (full()) {
+        return;  // at the next look: nothing is marked as logged
     }
     const std::uint64_t lost = engine.safe_unjournalled();
     if (lost > unjournalled_ && log_ != nullptr) {
@@ -180,7 +233,7 @@ std::size_t FailSafeLog::drain(ScanEngine& engine) noexcept {
                               {"COUNT", total},
                               {"NEW", fresh}});
         } catch (const std::bad_alloc&) {
-            return taken;
+            return;
         }
     }
     unjournalled_ = lost;
@@ -188,6 +241,9 @@ std::size_t FailSafeLog::drain(ScanEngine& engine) noexcept {
         const bool now = engine.hal_disagrees(index);
         if (now == disagrees_[index]) {
             continue;
+        }
+        if (full()) {
+            return;
         }
         disagrees_[index] = now;
         if (log_ == nullptr) {
@@ -209,7 +265,6 @@ std::size_t FailSafeLog::drain(ScanEngine& engine) noexcept {
                               {"STATE", "end"}});
         }
     }
-    return taken;
 }
 
 }  // namespace scada::driver::detail

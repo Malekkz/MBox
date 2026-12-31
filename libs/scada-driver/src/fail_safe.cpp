@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace scada::driver::detail {
@@ -344,13 +345,66 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
     row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
     row.next_send_ns = SEND_NOW_NS;
     row.first_written = false;
-    // One record, which says why, in place of set_state's STATE record.
+    // One record, which says why, in place of set_state's STATE record;
+    // the attempt moves as set_state's would, so that a helper's answer to a
+    // write sent before is late (D-359, D-406).
     row.state = FailSafeState::PENDING;
+    ++row.attempt;
     journal(FailSafeRecord{.mono_ns = now,
                            .row = row_index,
                            .event = FailSafeEvent::LEVEL_UNKNOWN,
                            .from = FailSafeState::APPLIED,
                            .to = FailSafeState::PENDING,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
+                             bool opened_at_safe) noexcept {
+    Row& row = rows_[row_index];
+    if (row.state == FailSafeState::FAILED && !row.ending) {
+        // Only at a reopen that succeeded, not at each failed retry (the
+        // systems reviewer on #525): as a condition that starts.
+        row.refusals = 0;
+        row.interval_ns =
+            std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
+        row.next_send_ns = SEND_NOW_NS;
+        row.first_written = false;
+        set_state(row_index, row, FailSafeState::PENDING, now);
+    }
+    if (!opened_at_safe) {
+        return;
+    }
+    const FailSafeState from = row.state;
+    const OrderChoice* const choice = action_of(*row.output, row.condition);
+    const std::optional<OrderChoice>& safe = row.output->fail_safe.safe;
+    if (from == FailSafeState::PENDING && !row.ending && choice != nullptr &&
+        safe.has_value() && choice == &*safe) {
+        // The open's safe level is the write: nothing is sent again at the
+        // device's return.
+        row.first_written = true;
+        row.state = FailSafeState::APPLIED;
+        ++row.attempt;  // as set_state's, without its STATE record (D-406)
+    }
+    // Whatever the row's state: the open moved the line, and nothing else
+    // says why (#640, D-399).
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::REOPEN,
+                           .from = from,
+                           .to = row.state,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::replaced(std::uint32_t row_index,
+                             std::int64_t now) noexcept {
+    const Row& row = rows_[row_index];
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::REPLACED,
+                           .from = row.state,
+                           .to = row.state,
                            .condition = row.condition,
                            .control = row.control});
 }

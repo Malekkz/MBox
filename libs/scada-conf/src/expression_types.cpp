@@ -32,6 +32,9 @@ constexpr std::uint16_t CF_WINDOW = 524;
 
 // The window of a time function, in task cycles (5.6).
 constexpr std::int64_t MAX_WINDOW_CYCLES = 10'000;
+// The window of a time function in an alarm, inclusive (D-397).
+constexpr std::int64_t ALARM_WINDOW_MIN_MS = 1'000;
+constexpr std::int64_t ALARM_WINDOW_MAX_MS = 86'400'000;
 
 // The aggregates of 5.6: one pattern, or two or more tag references.
 constexpr std::array<std::string_view, 5> AGGREGATES = {"sum", "avg", "min_of",
@@ -82,6 +85,7 @@ public:
     std::optional<ValueType> run() {
         types_.resize(tree_->nodes.size());
         tag_reference_.assign(tree_->nodes.size(), false);
+        mark_status_arguments();
         for (std::size_t i = 0; i < tree_->nodes.size(); ++i) {
             current_ = i;
             types_[i] = type_of(tree_->nodes[i]);
@@ -361,6 +365,20 @@ private:
                     "tag " + quote_text(name) + " does not exist");
     }
 
+    // The argument of `quality(x)`, `age(x)` or `is_good(x)` reads no value
+    // of `x`, only its status, so a STRING tag may be one (5.6; #136 c29.21,
+    // D-395). Marked before the walk, which types a node before its call.
+    void mark_status_arguments() {
+        status_argument_.assign(tree_->nodes.size(), false);
+        for (const ExprNode& node : tree_->nodes) {
+            if (node.op == ExprOp::CALL && node.children.size() == 1 &&
+                (node.text == "quality" || node.text == "age" ||
+                 node.text == "is_good")) {
+                status_argument_.at(node.children.front()) = true;
+            }
+        }
+    }
+
     // The type a tag is read as (5.6): a UINT64 tag reads as INT.
     std::optional<ValueType> read_as(TagRead read, std::string_view name,
                                      const ExprNode& node) {
@@ -372,6 +390,9 @@ private:
             case TagRead::REAL:
                 return ValueType::REAL;
             case TagRead::STRING:
+                if (status_argument_.at(current_)) {
+                    return ValueType::STRING;
+                }
                 return string_tag(name, node);
             case TagRead::UNKNOWN:
                 break;
@@ -382,9 +403,12 @@ private:
 
     std::optional<ValueType> string_tag(std::string_view name,
                                         const ExprNode& node) {
+        // The remedy (#136 c29.21, D-395): its status is readable.
+        const std::string tag(name);
         return fail(CF_STRING_TAG, node,
                     "string tag " + quote_text(name) +
-                        " cannot be used in an expression");
+                        " cannot be used in an expression; use quality(" + tag +
+                        "), age(" + tag + ") or is_good(" + tag + ")");
     }
 
     [[nodiscard]] bool is_tag(std::size_t child_index,
@@ -439,6 +463,13 @@ private:
         if (window.op != ExprOp::TIME) {
             return mismatch(node,
                             node.text + " needs a TIME literal as argument 2");
+        }
+        if (run_time_->alarm && (window.integer < ALARM_WINDOW_MIN_MS ||
+                                 window.integer > ALARM_WINDOW_MAX_MS)) {
+            return fail(CF_WINDOW, window,
+                        node.text +
+                            ": the window of an alarm must be 1s "
+                            "to 1d");
         }
         const std::int64_t period = run_time_->period_ms;
         if (!run_time_->task.empty() && period > 0 &&
@@ -740,6 +771,8 @@ private:
     // (not its `.quality` or `.age`) or `tag("...")`.
     std::vector<bool> tag_reference_;
     std::size_t current_ = 0;
+    // The nodes that are the argument of a status function (c29.21).
+    std::vector<bool> status_argument_;
 };
 
 }  // namespace
@@ -766,9 +799,14 @@ std::string_view value_type_name(ValueType type) noexcept {
 
 std::optional<ValueType> run_time_type(const Expression& tree,
                                        const RunTimeContext& context,
-                                       TypeError& error) {
+                                       TypeError& error,
+                                       std::vector<ValueType>* node_types) {
     Checker checker(tree, context, error);
-    return checker.run();
+    std::optional<ValueType> type = checker.run();
+    if (type && node_types != nullptr) {
+        *node_types = checker.types();
+    }
+    return type;
 }
 
 std::optional<ValueType> configuration_type(

@@ -34,8 +34,9 @@ built in slices; this README lists what each part does now.
   with CF-2xx codes; also CF-102 (a file name and its name key), CF-111 for
   keys equal once typed, CF-211 (`format`) and the conditional
   `time.sync.servers` of section 3, the keys an object requires or refuses
-  by the value of another key (a channel's type, a tag's, an alarm's;
-  `rules.h`, D-108), and CF-517 for an explicit integer `value_type` within
+  by the value of another key (a channel's type, a tag's, an alarm's, an
+  `io` template's protocol, which takes no `read`; `rules.h`, D-108, D-388),
+  CF-212 for a logging policy named `none` (D-390), and CF-517 for an explicit integer `value_type` within
   one point object. Validation checks one document node at most 21 times with the
   built-in schemas; a schema set that could pass 64 (nested `oneOf` or
   `allOf`) does not compile (D-107). Stage 3 checks every file that parsed,
@@ -519,6 +520,7 @@ that other parts name are listed too. Kept current by each slice of #100.
 | CF-1014 | `src/tag_set_builder.cpp` (stage 6) |
 | CW-1013 | #102 (stage 7: a protocol whose driver is not installed) |
 | CW-1015 | #105 (the limits of the installed units) |
+| CW-1017 | `src/tag_set_builder.cpp` (stage 6; D-392, CS 0.48) |
 | CF-651 | #104 (the Modbus `configure`; stage 5 gives CF-615, D-120) |
 | CF-652 | #104 (the Modbus `configure`, stage 7; D-122) |
 | CF-653 | #104 (the Modbus `configure`, stage 7; D-122) |
