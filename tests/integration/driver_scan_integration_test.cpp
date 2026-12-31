@@ -637,8 +637,9 @@ TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);

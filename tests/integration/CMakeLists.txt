@@ -543,21 +543,28 @@ endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
 endif()
-# Four CTest tests of a few suites each and `.shares`, which checks that
+# Six CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
 # executable as one test took 293 to 296 s of its 300 in CI. Each part's
 # limit is D-270's rule (2.4 times its longest CI time, rounded up to
 # 30 s, at least 120 s), from its time in the run of #676 (D-413). A new
 # suite lands in `.others`; the suites compiled only in some builds
 # (Counted, Traced, Timed) are there too, so that no part is empty.
+# `.scan-commands` and `.io-control` came out of `.scan` and `.io-process`
+# when the system tags' counters went to 10 s (D-389): tests that must see
+# a counter written while the process runs wait for it, and `.scan` and
+# `.io-process` reached 96.7 and 101.6 s in CI, past D-270's rule for their
+# limits; their limits are unchanged, and the new parts' are its least.
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore
   ENVIRONMENT ${scan_env}
   SHARES
-    scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
-    io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
+    scan "ScanProcess" 210
+    scan-commands "ScanCommandsProcess:ScanOutputChange" 120
+    io-process "IoProcess" 180
+    io-control "IoControlLost:IoDisabledProcess" 120
     io-outputs "IoOutputCommands:IoOutputChange:IoOutputs:IoCommands" 180
   EXCLUDE ${scan_own_tests}
   TIMEOUT 240)
