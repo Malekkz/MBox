@@ -192,6 +192,30 @@ set_tests_properties(install-serial-group PROPERTIES
   TIMEOUT 300
   ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
 
+# scada-io's kernel setting (D-357, D-414): shipped for the integrator by
+# default, applied at boot with SCADA_INSTALL_SYSCTL on; each place checked
+# with the option each way, on copies of the staged tree.
+add_test(NAME install-sysctl-switch
+  COMMAND "${CMAKE_COMMAND}"
+    -DSTAGE=${stage}
+    -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/sysctl-switch
+    -DBINDIR=${SCADA_INSTALL_BINDIR}
+    -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+    -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+    -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
+    "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/sysctl_switch_test.cmake")
+set_tests_properties(install-sysctl-switch PROPERTIES
+  FIXTURES_REQUIRED staged-tree
+  LABELS integration
+  TIMEOUT 300
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+
 # The limits table (#311, D-297) with a test-only entry: the entries it
 # takes, the unit rendered with limits, and the layout check of a tree with
 # it. Phase 2 installs no service with an entry; this is its test.

@@ -169,14 +169,20 @@ runs, and `scada-io.service` with three drop-ins in
 | `runtime.conf` | `RuntimeDirectory=scada-io`, mode 0750, `RuntimeDirectoryPreserve=restart` | `scada-io` records there the configuration it serves, for the step; kept across a restart after a crash |
 | `environment.conf` | `MALLOC_ARENA_MAX=1` | The memory-lock limit was sized so (D-312) |
 
-**How the two timeouts apply.** systemd runs `ExecStopPost=` after the main
-process has ended, whatever ended it: `systemctl stop`, a crash, a kill or
-a failed start. `TimeoutStopSec=` bounds each phase on its own: first the
-main process's stop (SIGTERM, then SIGKILL at 20 s), then the stop step,
-in a second window of 20 s. The step needs at most its own 5 s. A stop
-step that fails or times out leaves the unit failed, and the outputs at
-whatever level the main stop left them; `journalctl -u scada-io` shows
-why.
+**How the two timeouts apply.** `scada-io-safe` runs as the unit's
+`ExecStopPost=` after every stop of `scada-io`: an orderly stop, a crash or
+kill (SIGKILL included), and a failed start. systemd gives it a fresh
+`TimeoutStopSec` window (20 s) once the main process has ended, and sends
+it SIGTERM, then SIGKILL, if it exceeds that window. `scada-io-safe` bounds
+itself at 5 s, well inside it. The main process's own stop has the first
+window of 20 s: SIGTERM, then SIGKILL at its end.
+
+A main process stuck in an uninterruptible kernel wait is not ended by
+SIGKILL either. systemd then goes on to `ExecStopPost=` while that process
+still holds its lines, and `scada-io-safe` meets them with `EBUSY` retries
+within its 5 s (D-359). A stop step that fails or times out leaves the
+unit failed, and the outputs at whatever level the main stop left them;
+`journalctl -u scada-io` shows why.
 
 The unit's limits come from the table in `cmake/ScadaUnitLimits.cmake`:
 `LimitRTPRIO=98` (the top of `realtime.io_priority`), `LimitMEMLOCK=301989888`
@@ -184,26 +190,49 @@ The unit's limits come from the table in `cmake/ScadaUnitLimits.cmake`:
 output, D-411). Its journald limit is its own, `LogRateLimitIntervalSec=30s`
 and `LogRateLimitBurst=150000`: a reopen of every output of the largest
 tree logs up to four fail-safe records for each, 72,000 records in about
-14 s (D-399). Do not lower it: journald would drop fail-safe records,
-and nothing would tell `scada-io`.
+14 s (D-399), and the limit is twice that. Do not lower it: journald would
+drop fail-safe records, and nothing would tell `scada-io`. What the burst
+costs elsewhere:
 
-#### The kernel setting for locked pages
+- **Journal space.** A burst is roughly 20 to 70 MB of journal. Size
+  journald's `SystemMaxUse=` (a persistent journal) or `RuntimeMaxUse=` (a
+  volatile one in `/run`) for it, above all a volatile journal on a small
+  tmpfs, where it would push out older records.
+- **A slow journald.** If journald falls behind, `scada-io`'s logger (not a
+  real-time thread) waits, and the fail-safe journal's queue drops records
+  and counts them (`log_dropped`, D-399); the scan is not held up.
+- **Forwarders.** A syslog daemon or a remote forwarder that reads the
+  journal has rate limits of its own; size them for the same burst, or
+  they drop the records the journal kept.
+
+#### Required: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if
 compaction does not move locked pages: `vm.compact_unevictable_allowed=0`
-(decision D-357). At its start `scada-io` logs the WARNING
-`io-locked-pages-movable` when the setting is not in force. The tree
-carries it as `50-scada-io.conf`. Where it goes is a build option, since it
-applies to the whole device:
+(decision D-357). The setting applies to the whole device, so the tree
+ships it and does not apply it (the product owner's decision of
+2026-12-31): `/usr/share/scada/sysctl.d/50-scada-io.conf`. Enabling it is
+a required step of the install:
+
+```
+sudo install -m 0644 /usr/share/scada/sysctl.d/50-scada-io.conf /etc/sysctl.d/
+sudo sysctl --system
+sysctl vm.compact_unevictable_allowed   # must print 0
+```
+
+Until it is in force `scada-io` logs the WARNING `io-locked-pages-movable`
+at every start, and conformance test 3's bound of 0 minor faults is not
+assured.
+
+An image builder may install it where systemd applies it at every boot
+instead, with the build option `SCADA_INSTALL_SYSCTL`, off by default:
 
 ```
 cmake --preset release -DSCADA_INSTALL_SYSCTL=ON
 ```
 
-With `SCADA_INSTALL_SYSCTL=ON` it is installed in `usr/lib/sysctl.d/`
-(`SCADA_INSTALL_SYSCTLDIR`), where systemd applies it at every boot. Off,
-the default, it is installed in `usr/share/scada/sysctl.d/`, where nothing
-applies it; copy it to `/etc/sysctl.d/` to apply it.
+It is then installed in `usr/lib/sysctl.d/` (`SCADA_INSTALL_SYSCTLDIR`)
+and not under `usr/share/scada/`.
 
 ## 2. Copy it to the test machine
 
