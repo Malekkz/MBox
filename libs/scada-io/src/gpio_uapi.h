@@ -60,7 +60,8 @@ attributes(const gpio_v2_line_config& config) noexcept {
 }
 
 // The union of a line attribute: `flags` for GPIO_V2_LINE_ATTR_ID_FLAGS,
-// `debounce_period_us` for GPIO_V2_LINE_ATTR_ID_DEBOUNCE, as `id` says.
+// `debounce_period_us` for GPIO_V2_LINE_ATTR_ID_DEBOUNCE, `values` for
+// GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES, as `id` says.
 inline std::uint64_t flags_of(
     const gpio_v2_line_attribute& attribute) noexcept {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the uapi's union, chosen by `id`
@@ -71,6 +72,13 @@ inline std::uint32_t debounce_of(
     const gpio_v2_line_attribute& attribute) noexcept {
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the uapi's union, chosen by `id`
     return attribute.debounce_period_us;
+}
+
+// GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES: a bit per line of the request.
+inline std::uint64_t output_values_of(
+    const gpio_v2_line_attribute& attribute) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the uapi's union, chosen by `id`
+    return attribute.values;
 }
 
 inline void set_flags(gpio_v2_line_attribute& attribute,
@@ -85,6 +93,13 @@ inline void set_debounce(gpio_v2_line_attribute& attribute,
     attribute.id = GPIO_V2_LINE_ATTR_ID_DEBOUNCE;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the uapi's union, chosen by `id`
     attribute.debounce_period_us = period_us;
+}
+
+inline void set_output_values(gpio_v2_line_attribute& attribute,
+                              std::uint64_t values) noexcept {
+    attribute.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-union-access): the uapi's union, chosen by `id`
+    attribute.values = values;
 }
 
 }  // namespace scada::io::gpio

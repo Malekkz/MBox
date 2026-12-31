@@ -16,6 +16,7 @@
 #include "scada/driver/identity_run.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/protocol.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "test_protocol.h"
 
@@ -504,6 +505,28 @@ TEST_F(Logged, TheDeviceRecordsOfTheFailureRules) {
                   "DEVICE=d1|POINTS=7|COUNT=1"}));
 }
 
+TEST_F(Logged, ASampleOfAnotherKindNamesItsPointKindAndRawType) {
+    // DI 5.1, 11.3 (D-376): noted once per device, so no COUNT; the point,
+    // the sample's kind and the point's raw type. Without details, the
+    // record names the device only.
+    ASSERT_TRUE(start());
+    EventRecord kind;
+    kind.count = 1;
+    kind.check = 0;
+    kind.reason = static_cast<std::uint8_t>(RawKind::SIGNED);
+    kind.has_details = true;
+    log().add(0, DeviceEvent::SAMPLE_KIND, kind, 0, WALL);
+    kind.has_details = false;
+    log().add(1, DeviceEvent::SAMPLE_KIND, kind, 0, WALL);
+    EXPECT_EQ(lines(),
+              (std::vector<std::string>{
+                  "sample of another kind than the raw type|MESSAGE_ID="
+                  "driver-sample-kind|CHANNEL=line1|DEVICE=d1|POINT=d1.p0|"
+                  "KIND=signed|RAW_TYPE=unsigned",
+                  "sample of another kind than the raw type|MESSAGE_ID="
+                  "driver-sample-kind|CHANNEL=line1|DEVICE=d2"}));
+}
+
 TEST_F(Logged, TheDeviceRecordsOfARefusalOfService) {
     // DI 11.3 (0.19, D-278): entering REFUSING and leaving it.
     ASSERT_TRUE(start());
@@ -692,8 +715,12 @@ void Logged::every_kind_twice() {
     for (std::int64_t now_ns = 0; now_ns < 2; ++now_ns) {
         for (std::size_t device = 0; device < 2; ++device) {
             for (std::size_t kind = 0; kind < DEVICE_EVENTS; ++kind) {
+                // The two kinds noted once per device, with no COUNT
+                // (D-238, D-376), are left out.
                 if (static_cast<DeviceEvent>(kind) !=
-                    DeviceEvent::TEXT_OVER_BOUND) {
+                        DeviceEvent::TEXT_OVER_BOUND &&
+                    static_cast<DeviceEvent>(kind) !=
+                        DeviceEvent::SAMPLE_KIND) {
                     log().add(device, static_cast<DeviceEvent>(kind), one,
                               now_ns, WALL);
                 }
@@ -784,7 +811,7 @@ TEST_F(Logged, TheChannelsBudgetBoundsEveryKindPerPeriod) {
     // none lost.
     constexpr std::size_t ROOM = 64;
     constexpr std::size_t BUDGET = 3;
-    constexpr std::size_t KEYS = 2 * (DEVICE_EVENTS - 1 + EXCEPTION_SLOTS) + 3;
+    constexpr std::size_t KEYS = 2 * (DEVICE_EVENTS - 2 + EXCEPTION_SLOTS) + 3;
     constexpr std::int64_t PERIODS = 30;
     ASSERT_TRUE(start(ROOM, BUDGET));
     every_kind_twice();
@@ -1278,11 +1305,12 @@ TEST_F(Logged, AWaitingSideEffectLossGivesTheLatestRangeAndItsTimes) {
 
 TEST(HeldKindsText, NamesThatDoNotFitAreCountedNeverCut) {
     // D-314: the stop record's message keeps whole names and counts the
-    // rest. With every kind of today, seventeen with D-322's, 377 bytes at
-    // the stop and 379 at a reload: all fit in 384, the room kept for
-    // ", and <n> more" being n's two digits, not the widest count's.
-    constexpr std::size_t AT_STOP = 377;
-    constexpr std::size_t AT_RELOAD = 379;
+    // rest. Seventeen kinds, with D-322's, fit 384 bytes; the eighteenth,
+    // D-376's, does not: with every kind held, the last two names are
+    // counted, 368 bytes at the stop and 370 at a reload, the room kept
+    // for ", and <n> more" being n's two digits.
+    constexpr std::size_t AT_STOP = 368;
+    constexpr std::size_t AT_RELOAD = 370;
     std::vector<std::string_view> names;
     for (std::size_t kind = 0; kind <= DEVICE_EVENTS + CHANNEL_EVENTS; ++kind) {
         names.push_back(held_kind_name(kind));
@@ -1291,18 +1319,17 @@ TEST(HeldKindsText, NamesThatDoNotFitAreCountedNeverCut) {
     const std::string_view all(whole.data(),
                                held_kinds_text("stop", names, whole));
     EXPECT_EQ(all.size(), AT_STOP);
-    EXPECT_EQ(all.find("more"), std::string_view::npos);
     EXPECT_TRUE(
-        all.ends_with("side-effect lost, connection lost, connect "
-                      "failed, connection closed by the driver, "
-                      "serial port opened, exception answered"));
+        all.ends_with("side-effect lost, wrong sample kind, connection "
+                      "lost, connect failed, connection closed by the "
+                      "driver, and 2 more"));
     EXPECT_EQ(held_kinds_text("reload", names, whole), AT_RELOAD);
     constexpr std::size_t SMALL = 100;
     std::array<char, SMALL> small{};
     EXPECT_EQ(
         std::string_view(small.data(), held_kinds_text("stop", names, small)),
         "records held at the stop: identity mismatch, identity matched, "
-        "device restart, and 14 more");
+        "device restart, and 15 more");
 }
 
 TEST(HeldKindsText, TheCountAlwaysFitsWhenTheNamesDoNot) {

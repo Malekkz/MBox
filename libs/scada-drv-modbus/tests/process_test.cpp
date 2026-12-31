@@ -6,6 +6,7 @@
 #include "modbus_fixture.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/connections.h"
+#include "scada/driver/driver.h"
 #include "scada/driver/transport.h"
 
 #include <gtest/gtest.h>
@@ -158,6 +159,19 @@ TEST(Process, ASerialChannelGetsItsPortWithItsFormat) {
                 std::string(word) + ", stop_bits: 2",
             parity));
     }
+}
+
+// The tests' assumption of realtime (DriverSettings::assume_realtime_for_tests,
+// D-410) is no option of this program: a production command line can never
+// arm 13.1's slow-call rule without SCHED_FIFO. A malformed command line.
+TEST(Process, TheTestsRealtimeAssumptionIsRefused) {
+    const std::array<const char*, 4> argv{"scada-drv-modbus", "--store", "s",
+                                          "--assume-realtime"};
+    ::testing::internal::CaptureStderr();
+    const int status = run_process(argv);
+    const std::string err = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(status, driver::EXIT_USAGE);
+    EXPECT_NE(err.find("--assume-realtime"), std::string::npos) << err;
 }
 
 }  // namespace

@@ -227,8 +227,12 @@ enum class DeviceEvent : std::uint8_t {
     // nothing can be closed: its flags may be lost (7.3; DI 0.33, D-322).
     // `lost` holds the last one's space and addresses.
     SIDE_EFFECT_LOST,
+    // A VALUE sample's kind was not its point's raw type, a protocol fault
+    // refused BAD (5.1, D-376): the first time, once per device;
+    // `check` holds the point and `reason` the sample's RawKind.
+    SAMPLE_KIND,
 };
-inline constexpr std::size_t DEVICE_EVENTS = 12;
+inline constexpr std::size_t DEVICE_EVENTS = 13;
 
 // The range of a request whose answer was lost: its address space (the
 // protocol's, `FrameProtocol::space_name`) and first and last address.
@@ -749,6 +753,7 @@ private:
         bool logged_refusing = false;  // a REFUSING event not yet SERVING
         bool absent_noted = false;     // POINT_ABSENT since the connect
         bool text_noted = false;       // TEXT_OVER_BOUND, once (D-238)
+        bool kind_noted = false;       // SAMPLE_KIND, once (D-376)
         // When a READ_NOW last probed it (monotonic), or none (8.14).
         std::optional<std::int64_t> read_probe_ns;
         // Per point, the request a READ_NOW of it sends, found once at the
@@ -790,6 +795,15 @@ private:
     // The sink holds one sample of `outcome` per point of `request`.
     void request_samples(const Request& request, Outcome outcome) noexcept;
     void failed(const Choice& choice, End end) noexcept;
+    // A probe ended `end` at `now`, after its retries. While no unit is
+    // eligible, a gateway's exception empties the run and a time-out adds
+    // to it and may close the connection; otherwise neither (7.3, 7.4;
+    // D-375, R10).
+    void probe_failed(const Choice& choice, DeviceRun& run, End end,
+                      std::int64_t now) noexcept;
+    // A probe was answered while no unit was eligible (D-375): the answer
+    // counts as the connection's valid answer for the reconnect back-off.
+    void probe_proves_connection() noexcept;
     void after_bad_frame(const Request& request, End end) noexcept;
     // A poll request failed after its retries and was counted: it rests for
     // its own back-off when it failed `demote_after` times in a row while
@@ -854,6 +868,10 @@ private:
     // Holds `batch_`'s STRING VALUE samples within the device's decoded-
     // text bound (DI 5.1, D-238).
     SCADA_RT void bound_text(std::uint32_t device) noexcept;
+    // Counts `sample`, a VALUE of another kind than its point's raw type,
+    // and notes SAMPLE_KIND the first time for the device (5.1, D-376).
+    SCADA_RT void sample_kind(std::uint32_t device,
+                              const DeliveredSample& sample) noexcept;
     // DI 5.1: each STRING VALUE sample of the answer just decoded lies in
     // `frame` or in the used part of the text buffer; one outside both is
     // DEVICE_INVALID, BAD with OUT_OF_RANGE. Counts the sink's text faults.

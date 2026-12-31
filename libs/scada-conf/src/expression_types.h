@@ -87,6 +87,9 @@ struct RunTimeContext {
     // a time function (CF-524); an empty name where no task runs it.
     std::string task;
     std::int64_t period_ms = 0;
+    // An alarm's `expr` or `suppress_when`, which no task runs: the window
+    // of a time function is 1 s to 1 d (CF-524; #136 c28.12, D-397).
+    bool alarm = false;
 };
 
 // The type of `tree`, a run-time expression that parsed, or nothing with
@@ -95,9 +98,12 @@ struct RunTimeContext {
 // CF-522 for a STRING tag, CF-523 for a type that does not fit, CF-524 for
 // a time function's window out of range. An error of code 0 is a tag of
 // unknown type: the expression is not checked further, and nothing is
-// reported.
+// reported. A STRING tag is accepted only as the argument of `quality`,
+// `age` or `is_good` (D-395). With `node_types`, the type of every node, by
+// index, once it succeeds.
 [[nodiscard]] std::optional<ValueType> run_time_type(
-    const Expression& tree, const RunTimeContext& context, TypeError& error);
+    const Expression& tree, const RunTimeContext& context, TypeError& error,
+    std::vector<ValueType>* node_types = nullptr);
 
 }  // namespace scada::conf
 

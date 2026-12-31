@@ -25,6 +25,12 @@ RealtimeOutcome try_realtime(int priority) noexcept {
     return RealtimeOutcome{.applied = error == 0, .error = error};
 }
 
+int leave_realtime() noexcept {
+    sched_param param{};
+    param.sched_priority = 0;
+    return pthread_setschedparam(pthread_self(), SCHED_OTHER, &param);
+}
+
 int lock_process_memory() noexcept {
     if (::mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0) {
         return 0;
