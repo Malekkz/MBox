@@ -4,6 +4,8 @@
 # IO_MEMLOCK, NOFILE_FLOOR, IO_LOG_INTERVAL and IO_LOG_BURST are the values
 # of cmake/ScadaUnitLimits.cmake for scada-io's unit; SYSCTL is the build's
 # SCADA_INSTALL_SYSCTL and SYSCTLDIR its SCADA_INSTALL_SYSCTLDIR (D-414);
+# GPIO_GROUP and IIO_GROUP its SCADA_GPIO_GROUP and SCADA_IIO_GROUP (empty:
+# none);
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
 # oneshots; LIBEXECDIR and PRESETDIR are relative to STAGE too.
 
@@ -461,11 +463,60 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service")
 endif()
 # Exactly the three drop-ins, so that no other one changes the stop, its
 # step or the runtime directory unseen; each holds exactly these settings.
+# A device group's drop-in is there exactly when the build names the group
+# (GPIO_GROUP, IIO_GROUP: SCADA_GPIO_GROUP and SCADA_IIO_GROUP), holding that
+# group and nothing else (107-e2b's Q4).
 file(GLOB io_dropins RELATIVE "${STAGE}/${UNITDIR}/scada-io.service.d"
   "${STAGE}/${UNITDIR}/scada-io.service.d/*")
 list(SORT io_dropins)
-if(NOT io_dropins STREQUAL "environment.conf;runtime.conf;stop.conf")
-  message(SEND_ERROR "scada-io.service.d holds ${io_dropins}, not environment.conf, runtime.conf and stop.conf (D-414)")
+set(io_expected_dropins environment.conf)
+if(NOT "${GPIO_GROUP}" STREQUAL "")
+  list(APPEND io_expected_dropins gpio-group.conf)
+endif()
+if(NOT "${IIO_GROUP}" STREQUAL "")
+  list(APPEND io_expected_dropins iio-group.conf)
+endif()
+list(APPEND io_expected_dropins runtime.conf stop.conf)
+if(NOT io_dropins STREQUAL io_expected_dropins)
+  message(SEND_ERROR "scada-io.service.d holds ${io_dropins}, not ${io_expected_dropins} (D-414)")
+endif()
+foreach(kind IN ITEMS gpio iio)
+  string(TOUPPER "${kind}" upper)
+  set(path "${STAGE}/${UNITDIR}/scada-io.service.d/${kind}-group.conf")
+  if(EXISTS "${path}")
+    file(STRINGS "${path}" settings REGEX "^[^#]")
+    if(NOT settings STREQUAL "[Service];SupplementaryGroups=${${upper}_GROUP}")
+      message(SEND_ERROR "scada-io.service.d/${kind}-group.conf is not SupplementaryGroups=${${upper}_GROUP}: ${settings}")
+    endif()
+  endif()
+endforeach()
+# The unit restricts no device today (no PrivateDevices=, DevicePolicy= or
+# ProtectKernelTunables=, 107-e2b's Q4). If it or a drop-in ever restricts
+# them, scada-io must still reach its GPIO and IIO devices: then both
+# DeviceAllow= lines are required.
+set(io_unit_files "${STAGE}/${UNITDIR}/scada-io.service")
+foreach(dropin IN LISTS io_dropins)
+  list(APPEND io_unit_files "${STAGE}/${UNITDIR}/scada-io.service.d/${dropin}")
+endforeach()
+set(io_restricts FALSE)
+set(io_allowed "")
+foreach(path IN LISTS io_unit_files)
+  if(EXISTS "${path}")
+    file(STRINGS "${path}" restricting
+      REGEX "^(PrivateDevices=(yes|true|on|1)|DevicePolicy=(closed|strict))$")
+    if(restricting)
+      set(io_restricts TRUE)
+    endif()
+    file(STRINGS "${path}" allowed REGEX "^DeviceAllow=")
+    list(APPEND io_allowed ${allowed})
+  endif()
+endforeach()
+if(io_restricts)
+  foreach(line IN ITEMS "DeviceAllow=char-gpiochip rw" "DeviceAllow=char-iio rw")
+    if(NOT line IN_LIST io_allowed)
+      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4)")
+    endif()
+  endforeach()
 endif()
 foreach(pair IN ITEMS
     "stop.conf|[Service];TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
