@@ -13,9 +13,16 @@ scada_install_service(scada-io
   WATCHDOG_SEC 10
   ARGUMENTS --store /var/lib/scada/conf)
 
-# The stop and its stop step, the runtime directory the step reads, one
-# malloc arena (D-312, D-354, D-359, D-414).
-foreach(dropin IN ITEMS stop runtime environment)
+# The stop and its stop step (D-354, D-359), generated, as the units are,
+# so that ExecStopPost names the step where this tree installs it; the
+# runtime directory the step reads, and one malloc arena (D-312, D-414).
+set(SCADA_IO_SAFE_EXECUTABLE "/${SCADA_INSTALL_LIBEXECDIR}/scada-io-safe")
+configure_file(
+  "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-io.service.d/stop.conf.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/scada-io.service.d/stop.conf" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scada-io.service.d/stop.conf"
+  DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-io.service.d")
+foreach(dropin IN ITEMS runtime environment)
   install(FILES
     "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-io.service.d/${dropin}.conf"
     DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-io.service.d")

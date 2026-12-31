@@ -1,4 +1,7 @@
-# Installed with scada-io (#107 107-e2; D-354, D-359, D-414). At a stop
+# Generated from deploy/systemd/scada-io.service.d/stop.conf.in, so that
+# ExecStopPost names the stop step where this tree installs it; the data
+# paths are reference 4.4's. Installed with scada-io (#107 107-e2; D-354,
+# D-359, D-414). At a stop
 # scada-io writes the safe values its rows hold, joins its helpers and
 # drains its journal: at most about 18.1 s (D-359 as amended by D-399).
 # 20 s is that bound and the margin D-359 asks for.
@@ -14,4 +17,4 @@
 [Service]
 TimeoutStopSec=20s
 KillMode=mixed
-ExecStopPost=/usr/lib/scada/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io
+ExecStopPost=@SCADA_IO_SAFE_EXECUTABLE@ --store /var/lib/scada/conf --runtime-dir /run/scada-io

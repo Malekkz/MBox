@@ -177,6 +177,14 @@ it SIGTERM, then SIGKILL, if it exceeds that window. `scada-io-safe` bounds
 itself at 5 s, well inside it. The main process's own stop has the first
 window of 20 s: SIGTERM, then SIGKILL at its end.
 
+**Between a crash and the stop step** the outputs hold no promised level.
+When `scada-io` dies, the kernel releases its line requests, and each line
+is at whatever level the controller or the board's pull gives a released
+line (configuration schemas B.4) until `scada-io-safe` requests it and
+writes its `on_shutdown` value, or until `scada-io` starts again. Size the
+board's pulls for that interval: it is the main stop's time plus up to the
+step's 5 s.
+
 A main process stuck in an uninterruptible kernel wait is not ended by
 SIGKILL either. systemd then goes on to `ExecStopPost=` while that process
 still holds its lines, and `scada-io-safe` meets them with `EBUSY` retries
@@ -205,7 +213,7 @@ costs elsewhere:
   journal has rate limits of its own; size them for the same burst, or
   they drop the records the journal kept.
 
-#### Required: the kernel setting for locked pages
+#### Required for a real-time unit: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if
 compaction does not move locked pages: `vm.compact_unevictable_allowed=0`
@@ -220,9 +228,11 @@ sudo sysctl --system
 sysctl vm.compact_unevictable_allowed   # must print 0
 ```
 
-Until it is in force `scada-io` logs the WARNING `io-locked-pages-movable`
-at every start, and conformance test 3's bound of 0 minor faults is not
-assured.
+This step is required on every unit that runs `scada-io`. Until the
+setting is in force `scada-io` logs the WARNING `io-locked-pages-movable`
+at every start, and conformance test 3's bound of 0 minor faults in the
+scan thread holds only with it: without it, compaction may move a locked
+page and the scan takes a fault, late by its cost.
 
 An image builder may install it where systemd applies it at every boot
 instead, with the build option `SCADA_INSTALL_SYSCTL`, off by default:
