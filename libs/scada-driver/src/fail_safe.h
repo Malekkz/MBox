@@ -161,6 +161,15 @@ enum class FailSafeEvent : std::uint8_t {
     LEVEL_UNKNOWN,  // the row's channel went away (GONE, 13.5): the level
                     // its write set is no longer known, so APPLIED went back
                     // to PENDING (the committee's rule 1 on #525; D-351)
+    REOPEN,         // the output's level was set by its channel's reopen, which
+                    // requested it at its safe value, whatever the row's state
+    // (#640, D-399). PENDING went to APPLIED where that value is
+    // the row's write (the committee on #525, D-351); else `from`
+    // and `to` are the row's state, unchanged
+    // A hand-over requested the output's new line at its safe value: a
+    // REPLACE or a new line, by its `at_start` (D-404; the SCADA review of
+    // PR 663). `from` and `to` are the row's state, unchanged.
+    REPLACED,
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -279,6 +288,25 @@ public:
     // waits, FAILED has stopped trying, NONE claims nothing, and a row that
     // ends had its one write answered and its line is released next.
     SCADA_RT void level_unknown(std::uint32_t row, std::int64_t now) noexcept;
+
+    // The channel of `row` was opened again after it went away (a REOPEN
+    // that succeeded, 13.5; the committee on #525, D-351). A FAILED row
+    // starts again as PENDING, its refusals reset and journalled, since the
+    // device may be a new one. Then, when `opened_at_safe` (the open
+    // requested the output at its safe value, opens_at_safe), one REOPEN
+    // record says that the open set the level, whatever the row's state
+    // (#640, D-399). If the row is PENDING and its action is that safe
+    // value, the open was its write: it goes to APPLIED, and nothing is
+    // sent again. Every other row keeps its state: NONE claims nothing, a
+    // `release` is sent at the return, and a row that ends has its one
+    // write still.
+    SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
+                           bool opened_at_safe) noexcept;
+    // Scan thread, at a HANDED take-over: the hand-over requested `row`'s
+    // output, a new line, at its safe value (D-404): one REPLACED record;
+    // the row's state does not change (a new generation's row claims
+    // nothing yet).
+    SCADA_RT void replaced(std::uint32_t row, std::int64_t now) noexcept;
 
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").

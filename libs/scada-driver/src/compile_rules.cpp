@@ -563,7 +563,7 @@ private:
     // BOOL; `kind: double_point` and `enum` give INT64; a string raw type
     // STRING; a floating raw type, an exponent or a scaling that is not of
     // integers FLOAT64; any other integer INT64 (UINT64 for an unsigned
-    // raw type of 64 bits).
+    // raw type of 64 bits that can pass INT64_MAX: not a `mod10k`, D-398).
     [[nodiscard]] tag::TagType derived(NodeId point, const PointRules& rules,
                                        bool in_file = true) const {
         if (in_file && (reader_->text(point, "kind") == "double_point" ||
@@ -587,7 +587,7 @@ private:
             return tag::TagType::FLOAT64;
         }
         return rules.raw_kind == RawKind::UNSIGNED &&
-                       rules.raw_width == RAW_MAX_WIDTH
+                       rules.raw_width == RAW_MAX_WIDTH && !rules.fits_int64
                    ? tag::TagType::UINT64
                    : tag::TagType::INT64;
     }

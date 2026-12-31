@@ -25,7 +25,8 @@ namespace scada::conf {
 // The value type of a Modbus point of `tree` whose raw type is `raw`: its
 // `value_type`, else derived (4.7): `int64` for an enumeration or a double
 // point, `bool` for a `bool` raw type, `string` for `string` and `bytes`,
-// `float64` for another raw type that is not an integer, for
+// `float64` for another raw type that is not an integer or a device time
+// (`epoch`, `datetime`: INT64 ns, A.2; D-398), for
 // `exponent_from`, a `divide_by` above 1 or a `gain` or `offset` that is
 // not an integer, else `uint64` for a `uint64` raw type and `int64`.
 [[nodiscard]] std::string modbus_value_type(const ExpandedTree& tree,

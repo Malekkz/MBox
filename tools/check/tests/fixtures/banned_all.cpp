@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -85,6 +87,16 @@ int jumps() {
     std::longjmp(state, 1);  // expect: scada-banned
 done:
     return 0;
+}
+
+// Reading a stream through std::istreambuf_iterator (D-382); through
+// rdbuf it is allowed.
+std::string whole(std::istream& stream) {
+    std::string text{std::istreambuf_iterator<char>(stream),  // expect: scada-banned
+                     std::istreambuf_iterator<char>()};  // expect: scada-banned
+    std::ostringstream allowed;
+    allowed << stream.rdbuf();
+    return text + std::move(allowed).str();
 }
 
 // A function pointer to a banned function is a use of it.

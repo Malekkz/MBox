@@ -255,6 +255,17 @@ struct DeviceTimeRule {
     bool synced = false;  // `trust: synced`
 };
 
+// An analog input's conditioning after `scale` (DI 5.1 step 4; D-412):
+// the value is clamped to `[min, max]`, then filtered with the first-order
+// time constant `filter_ns`. Set only by a protocol's `configure` (`io`,
+// configuration schemas B.2); a frame protocol's points have none.
+struct AnalogRule {
+    std::int64_t filter_ns = 0;  // 0: no filter
+    bool clamp = false;          // `min` and `max` are set
+    double min = 0.0;
+    double max = 0.0;
+};
+
 // Everything the framework applies to one point's samples.
 struct PointRules {
     tag::TagType tag_type = tag::TagType::INT64;
@@ -268,6 +279,10 @@ struct PointRules {
     // `configure` reads it from the address; the invalid markers and a
     // `raw` safe state are patterns of this width (CS 2.3). 0: not set.
     std::uint8_t raw_width = 0;
+    // An unsigned raw value that never exceeds INT64_MAX whatever its width,
+    // set by the protocol's `configure` (a Modbus `mod10k`, at most
+    // 10^16 - 1): its derived tag type is INT64, not UINT64 (CS 4.7; D-398).
+    bool fits_int64 = false;
     bool has_tag = true;  // `tag: false` writes only the bits
     bool invert = false;  // BOOL points: the device's 1 is `false`
 
@@ -278,6 +293,7 @@ struct PointRules {
     std::vector<InvalidMarker> markers;
     std::optional<ExponentRule> exponent;
     std::optional<ScaleRule> scale;
+    std::optional<AnalogRule> analog;  // after `scale` (D-412)
     std::optional<RawRange> raw_range;
     std::optional<CounterRule> counter;
     std::optional<DoublePointRule> double_point;
@@ -302,13 +318,19 @@ struct PointRules {
 // Checks what the processing relies on: companion slots within
 // `companions`, bit and field numbers within 0 to 63 with lo <= hi, at most
 // MAX_POINT_BITS bits, sorted and unique tables, a positive `divide_by`, an
-// enumeration only on an INT64 tag and without a scale, an integer tag only
+// enumeration only on an INT64 tag and without a scale, a double point only
+// on an INT64 tag (CF-504, D-393), an integer tag only
 // with an integer scaling and no exponent (CF-517), no floating raw type on
 // an INT64 or UINT64 value other than an enumeration or a double point
 // (CF-504, decision D-134), the tag and raw types the compile step pairs
 // (CF-504: a STRING tag on a string raw and only there, a BOOL tag on a bool
-// raw, no counter on a floating raw; #169), a zone table for every local
-// device time. Returns INVALID_ARGUMENT naming the first failure.
+// raw, no counter on a floating raw; #169; without a scale, no UINT64 tag
+// on a signed raw nor INT64 on a 64-bit unsigned raw that is not
+// `fits_int64`, and a device time on an INT64 tag only; D-396), a zone
+// table for every local
+// device time, and an analog rule only on a FLOAT64 tag, with a filter
+// time of at least 0 and a clamp of finite bounds, min <= max (D-412).
+// Returns INVALID_ARGUMENT naming the first failure.
 // Real-time: no allocation, one pass over the rules' lists; process_sample
 // calls it for every sample, so that refused rules give BAD (#169).
 SCADA_RT [[nodiscard]] Status validate_point_rules(

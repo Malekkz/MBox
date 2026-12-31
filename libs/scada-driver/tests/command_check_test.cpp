@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <limits>
@@ -1825,6 +1826,53 @@ WriteList one_step() {
     WriteList list;
     list.size = 1;
     return list;
+}
+
+// The value a target shows at a level is the one whose order sets it
+// (D-411). A single: through its lists high is on, whatever `invert` says;
+// with none, its converted value has `invert` applied (8.4).
+TEST(OrderChoice, TheValueOfASingleAtALevelIsTheOneWhoseOrderSetsIt) {
+    struct Case {
+        std::uint8_t lists;
+        bool invert;
+        bool high;
+        bool shown;
+    };
+    constexpr std::array<Case, 6> CASES{{{1, false, true, true},
+                                         {1, false, false, false},
+                                         {1, true, true, true},
+                                         {0, false, true, true},
+                                         {0, true, true, false},
+                                         {0, true, false, true}}};
+    CompiledPoint point;
+    point.rules.tag_type = tag::TagType::BOOL;
+    CompiledOutput output;
+    output.kind = OutputKind::SINGLE;
+    for (const Case& each : CASES) {
+        point.rules.invert = each.invert;
+        output.on.size = each.lists;
+        output.off.size = each.lists;
+        EXPECT_EQ(
+            value_at_level(point, output, each.high).value_or(int64_value(0)).b,
+            each.shown);
+        EXPECT_TRUE(value_at_level(point, output, each.high).has_value());
+    }
+}
+
+TEST(OrderChoice, TheValueOfADoubleAtALevelIsItsCode) {
+    CompiledPoint point;
+    CompiledOutput output;
+    output.kind = OutputKind::DOUBLE;
+    point.rules.tag_type = tag::TagType::BOOL;
+    EXPECT_FALSE(value_at_level(point, output, true).has_value());
+    point.rules.tag_type = tag::TagType::INT64;
+    const TagValue none = int64_value(0);
+    EXPECT_EQ(value_at_level(point, output, true).value_or(none).i,
+              DOUBLE_CLOSED);
+    EXPECT_EQ(value_at_level(point, output, false).value_or(none).i,
+              DOUBLE_OPEN);
+    output.kind = OutputKind::PULSE;
+    EXPECT_FALSE(value_at_level(point, output, true).has_value());
 }
 
 TEST(OrderChoice, ASetpointSendsItsValueWithTheConvertedRawValue) {

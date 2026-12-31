@@ -178,15 +178,17 @@ struct Planned {
     HalWriteResult last = HalWriteResult::NOT_WRITTEN;
 };
 
-// The writes of `channel`, its skipped outputs logged and counted; every
-// output's at_start set to HOLD for the open.
+// The writes of `channel`, its skipped outputs logged and counted; each
+// output's `at_start` set for the open: HOLD for one to write; NOT_REQUESTED
+// for any other, whose line is not touched, so that an input that a reset
+// left is not made an output (13.4; CS B.4; D-411).
 void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                   StopStepReport& report, StepLog& log) {
     planned.clear();
     std::uint32_t first_point = 0;
     for (CompiledDevice& device : channel.devices) {
         for (CompiledOutput& output : device.outputs) {
-            output.fail_safe.at_start = AtStart::HOLD;
+            output.fail_safe.at_start = AtStart::NOT_REQUESTED;
             if (!device.enabled) {
                 continue;  // its lines are not in the open (D-334)
             }
@@ -206,6 +208,7 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                 log.skipped(output, why);
                 continue;
             }
+            output.fail_safe.at_start = AtStart::HOLD;
             planned.push_back(Planned{
                 .output = &output,
                 .write =
@@ -245,6 +248,9 @@ public:
     ChannelStep(const ChannelStep&) = delete;
     ChannelStep& operator=(const ChannelStep&) = delete;
     ChannelStep& operator=(ChannelStep&&) = delete;
+
+    // Nothing to write: the channel is then not opened (13.4; D-411).
+    [[nodiscard]] bool idle() const noexcept { return planned_.empty(); }
 
     // One try: the open if it is not open yet, then the writes left. True
     // when another try can still help.
@@ -293,7 +299,8 @@ public:
 private:
     HalStatus open() noexcept {
         std::unique_ptr<HalChannelState> state;
-        const HalStatus opened = hal_->open_channel(*channel_, state);
+        const HalStatus opened =
+            hal_->open_channel(*channel_, OpenKind::START, state);
         if (opened == HalStatus::OK && state != nullptr) {
             state_ = std::move(state);
             ++report_->opened;
@@ -376,6 +383,9 @@ void first_tries(const Hal& hal, CompiledConfig& config, const Clock& clock,
         ++report.channels;
         const bool late = clock.monotonic_ns() >= deadline;
         ChannelStep step(hal, channel, report, log);
+        if (step.idle()) {
+            continue;
+        }
         if (late) {
             step.not_begun();
         } else if (step.attempt()) {

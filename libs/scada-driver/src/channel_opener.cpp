@@ -1,9 +1,12 @@
 #include "channel_opener.h"
 
+#include "channel_end.h"
+
 #include "scada/common/log.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/reload.h"
 #include "scada/driver/transport.h"
 
 #include "helper_mailbox.h"
@@ -36,6 +39,8 @@ namespace {
             return "open";
         case OpenStatus::GONE:
             return "gone";
+        case OpenStatus::MOVING:
+            return "moving";
         case OpenStatus::NOT_TRIED:
             break;
     }
@@ -55,13 +60,13 @@ ChannelOpener::ChannelOpener(const Hal& hal,
     mailboxes_.reserve(channels.size());
     entries_.resize(channels.size());
     for (std::size_t index = 0; index < channels.size(); ++index) {
-        slots_.push_back(std::make_unique<ChannelSlot>());
         // A write per point at most (one per line in a call, 13.5), and a
         // sample per point (D-359).
         std::size_t points = 0;
         for (const CompiledDevice& device : channels[index].devices) {
             points += device.points.size();
         }
+        slots_.push_back(std::make_unique<ChannelSlot>(points));
         mailboxes_.push_back(std::make_unique<HelperMailbox>(points, points));
         entries_[index].backoff_ns = std::max<std::int64_t>(
             channels[index].connection.reconnect_min_ns, 1);
@@ -99,14 +104,37 @@ std::int64_t ChannelOpener::poll(std::int64_t now, bool open) noexcept {
     return next;
 }
 
+namespace {
+
+// Whether an open of `channel` at START would request an output at LEVEL,
+// the level this process wrote last (D-355).
+bool opens_at_level(const CompiledChannel& channel) noexcept {
+    return std::ranges::any_of(
+        channel.devices, [](const CompiledDevice& device) {
+            return std::ranges::any_of(
+                device.outputs, [](const CompiledOutput& output) {
+                    return output.fail_safe.at_start == AtStart::LEVEL;
+                });
+        });
+}
+
+}  // namespace
+
 bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     Entry& entry = entries_[index];
     const CompiledChannel& channel = channels_[index];
     std::unique_ptr<HalChannelState> state;
-    const HalStatus status = hal_->open_channel(channel, state);
+    // After a GONE, every try is a reopen until one succeeds: the device
+    // that came back may be a new or a reset one (13.5; D-351). So after an
+    // open at LEVEL that failed: the device may have gone and come back,
+    // and must not be given the level written last.
+    const bool reopen = entry.gone || entry.reopen_due;
+    const HalStatus status = hal_->open_channel(
+        channel, reopen ? OpenKind::REOPEN : OpenKind::START, state);
     bool placed = false;
     if (status == HalStatus::OK && state != nullptr) {
-        placed = place(index, *state);
+        placed =
+            place(index, *state, reopen ? TakeOver::REOPEN : TakeOver::START);
         if (!placed) {
             // Refused by its placement (D-359): the lines are released, and
             // the open counts as FAILED below, retried at the back-off.
@@ -116,6 +144,12 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     }
     if (placed) {
         entry.state = std::move(state);
+        // Only a later GONE makes the next try a reopen again. No test sees
+        // this clear: the opener lives one generation, and none of them
+        // fails an open after a success on the same channel without a
+        // GONE, which reopens anyway. Kept so that a stale flag can never
+        // make a START a REOPEN (D-351).
+        entry.reopen_due = false;
         if (entry.gone) {
             // The device is back (13.5): one limited record.
             entry.gone = false;
@@ -133,6 +167,9 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
         // no line descriptor leaks (the systems review of PR 360).
         hal_->close_channel(channel, *state);
         state.reset();
+    }
+    if (opens_at_level(channel)) {
+        entry.reopen_due = true;
     }
     const std::int64_t max_ns =
         std::max<std::int64_t>(channel.connection.reconnect_max_ns, 1);
@@ -154,6 +191,58 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
     slots_[index]->failed(OpenStatus::FAILED);
     note(index, OpenStatus::FAILED);
     return false;
+}
+
+void ChannelOpener::seed(const OutputAt& place,
+                         const OutputSeed& seed) noexcept {
+    if (place.channel >= channels_.size()) {
+        return;
+    }
+    const CompiledChannel& channel = channels_[place.channel];
+    if (place.device >= channel.devices.size() ||
+        place.output >= channel.devices[place.device].outputs.size()) {
+        return;
+    }
+    std::size_t point =
+        channel.devices[place.device].outputs[place.output].point;
+    for (std::uint32_t device = 0; device < place.device; ++device) {
+        point += channel.devices[device].points.size();
+    }
+    slots_[place.channel]->seed(point, seed);
+}
+
+LineLevel ChannelOpener::found_level(std::size_t index,
+                                     std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return LineLevel::NOT_KNOWN;
+    }
+    std::size_t first = 0;
+    for (const CompiledDevice& device : channels_[index].devices) {
+        if (output < device.outputs.size()) {
+            return slots_[index]->found(first + device.outputs[output].point);
+        }
+        output -= device.outputs.size();
+        first += device.points.size();
+    }
+    return LineLevel::NOT_KNOWN;
+}
+
+std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
+    std::size_t index, std::unique_ptr<HalChannelState> state) noexcept {
+    if (index >= entries_.size() || state == nullptr) {
+        return state;
+    }
+    Entry& entry = entries_[index];
+    if (place(index, *state, TakeOver::HANDED)) {
+        entry.state = std::move(state);
+        note(index, OpenStatus::OPEN);
+        return nullptr;
+    }
+    // Refused by its placement (D-359): its lines are released, and the
+    // open that follows is a reopen's, as after the fallback (D-404).
+    hal_->close_channel(channels_[index], *state);
+    entry.reopen_due = true;
+    return nullptr;
 }
 
 void ChannelOpener::note_limited(std::size_t type, std::size_t channel,
@@ -279,10 +368,38 @@ std::string_view reason_name(PlacementReason reason) noexcept {
     return "unknown";
 }
 
+// BUS of `io-channel-placement` (11.3; DI 0.68, D-407).
+std::string_view bus_name(PlacementBus bus) noexcept {
+    switch (bus) {
+        case PlacementBus::NONE:
+            return "none";
+        case PlacementBus::PLATFORM:
+            return "platform";
+        case PlacementBus::I2C:
+            return "i2c";
+        case PlacementBus::SPI:
+            return "spi";
+        case PlacementBus::USB:
+            return "usb";
+        case PlacementBus::OTHER:
+            return "other";
+        case PlacementBus::UNKNOWN:
+            break;
+    }
+    return "unknown";
+}
+
 }  // namespace
 
-bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
-    const HalPlacement placed = hal_->placement(channels_[index], state);
+bool ChannelOpener::place(std::size_t index, HalChannelState& state,
+                          TakeOver take_over) noexcept {
+    HalPlacement placed = hal_->placement(channels_[index], state);
+    if (entries_[index].moved) {
+        // Moved by 13.1's slow-call rule: on a helper until the process
+        // restarts, whatever the placement answers (D-410). The bound is
+        // still the backend's, which the cap below checks.
+        placed.helper = true;
+    }
     if (placed.call_bound_ns <= 0 || placed.call_bound_ns > MAX_CALL_BOUND_NS) {
         // 13.1: a call bound above the cap fails the open, so that the stop
         // budget stays fixed (D-359).
@@ -296,7 +413,18 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state) noexcept {
             return false;
         }
     }
-    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns);
+    hal_->found_levels(channels_[index], state, slots_[index]->found_to_set());
+    if (take_over == TakeOver::HANDED) {
+        slots_[index]->forget_found_of_seeded();
+    }
+    // 13.1's rule may move a channel not placed on the scan thread
+    // explicitly; never one that serves an output (D-410, D-411).
+    const bool may_move = !entries_[index].moved &&
+                          placed.reason != PlacementReason::SCAN_EXPLICIT;
+    const bool outputs = serves_outputs(channels_[index]);
+    slots_[index]->hand_over(&state, placed.helper, placed.call_bound_ns,
+                             take_over, may_move && !outputs,
+                             may_move && outputs);
     log_placement(index, placed, {});
     return true;
 }
@@ -320,7 +448,8 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                          {{"MESSAGE_ID", "io-channel-placement"},
                           {"CHANNEL", channels_[index].name},
                           {"PLACEMENT", where},
-                          {"WHY", reason_name(placed.reason)},
+                          {"WHY", why(index, placed)},
+                          {"BUS", bus_name(placed.bus)},
                           {"CALL_BOUND_NS", bound_ns},
                           {"REASON", failure}});
         return;
@@ -331,8 +460,14 @@ void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
                      {{"MESSAGE_ID", "io-channel-placement"},
                       {"CHANNEL", channels_[index].name},
                       {"PLACEMENT", where},
-                      {"WHY", reason_name(placed.reason)},
+                      {"WHY", why(index, placed)},
+                      {"BUS", bus_name(placed.bus)},
                       {"CALL_BOUND_NS", bound_ns}});
+}
+
+std::string_view ChannelOpener::why(std::size_t index,
+                                    const HalPlacement& placed) const noexcept {
+    return entries_[index].moved ? "moved" : reason_name(placed.reason);
 }
 
 void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {

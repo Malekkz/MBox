@@ -9,6 +9,7 @@
 #include "scada/conf/expanded_config.h"
 #include "scada/driver/compile.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/connections.h"
 #include "scada/driver/plan.h"
 #include "scada/driver/raw_value.h"
 #include "scada/drv_modbus/binding.h"
@@ -19,9 +20,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <ios>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the addresses, widths and counts are the test data, each beside the rule it checks
@@ -90,6 +97,84 @@ TEST(Configure, EveryChannelTypeRuns) {
         EXPECT_TRUE(runs.config.channels.front().enabled) << keys;
         EXPECT_TRUE(runs.config.channels.front().not_run.empty()) << keys;
     }
+}
+
+// #136 c17.1, D-381: only the standard terminal rates, as the schema lists
+// them; the transport sets no other. A rate within 300 to 4,000,000 that
+// is not one is refused by the compile too, so check mode agrees with
+// validation.
+TEST(Configure, ARtuBaudIsAStandardTerminalRate) {
+    for (const std::string_view baud : {"1800", "4000000", "300"}) {
+        const Compiled runs = compile_ok(one_device(
+            point("p", "table: holding, register: 1"), {},
+            "type: rtu, device: /dev/ttyS0, baud: " + std::string(baud)));
+        ASSERT_FALSE(runs.config.channels.empty()) << baud;
+    }
+    const Compiled refused = compile_modbus(
+        one_device(point("p", "table: holding, register: 1"), {},
+                   "type: rtu, device: /dev/ttyS0, baud: 250000"));
+    EXPECT_FALSE(refused.status.ok());
+    EXPECT_TRUE(
+        has_error(refused, "CF-641",
+                  "baud 250000 is not a standard terminal rate (CS A.1)"))
+        << joined(refused.errors);
+}
+
+// The rates modbus.schema.json lists for `baud`; empty when the file or
+// the list cannot be read.
+std::set<std::uint32_t> schema_baud_rates() {
+    // Read by its size: an istreambuf_iterator gives GCC 13 a false
+    // -Wnull-dereference at -O2 (as in corpus_test.cpp).
+    const std::filesystem::path path =
+        std::filesystem::path(SCADA_CONF_SCHEMAS_DIR) / "modbus.schema.json";
+    std::error_code error;
+    const std::uintmax_t size = std::filesystem::file_size(path, error);
+    std::string text(error ? 0 : static_cast<std::size_t>(size), '\0');
+    std::ifstream file(path, std::ios::binary);
+    file.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (file.gcount() != static_cast<std::streamsize>(text.size())) {
+        return {};
+    }
+    const std::size_t key = text.find("\"baud\":");
+    const std::size_t open = text.find("\"enum\": [", key);
+    const std::size_t close = text.find(']', open);
+    std::set<std::uint32_t> listed;
+    if (key == std::string::npos || open == std::string::npos ||
+        close == std::string::npos) {
+        return listed;
+    }
+    constexpr std::size_t PREFIX = std::string_view("\"enum\": [").size();
+    std::istringstream items(text.substr(open + PREFIX, close - open - PREFIX));
+    for (std::string item; std::getline(items, item, ',');) {
+        listed.insert(static_cast<std::uint32_t>(std::stoul(item)));
+    }
+    return listed;
+}
+
+// Whether `listed` holds exactly the rates in CS A.1's range of `baud`,
+// 300 to 4,000,000, that the transport sets.
+::testing::AssertionResult the_transports_rates(
+    const std::set<std::uint32_t>& listed) {
+    constexpr std::uint32_t LOWEST = 300;
+    constexpr std::uint32_t HIGHEST = 4'000'000;
+    for (std::uint32_t baud = LOWEST; baud <= HIGHEST; ++baud) {
+        if (driver::is_standard_baud(baud) != listed.contains(baud)) {
+            return ::testing::AssertionFailure()
+                   << baud
+                   << (listed.contains(baud) ? " is listed but not set"
+                                             : " is set but not listed");
+        }
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The rates of modbus.schema.json's `baud` are exactly those the transport
+// sets (`is_standard_baud`), on the architecture the test runs on: a C
+// library without one of them fails here, not at a site (D-381).
+TEST(Configure, TheSchemasBaudRatesAreTheTransports) {
+    const std::set<std::uint32_t> listed = schema_baud_rates();
+    ASSERT_EQ(listed.size(), 24U);
+    EXPECT_TRUE(the_transports_rates(listed));
 }
 
 TEST(Configure, ARtuChannelDefaultsTo19200EvenParity) {
@@ -658,6 +743,99 @@ TEST(Configure, ADisabledDeviceHasNoCW609) {
         "        enabled: false\n"
         "        read: { ranges: [ { kind: side_effect, table: holding, "
         "first: 0, last: 1 } ] }\n"))));
+}
+
+// --- CW-641: a device whose keep-alive cannot be served ----------------
+
+bool has_no_keepalive_warning(const std::vector<std::string>& warnings) {
+    return std::ranges::any_of(warnings, [](const std::string& warning) {
+        return warning.find("CW-641") != std::string::npos;
+    });
+}
+
+// One point p at register 1 that takes its quality from s at register 300,
+// so the two are one cluster in two requests: a chain with no part that can
+// be read alone (D-135 K1, E1).
+std::string chained_points() {
+    return point("s", "table: holding, register: 300") +
+           "        - { name: p, address: { table: holding, register: 1 }, "
+           "quality_from: [ { point: s, map: { 0: good, default: bad } } ] "
+           "}\n";
+}
+
+TEST(Configure, ADeviceThatReadsOnlySideEffectsWithKeepaliveIsCW641) {
+    // #136 D-8, D-383: given at stage 7 by the framework, at the device,
+    // naming it; a device no request can probe gets CW-609 as well.
+    const std::vector<std::string> warnings = warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"));
+    ASSERT_EQ(warnings.size(), 2U) << joined(warnings);
+    EXPECT_TRUE(std::ranges::find(
+                    warnings,
+                    "drivers/modbus/c1.yaml:6:9: warning CW-641: device d1: "
+                    "keepalive cannot be served: every request reads a "
+                    "side_effect or exclusive range or is part of a chain "
+                    "that cannot be read alone; no keep-alive is sent") !=
+                warnings.end())
+        << joined(warnings);
+    EXPECT_TRUE(has_no_probe_warning(warnings));
+}
+
+TEST(Configure, AChainWithNoPartReadAloneWithKeepaliveIsCW641) {
+    // No side effect, so a whole poll cycle probes it (no CW-609), but no
+    // request keeps it alive.
+    const Compiled compiled =
+        compile_ok(one_device(chained_points(), "        keepalive: 10s\n"));
+    ASSERT_NE(first_device(compiled), nullptr);
+    EXPECT_FALSE(first_device(compiled)->plan.keepalive.has_value());
+    const std::vector<std::string> warnings =
+        warnings_of(one_device(chained_points(), "        keepalive: 10s\n"));
+    EXPECT_TRUE(has_no_keepalive_warning(warnings)) << joined(warnings);
+    EXPECT_FALSE(has_no_probe_warning(warnings)) << joined(warnings);
+}
+
+TEST(Configure, AKeepaliveThatCanBeServedHasNoCW641) {
+    // A point outside the ranges and every chain is the keep-alive.
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1") +
+            point("q", "table: holding, register: 20"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"))));
+    // A chain beside a point of its own: that point is the keep-alive.
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        chained_points() + point("q", "table: holding, register: 150"),
+        "        keepalive: 10s\n"))));
+}
+
+TEST(Configure, KeepaliveOffOrADisabledDeviceHasNoCW641) {
+    const std::string side_effect =
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n";
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(
+        one_device(point("p", "table: holding, register: 1"), side_effect))));
+    EXPECT_FALSE(has_no_keepalive_warning(
+        warnings_of(one_device(point("p", "table: holding, register: 1"),
+                               "        keepalive: off\n" + side_effect))));
+    EXPECT_FALSE(has_no_keepalive_warning(warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        enabled: false\n        keepalive: 10s\n" + side_effect))));
+}
+
+TEST(Configure, AnIdentityDeviceWithNoKeepAliveRequestIsCW641) {
+    // Its identity request keeps it alive only while it identifies; once
+    // RUNNING no request does (6.5).
+    const std::vector<std::string> warnings = warnings_of(one_device(
+        point("p", "table: holding, register: 1"),
+        "        keepalive: 10s\n"
+        "        read: { ranges: [ { kind: side_effect, table: holding, "
+        "first: 0, last: 1 } ] }\n"
+        "        identify: [ { address: { table: holding, register: 50 }, "
+        "equals: 7 } ]\n"));
+    EXPECT_TRUE(has_no_keepalive_warning(warnings)) << joined(warnings);
+    EXPECT_FALSE(has_no_probe_warning(warnings)) << joined(warnings);
 }
 
 }  // namespace

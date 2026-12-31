@@ -33,7 +33,9 @@ channel types unit ids are 1 to 247 (CS A.1, 0.24): `configure` refuses any
 other, and none is sent in RTU framing. An `rtu_over_tcp` channel runs
 over a TCP connection to its `host` and `port` (slice r-3b). An `rtu`
 channel runs on the serial port `device` with its `baud`, `parity` and
-`stop_bits` (slice r-3c; `SerialTransport`, DI 7.2). A port the driver's
+`stop_bits` (slice r-3c; `SerialTransport`, DI 7.2). `configure` refuses a
+`baud` that is not a standard terminal rate (CF-641, D-381), as validation
+does. A port the driver's
 user may not open is logged as `driver-connection-refused` with the reason
 `no access (install option SCADA_SERIAL_GROUP)` (docs/install.md).
 

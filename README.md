@@ -38,6 +38,7 @@ liveness (`scada-tagd`), and the simulator writer (`scada-sim`).
 | `scripts/run-ctest-test.sh` | Runs one CTest test directly, without its time limit, for the 10-minute runs (decision D-57). |
 | `scripts/measure-arenas.sh` | Measures a 5-channel driver's malloc arenas, VmPeak and VmHWM at a generation change, with the default arenas and with `MALLOC_ARENA_MAX=1` (decision D-263). |
 | `scripts/probe-gpio-sim.sh` | Says, read only, whether this machine's kernel has the gpio-sim module, configfs and the GPIO bus, for the gpio-sim test; the pipeline runs it in each architecture's `unit` share (#107, decision D-345). |
+| `scripts/probe-iio-dummy.sh` | Says, read only, whether this machine's kernel has the IIO dummy driver (`iio_dummy`) and the IIO modules and configfs support it needs, and how the kernel was configured for them, for a process test of the `iio` backend; the pipeline runs it in each architecture's `unit` share. It loads nothing: loading the driver is the owner's decision (#107). |
 | `docs/reports/` | Phase reports: the figures a phase is accepted on. |
 
 ## Building
@@ -197,7 +198,10 @@ The full pipeline still runs on `main` after every merge. A draft pull
 request has scope `check` (D-368): the lint runs as under `full`, nothing is
 built, and the required checks pass with "check only: not built"; marking
 it ready runs the pipeline in full. A draft that changes only `docs/` is
-`docs`.
+`docs`. Whether a pull request is a draft is read when `events` runs, not
+taken from the event, so a push and "ready for review" in the same second
+build in full; if it cannot be read, the pull request counts as ready
+(D-368, part C2).
 
 The jobs that compile put the compiler cache sccache in front of the
 compilers (`.github/actions/setup-build-machine`, D-368): a release binary
@@ -220,10 +224,11 @@ the owner's setting in the repository (decision D-295). The share jobs
 are not: their aggregate fails when any of them does not pass.
 
 `build and test (A)`, `release build and test (A)`, `perf`, `check`, `sanitizers` and `clang build` run whatever their parts did, so that a failed,
-cancelled or skipped part fails them, except when `events` itself was
-cancelled. That happens only when the whole run was cancelled, for example
-an edit's run that the next edit replaced (#354, D-273). They are then
-skipped. Each architecture's `build and test` and `release build and test` has share jobs of its own,
+cancelled or skipped part fails them, except when the whole run was
+cancelled: an edit's run that the next edit replaced (#354, D-273), a
+pull request's run that a push replaced, or a draft's run that
+`ready_for_review` replaced. They are then skipped, not failed (D-368
+part C), and the run that replaced it gives the commit its checks. Each architecture's `build and test` and `release build and test` has share jobs of its own,
 so that a failure on one architecture does not fail the other's check (D-302). A skipped aggregate shows the name's
 template, never the name itself, so it never takes the place of the real
 check of the same commit. GitHub's own view counts a skipped required check as passed,

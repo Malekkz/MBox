@@ -283,6 +283,35 @@ TEST(SchemaExamples, AnIoChannel) {
               Lines{});
 }
 
+// A `gpio` chip label or line name never reaches the `io` configure with a
+// NUL or another control character, so CF-669 counts only printable bytes
+// (D-387, the systems review of PR 618): the parser refuses a NUL, escaped
+// or raw, and stage 3's text type every other control character.
+TEST(SchemaExamples, AGpioNameWithAControlCharacterIsRefused) {
+    const auto check_io = [](std::string_view chip, std::string_view line) {
+        return check(
+            IO_CHANNEL,
+            "channel: { name: c1, backend: gpio, chip: " + std::string(chip) +
+                " }\ndevices:\n  - name: d1\n    points:\n"
+                "      - { name: p, address: { line: " +
+                std::string(line) + ", direction: input } }\n");
+    };
+    EXPECT_EQ(check_io("board", "lamp"), Lines{});
+    // The parser refuses a NUL anywhere, escaped or raw (CF-114, CS 1.1).
+    EXPECT_EQ(check_io("\"bo\\0ard\"", "lamp"), Lines{"parse error"});
+    EXPECT_EQ(check_io("board", "\"la\\0mp\""), Lines{"parse error"});
+    EXPECT_EQ(check_io(std::string("bo\0ard", 6), "lamp"),
+              Lines{"parse error"});
+    EXPECT_EQ(check_io("\"bo\\tard\"", "lamp"),
+              Lines{"1:43 CF-203: channel.chip must be text without control "
+                    "characters"});
+    // `line` is an offset or a name: a name with a control character is
+    // neither, and is refused under the first of the two.
+    EXPECT_EQ(check_io("board", "\"la\\x01mp\""),
+              Lines{"5:37 CF-203: devices[0].points[0].address.line must be "
+                    "an integer"});
+}
+
 TEST(SchemaExamples, TheTagsOfSection51) {
     EXPECT_EQ(check("tags.schema.json",
                     "tags:\n"

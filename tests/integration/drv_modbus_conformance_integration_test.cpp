@@ -1529,7 +1529,7 @@ void ModbusConformance::broken_side_effect_answer_is_lost() {
         << driver_err();
 }
 
-// Test 14, DI 0.57 (D-386): a gateway's 0x0B (target failed to respond)
+// Test 14, DI 0.xx (D-386): a gateway's 0x0B (target failed to respond)
 // to the side-effect read is logged once as lost: the unit may have read
 // and cleared its flags. The connection is kept (R-19), and d3.q, read by
 // another request, stays GOOD.

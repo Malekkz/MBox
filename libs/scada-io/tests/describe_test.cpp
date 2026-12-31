@@ -3,7 +3,9 @@
 // tree that gives it and one that does not.
 
 #include "io_fixture.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/driver/compiled.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
 #include "scada/io/io_hal.h"
@@ -11,9 +13,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 
 namespace scada::io {
 namespace {
@@ -235,6 +241,179 @@ TEST(IoDescribe, AChipLabelThatLooksLikeANumberIsALabel) {
     }
 }
 
+// The kernel's GPIO name field holds 31 bytes and the NUL (D-345): a chip
+// label of 32 bytes or more is CF-669 at validation (B.1; D-387), counted
+// in bytes, so 16 two-byte characters are refused as 32 ASCII ones are.
+TEST(IoDescribe, AChipLabelTooLongForTheKernelGivesCf669) {
+    const std::string fits(GPIO_NAME_BYTES - 1, 'g');
+    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: gpio, chip: " + fits))
+                    .status.ok());
+    std::string wide;
+    for (std::size_t each = 0; each < GPIO_NAME_BYTES / 2; ++each) {
+        wide += "\u00e9";  // é: two bytes in UTF-8
+    }
+    for (const std::string& chip :
+         {std::string(GPIO_NAME_BYTES, 'g'), std::string(64, 'g'), wide}) {
+        SCOPED_TRACE(chip);
+        const IoCompiled compiled =
+            compile_io(lamp_tree("safe", "backend: gpio, chip: " + chip));
+        EXPECT_FALSE(compiled.status.ok());
+        EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+            << compiled.errors;
+        EXPECT_NE(compiled.errors.find("channel c1: chip \"" + chip +
+                                       "\" is longer than 31 bytes"),
+                  std::string::npos)
+            << compiled.errors;
+    }
+}
+
+// CF-669 echoes the name as other codes echo a value from the file: quoted,
+// and cut after conf::MAX_QUOTED_BYTES (the systems review of PR 618).
+TEST(IoDescribe, ACf669NameIsQuotedAndCut) {
+    const IoCompiled cut = compile_io(
+        lamp_tree("safe", "backend: gpio, chip: " + std::string(1000, 'g')));
+    EXPECT_NE(cut.errors.find("channel c1: chip \"" +
+                              std::string(conf::MAX_QUOTED_BYTES, 'g') +
+                              "\"... is longer than 31 bytes"),
+              std::string::npos)
+        << cut.errors;
+}
+
+// The same for a line given by name (B.2; D-387); a line given by its
+// offset is a number and has no such limit.
+TEST(IoDescribe, ALineNameTooLongForTheKernelGivesCf669) {
+    const auto tree = [](const std::string& line) {
+        return io_tree("backend: gpio, chip: board-gpio",
+                       "          - { name: button, address: { line: " + line +
+                           ", direction: input } }\n");
+    };
+    EXPECT_TRUE(
+        compile_io(tree(std::string(GPIO_NAME_BYTES - 1, 'l'))).status.ok());
+    EXPECT_TRUE(compile_io(tree("1023")).status.ok());
+    const std::string long_name(GPIO_NAME_BYTES, 'l');
+    const IoCompiled compiled = compile_io(tree(long_name));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("CF-669"), std::string::npos)
+        << compiled.errors;
+    EXPECT_NE(compiled.errors.find("channel c1: line \"" + long_name +
+                                   "\" is longer than 31 bytes"),
+              std::string::npos)
+        << compiled.errors;
+}
+
+// The channels of the analog tests: both kinds that take `channel`.
+constexpr std::array<const char*, 2> ANALOG_CHANNELS = {
+    SIM, "backend: iio, device: adc0"};
+
+// Analog point `v` on `channel`, with `keys` added to its address.
+IoCompiled compile_analog(const char* channel, const std::string& keys) {
+    return compile_io(io_tree(
+        channel, "          - { name: v, address: { channel: in_voltage0" +
+                     keys + " } }\n"));
+}
+
+// Refused with `code` and `text` in its errors, and without `absent`.
+::testing::AssertionResult refused_with(const IoCompiled& compiled,
+                                        std::string_view code,
+                                        std::string_view text,
+                                        std::string_view absent = "CF-000") {
+    if (compiled.status.ok()) {
+        return ::testing::AssertionFailure() << "accepted";
+    }
+    const bool has = compiled.errors.find(code) != std::string::npos &&
+                     compiled.errors.find(text) != std::string::npos;
+    if (!has || compiled.errors.find(absent) != std::string::npos) {
+        return ::testing::AssertionFailure() << compiled.errors;
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The analog rule `v` compiled to, if any.
+std::optional<driver::AnalogRule> analog_of(const IoCompiled& compiled) {
+    if (!compiled.status.ok() || compiled.config.channels.empty() ||
+        compiled.config.channels[0].devices.empty() ||
+        compiled.config.channels[0].devices[0].points.empty()) {
+        return std::nullopt;
+    }
+    return compiled.config.channels[0].devices[0].points[0].rules.analog;
+}
+
+// `filter` and `clamp` of an analog input are accepted on both channel
+// kinds that take `channel`, and compiled to the framework's analog rule,
+// which clamps the scaled value and then filters it (B.2; DI 5.1, D-412).
+// CF-670 (D-405) is withdrawn.
+// One address's keys and the analog rule they compile to.
+struct AnalogCase {
+    const char* keys;
+    std::int64_t filter_ns;
+    bool clamp;
+    double min;
+    double max;
+};
+
+// `v` on `channel` with `each.keys` compiles, with no CF-670, to the rule
+// `each` gives.
+::testing::AssertionResult compiles_to(const char* channel,
+                                       const AnalogCase& each) {
+    const IoCompiled compiled = compile_analog(channel, each.keys);
+    if (!compiled.status.ok() ||
+        compiled.errors.find("CF-670") != std::string::npos) {
+        return ::testing::AssertionFailure() << compiled.errors;
+    }
+    const std::optional<driver::AnalogRule> rule = analog_of(compiled);
+    if (!rule.has_value()) {
+        return ::testing::AssertionFailure() << "no analog rule";
+    }
+    if (rule->filter_ns != each.filter_ns || rule->clamp != each.clamp ||
+        rule->min != each.min || rule->max != each.max) {
+        return ::testing::AssertionFailure()
+               << "filter_ns " << rule->filter_ns << " clamp " << rule->clamp
+               << " [" << rule->min << ", " << rule->max << "]";
+    }
+    return ::testing::AssertionSuccess();
+}
+
+TEST(IoDescribe, AFilterAndAClampCompileToTheAnalogRule) {
+    constexpr std::int64_t NS_PER_MS = 1'000'000;
+    const std::array<AnalogCase, 5> cases = {{
+        {", filter: 1ms", NS_PER_MS, false, 0, 0},
+        {", filter: 60s", 60'000 * NS_PER_MS, false, 0, 0},
+        {", clamp: [0, 5]", 0, true, 0, 5},
+        {", clamp: [-1, -1]", 0, true, -1, -1},
+        {", filter: 1s, clamp: [0, 5]", 1'000 * NS_PER_MS, true, 0, 5},
+    }};
+    for (const char* channel : ANALOG_CHANNELS) {
+        for (const AnalogCase& each : cases) {
+            EXPECT_TRUE(compiles_to(channel, each)) << channel << each.keys;
+        }
+    }
+}
+
+// Neither key, or `filter: 0ms`, the default: no analog rule, so the point
+// is processed as before.
+TEST(IoDescribe, AFilterOfZeroIsNoAnalogRule) {
+    for (const char* channel : ANALOG_CHANNELS) {
+        SCOPED_TRACE(channel);
+        for (const char* keys : {"", ", filter: 0ms"}) {
+            const IoCompiled compiled = compile_analog(channel, keys);
+            ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
+            EXPECT_FALSE(analog_of(compiled).has_value()) << keys;
+        }
+    }
+}
+
+// A bad `filter` or `clamp` is CF-641 (B.2), and no other code.
+TEST(IoDescribe, ABadFilterOrClampIsCf641Alone) {
+    for (const char* channel : ANALOG_CHANNELS) {
+        for (const char* bad : {", filter: 61s", ", clamp: [5, 0]",
+                                ", clamp: [0]", ", clamp: x"}) {
+            EXPECT_TRUE(refused_with(compile_analog(channel, bad), "CF-641", "",
+                                     "CF-670"))
+                << channel << bad;
+        }
+    }
+}
+
 // CF-662 (B.2): two points on one line of a channel.
 TEST(IoDescribe, TwoPointsOnOneLineGiveCf662) {
     const IoCompiled compiled = compile_io(io_tree(
@@ -295,9 +474,58 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
     EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
-// A gpio or iio channel is compiled and not run until its backend is
-// built (DI 11.3).
-TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
+// An output on a `gpio` channel (D-305, amended): the run-time compile
+// accepts it and marks the channel not run, so a tree active before an
+// upgrade still starts; the check mode's compile refuses it, once, at its
+// target line (CF-671), so such a tree is not committed. A simulator
+// output is accepted by both.
+TEST(IoDescribe, AGpioOutputIsCf671InTheCheckAndNotRunAtRunTime) {
+    const std::string tree = lamp_tree("safe", "backend: gpio, chip: board");
+    const IoCompiled run = compile_io(tree);
+    ASSERT_TRUE(run.status.ok()) << run.errors;
+    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
+    EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
+    const IoCompiled checked = compile_io(tree, std::nullopt, true);
+    EXPECT_FALSE(checked.status.ok());
+    const std::size_t first = checked.errors.find("CF-671");
+    ASSERT_NE(first, std::string::npos) << checked.errors;
+    EXPECT_EQ(checked.errors.find("CF-671", first + 1), std::string::npos)
+        << checked.errors;
+    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: a gpio "
+                                  "channel serves no outputs yet"),
+              std::string::npos)
+        << checked.errors;
+    EXPECT_TRUE(compile_io(lamp_tree(), std::nullopt, true).status.ok());
+}
+
+// The same for an output on a simulator channel with `scan: helper`, which
+// this build does not serve either (D-355): not run at run time, CF-671 in
+// the check, with that reason.
+TEST(IoDescribe, AHelperChannelOutputIsCf671InTheCheckAndNotRunAtRunTime) {
+    const std::string tree =
+        lamp_tree("safe", "backend: simulator, scan: helper");
+    const IoCompiled run = compile_io(tree);
+    ASSERT_TRUE(run.status.ok()) << run.errors;
+    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
+    EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
+    const IoCompiled checked = compile_io(tree, std::nullopt, true);
+    EXPECT_FALSE(checked.status.ok());
+    EXPECT_NE(checked.errors.find("CF-671"), std::string::npos)
+        << checked.errors;
+    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: outputs on "
+                                  "a helper channel are not served by this "
+                                  "build (D-355)"),
+              std::string::npos)
+        << checked.errors;
+    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: simulator, scan: auto"),
+                           std::nullopt, true)
+                    .status.ok());
+}
+
+// A gpio channel with an output is compiled and not run until the gpio
+// outputs come (DI 11.3); an iio channel is compiled and run (107-h1,
+// D-403).
+TEST(IoDescribe, GpioAndIioChannelsAreCompiled) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
     ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
@@ -309,6 +537,7 @@ TEST(IoDescribe, GpioAndIioChannelsAreCompiledAndNotRun) {
         "backend: iio, device: adc0",
         "          - { name: v, address: { channel: in_voltage0 } }\n"));
     ASSERT_TRUE(iio.status.ok()) << iio.errors;
+    EXPECT_TRUE(iio.config.channels.at(0).not_run.empty());
     const PointBinding* voltage = point_binding(device_of(iio).points.at(0));
     ASSERT_NE(voltage, nullptr);
     EXPECT_FALSE(voltage->digital);
@@ -486,19 +715,90 @@ TEST(IoDescribe, AProfileOnAnOutputGivesCf665) {
         << compiled.errors;
 }
 
-// CF-646 (#136 c69, D-363) is for an explicit write encoding of a frame
-// protocol: io has none, and its HAL's lists (one write of the line) are
-// its own, so an io output whose target has `invert: true` compiles.
-TEST(IoDescribe, AnInvertedOutputLineIsNoEncoding) {
-    const IoCompiled compiled = compile_io(io_tree(
+// `invert: true` on a scada-io line is refused, output or input (CF-672,
+// #664, D-363 amended): a line's inversion is `active_low`, which the
+// kernel applies to writes, `at_start` and the stop step too. A frame
+// protocol keeps its `invert` (EncodeWrite.APlainInvertedPulseIsNoEncoding).
+TEST(IoDescribe, AnInvertedLineIsCf672) {
+    const IoCompiled output = compile_io(io_tree(
         SIM,
         "          - { name: lamp, access: rw, storage: volatile, invert: "
         "true, address: { line: 5, direction: output, at_start: safe } }\n",
         "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
         "target: d1.lamp, no_feedback: true }\n"));
-    EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
-    EXPECT_EQ(compiled.errors.find("CF-646"), std::string::npos)
-        << compiled.errors;
+    EXPECT_FALSE(output.status.ok());
+    EXPECT_NE(output.errors.find("CF-672"), std::string::npos) << output.errors;
+    EXPECT_NE(output.errors.find("lamp: invert is not used on scada-io "
+                                 "lines; use active_low"),
+              std::string::npos)
+        << output.errors;
+    const IoCompiled input = compile_io(
+        io_tree(SIM,
+                "          - { name: button, invert: true, address: { line: 3, "
+                "direction: input } }\n"));
+    EXPECT_FALSE(input.status.ok());
+    EXPECT_NE(input.errors.find("CF-672"), std::string::npos) << input.errors;
+    EXPECT_NE(input.errors.find("button: invert is not used"),
+              std::string::npos)
+        << input.errors;
+}
+
+// A bit's `invert` (CS 5.4) is the same second inversion on the bit's tag,
+// so it is CF-672 too, at the bit's key (the C++ review of PR 665). A bit
+// given by its name alone, or with `invert: false`, is accepted. Whether
+// `bits` belong on a scada-io point at all is another question.
+TEST(IoDescribe, AnInvertedBitIsCf672) {
+    const IoCompiled inverted = compile_io(
+        io_tree(SIM,
+                "          - { name: button, bits: { 0: { name: b0, invert: "
+                "true }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_FALSE(inverted.status.ok());
+    EXPECT_NE(inverted.errors.find("CF-672"), std::string::npos)
+        << inverted.errors;
+    EXPECT_NE(inverted.errors.find("b0: invert is not used on scada-io lines"),
+              std::string::npos)
+        << inverted.errors;
+    const IoCompiled plain = compile_io(io_tree(
+        SIM,
+        "          - { name: button, bits: { 0: { name: b0, invert: "
+        "false }, 1: b1 }, address: { line: 3, direction: input } }\n"));
+    EXPECT_EQ(plain.errors.find("CF-672"), std::string::npos) << plain.errors;
+}
+
+// And on an analog point, simulator or iio: the rule is every io point's.
+TEST(IoDescribe, AnInvertedAnalogPointIsCf672) {
+    for (const char* channel : {SIM, "backend: iio, device: adc0"}) {
+        const IoCompiled compiled = compile_io(
+            io_tree(channel,
+                    "          - { name: level, invert: true, address: { "
+                    "channel: in_voltage0 } }\n"));
+        EXPECT_FALSE(compiled.status.ok()) << channel;
+        EXPECT_NE(compiled.errors.find("level: invert is not used"),
+                  std::string::npos)
+            << channel << "\n"
+            << compiled.errors;
+    }
+}
+
+// `active_low` is the line's inversion, and `invert: false` changes nothing:
+// both are accepted (#664).
+TEST(IoDescribe, ActiveLowAndInvertFalseAreAccepted) {
+    const IoCompiled active_low = compile_io(io_tree(
+        SIM,
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 5, direction: output, at_start: safe, active_low: true } }\n"
+        "          - { name: button, address: { line: 3, direction: input, "
+        "active_low: true } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    EXPECT_TRUE(active_low.status.ok()) << active_low.errors;
+    const IoCompiled not_inverted = compile_io(io_tree(
+        SIM,
+        "          - { name: button, invert: false, address: { line: 3, "
+        "direction: input } }\n"));
+    EXPECT_TRUE(not_inverted.status.ok()) << not_inverted.errors;
+    EXPECT_EQ(not_inverted.errors.find("CF-672"), std::string::npos)
+        << not_inverted.errors;
 }
 
 // Every profile B.3 allows is accepted, its keys compiled.

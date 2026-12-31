@@ -503,6 +503,19 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
         device.plan.requests.shrink_to_fit();
         // D-366: once demoted, nothing but a connect or a restart would
         // poll it again. A HAL plans no requests (13.5).
+        // D-383 (6.5, E1 of D-135): no request can keep it alive.
+        if (binding.frame_protocol() != nullptr && device.enabled &&
+            device.keepalive_ns > 0 && !device.plan.keepalive.has_value()) {
+            conf::Diagnostic warning = each.place;
+            warning.severity = conf::Severity::WARNING;
+            warning.code = FRAMEWORK_WARNING_NO_KEEPALIVE;
+            warning.message =
+                "device " + device.name +
+                ": keepalive cannot be served: every request reads a "
+                "side_effect or exclusive range or is part of a chain that "
+                "cannot be read alone; no keep-alive is sent";
+            errors.add(std::move(warning));
+        }
         if (binding.frame_protocol() != nullptr && device.enabled &&
             !probeable(device.plan)) {
             conf::Diagnostic warning = std::move(each.place);
@@ -851,9 +864,18 @@ std::string stop_budget_refusal(const CompiledChannel& channel,
         named_parts += named_parts.empty() ? "" : "; ";
         named_parts += "longest single write: " + single;
     }
-    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
-           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
-           named_parts + ")";
+    std::string message = "channel " + channel.name + ": stop budget " +
+                          ms_of(budget_ns) + " ms exceeds " +
+                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" + named_parts +
+                          ")";
+    if (channel.transport == TransportKind::RTU_OVER_TCP) {
+        // Why a step counts its time-out twice here (7.1; D-372), so that
+        // the user knows which keys to lower.
+        message +=
+            "; on rtu_over_tcp the rest of a forwarded answer has the "
+            "time-out again";
+    }
+    return message;
 }
 
 }  // namespace detail

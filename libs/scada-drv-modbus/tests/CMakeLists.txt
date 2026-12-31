@@ -29,7 +29,40 @@ target_include_directories(scada-drv-modbus-unit-test PRIVATE
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")
 target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
+  "SCADA_CONF_SCHEMAS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/schemas\"")
+target_compile_definitions(scada-drv-modbus-unit-test PRIVATE
   "SCADA_DRIVER_VECTORS=\"${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/golden/driver-vectors.txt\"")
+
+# Stage 5 of scada-conf against the framework's compile on the value type
+# of an enumeration and a double point: refused by both or by neither
+# (c21.2, D-393).
+scada_add_test(scada-drv-modbus-code-parity-test KIND unit
+  SOURCES code_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-code-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
+# The tag set of scada-conf against the framework's compile: every raw
+# type's derived tag type is the same in both (c21.9 P4, D-398).
+scada_add_test(scada-drv-modbus-tag-type-parity-test KIND unit
+  SOURCES tag_type_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+
+# Stage 5 of scada-conf against the framework's compile on the value type
+# of every raw type: refused by both or by neither (c21.9, D-396).
+scada_add_test(scada-drv-modbus-value-type-parity-test KIND unit
+  SOURCES value_type_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-value-type-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+
+# Stage 5 of scada-conf against the Modbus configure on every raw type's
+# `field`: a field is refused by both or by neither (c21.8, D-394).
+scada_add_test(scada-drv-modbus-field-parity-test KIND unit
+  SOURCES field_parity_test.cpp
+  DEPENDS scada::drv-modbus scada::driver scada::conf scada::test-support)
+target_include_directories(scada-drv-modbus-field-parity-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
 
 # Stage 5 of scada-conf against the framework's planner on random devices:
 # a read of a `no_read` range is refused by both or by neither (c43.2,

@@ -256,12 +256,16 @@ std::span<const WriteStep> steps_of(const WriteList& list) noexcept {
 // The whole wait of one request to a device of the channel whose frames
 // are at most `frame` bytes, with `timeout_ns` for its first answer byte
 // (7.1): the request on the wire, the time-out, the answer on the wire and
-// the margin. Saturates.
+// the margin, or on `rtu_over_tcp` the time-out again if that is longer
+// (D-372). Saturates.
 std::int64_t request_wait_ns(const CompiledChannel& channel, std::size_t frame,
                              std::int64_t timeout_ns) noexcept {
+    const std::int64_t forwarded =
+        channel.transport == TransportKind::RTU_OVER_TCP ? timeout_ns : 0;
     return answer_deadline_ns(
         channel.line,
-        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame);
+        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame,
+        forwarded);
 }
 
 }  // namespace
@@ -540,7 +544,11 @@ public:
           // `assign_local` then gives the file's.
           scan_(std::make_unique<detail::ScanRunner>(
               hal, settings_.scan_period_ns.value_or(DEFAULT_SCAN_PERIOD_NS))),
-          runner_(scan_.get()) {}
+          runner_(scan_.get()) {
+        // Before any scan thread is made (D-410): set by a test's command
+        // line only.
+        scan_->assume_realtime_for_tests(settings_.assume_realtime_for_tests);
+    }
 
     ~Impl() {
         // The command thread first (DI 10): bounded, it closes its queues
@@ -1036,14 +1044,15 @@ private:
     // Gives each channel of the loaded configuration to its owner's writer.
     [[nodiscard]] Status assign_channels() noexcept;
     // `assign_channels` for local I/O (107-c1b1): every channel to the scan
-    // thread, the writer of its owner, after refusing an output until
-    // 107-c2b (D-305).
+    // thread, the writer of its owner, after reporting each output that a
+    // channel not run leaves without a writer (D-305).
     [[nodiscard]] Status assign_local() noexcept;
     // `assign_channels` for protocol channels: each to its owner's writer.
     [[nodiscard]] Status assign_protocol() noexcept;
-    // Refuses a configuration with a local output until 107-c2b (D-305),
-    // naming the first; logs and fails the start.
-    [[nodiscard]] Status refuse_local_outputs() noexcept;
+    // Logs, at ERROR, each channel not run that has an output, naming its
+    // first: that output has no writer and no stop step (D-305). The start
+    // goes on; every other channel runs.
+    void report_unserved_outputs() noexcept;
     // The one owner every local channel writes, if any channel writes one;
     // fails the start for the main thread's owner or a second owner.
     [[nodiscard]] Status scan_owner_of(
@@ -1345,6 +1354,8 @@ private:
     // shared by every channel's log (D-322); none for local I/O.
     detail::SpaceNames space_names_;
     const Hal* hal_ = nullptr;
+    // The fallbacks of a hand-over taken in this process (D-404; 11.3).
+    std::uint64_t handover_failures_ = 0;
     // The next of DriverSettings::scan_retimes to ask for (tests only).
     std::size_t next_retime_ = 0;
     TransportFactory transports_;
@@ -2158,9 +2169,7 @@ Status Driver::Impl::begin_workers() noexcept {
 }
 
 Status Driver::Impl::assign_local() noexcept {
-    if (Status refused = refuse_local_outputs(); !refused.ok()) {
-        return refused;
-    }
+    report_unserved_outputs();
     if (config_->channels.empty()) {
         return {};
     }
@@ -2213,34 +2222,32 @@ Status Driver::Impl::assign_local() noexcept {
     return make_links();
 }
 
-Status Driver::Impl::refuse_local_outputs() noexcept {
+void Driver::Impl::report_unserved_outputs() noexcept {
     // Outputs are served on the simulator only, on the scan thread. A channel
-    // its backend does not run (`gpio`, `iio`, a helper's) has no writer and no
-    // stop step for its lines, so a configuration with an output there is
-    // refused, before any channel is given or opened (D-305, D-355; #525).
+    // its backend does not run (`gpio`, `iio`, a helper's) is not opened, so
+    // an output there has no writer and no stop step: its lines are left to
+    // the hardware. That is said once per channel at each start, at ERROR,
+    // and the start goes on with that channel not run, as a disabled one,
+    // and every other channel running (D-305, amended by the committee's
+    // ruling on 107-e2 Q5; D-355; #525). Stage 7 refuses each such output
+    // (CF-671), so only a tree active before an upgrade reaches here.
     for (const CompiledChannel& channel : config_->channels) {
         if (channel.not_run.empty()) {
             continue;
         }
         for (const CompiledDevice& device : channel.devices) {
             if (!device.outputs.empty()) {
-                const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "an output of this channel is not served yet",
+                    "an output of this channel is not served: its lines are "
+                    "not driven",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
-                     {"OUTPUT", name},
+                     {"OUTPUT", device.outputs.front().name},
                      {"CHANNEL", channel.name},
                      {"REASON", channel.not_run}});
-                return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "outputs of this channel are not served "
-                                   "yet"},
-                                  "output " + name +
-                                      ": its channel serves no outputs yet; "
-                                      "the configuration is refused");
+                break;
             }
         }
     }
-    return {};
 }
 
 Status Driver::Impl::scan_owner_of(
@@ -2471,14 +2478,7 @@ bool Driver::Impl::serves_local_outputs() const noexcept {
     if (!scan_ || config_ == nullptr) {
         return false;
     }
-    return std::ranges::any_of(
-        config_->channels, [](const CompiledChannel& channel) {
-            return channel.enabled && channel.not_run.empty() &&
-                   std::ranges::any_of(
-                       channel.devices, [](const CompiledDevice& device) {
-                           return device.enabled && !device.outputs.empty();
-                       });
-        });
+    return std::ranges::any_of(config_->channels, serves_outputs);
 }
 
 ChannelThread* Driver::Impl::await_local_end(std::int64_t until) noexcept {
@@ -3188,7 +3188,7 @@ detail::ChannelEnd Driver::Impl::unread_end(std::string_view reason,
         {{"MESSAGE_ID", "io-generation-unread"},
          {"REASON", reason},
          {"DETAIL", detail}});
-    detail::ChannelEnd end{.every = true, .gone = {}};
+    detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
     try {
         end.gone = detail::served_outputs(*config_);
     } catch (const std::bad_alloc&) {
@@ -3200,11 +3200,23 @@ detail::ChannelEnd Driver::Impl::unread_end(std::string_view reason,
 detail::ChannelEnd Driver::Impl::new_version_end(
     const NewRead& read, std::int64_t retiring_ns) noexcept {
     if (read.same) {
-        return {};
+        detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
+        if (hal_ == nullptr) {
+            return end;
+        }
+        // The same file: each channel hands its lines over to itself, as
+        // the backend classifies them (D-404), which ends no output.
+        try {
+            end.gone =
+                detail::gone_lines(*config_, *config_, *hal_, end.handovers);
+        } catch (const std::bad_alloc&) {
+            return unread_end("unreadable", "out of memory");
+        }
+        return end;
     }
     if (read.none) {
         // The process has no channel in the new version (13.7).
-        detail::ChannelEnd end{.every = true, .gone = {}};
+        detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
         try {
             end.gone = detail::served_outputs(*config_);
         } catch (const std::bad_alloc&) {
@@ -3242,8 +3254,18 @@ detail::ChannelEnd Driver::Impl::new_version_end(
         return unread_end("unreadable", result->loaded.reason);
     }
     try {
-        return {.every = false,
-                .gone = detail::gone_outputs(*config_, *result->loaded.config)};
+        detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
+        if (hal_ != nullptr) {
+            // Classified now, before any output ends (D-404's step 0): an
+            // output whose line is REPLACE, or that no line of the new
+            // channel keeps, ends with the gone ones under the old record,
+            // so that no crash leaves its line undriven by the stop step.
+            end.gone = detail::gone_lines(*config_, *result->loaded.config,
+                                          *hal_, end.handovers);
+        } else {
+            end.gone = detail::gone_outputs(*config_, *result->loaded.config);
+        }
+        return end;
     } catch (const std::bad_alloc&) {
         return unread_end("unreadable", "out of memory");
     }
@@ -3262,6 +3284,7 @@ bool Driver::Impl::plan_kept() noexcept {
         auto planned =
             std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
         planned->plan(*config_, staying);
+        planned->correspond(std::move(local_end_.handovers));
         planned_lines_ = std::move(planned);
         return true;
     } catch (const std::bad_alloc&) {
@@ -3288,7 +3311,27 @@ void Driver::Impl::poll_local(std::int64_t now) noexcept {
     // No line opens before the stop step can know whose it is.
     const bool recorded = running_recorded(now);
     if (recorded && kept_lines_) {
-        // Back to back with the open below (13.5).
+        // After the running record (D-354; D-404's step 5), back to back
+        // with the open below (13.5): each channel held is handed over,
+        // or takes the fallback and opens as a reopen.
+        kept_lines_->reconfigure(*config_, handover_failures_);
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
+        // The seeds before the states (hazard 5 of D-404): the scan reads
+        // them once it sees a state handed over.
+        for (const detail::KeptLines::SeedAt& seeded :
+             kept_lines_->take_seeds()) {
+            scan_->seed(seeded.place, seeded.seed);
+        }
+        for (detail::KeptLines::Handed& handed : kept_lines_->take_handed()) {
+            std::unique_ptr<HalChannelState> left =
+                scan_->adopt_handed(handed.index, std::move(handed.state));
+            if (left != nullptr && handed.index < config_->channels.size()) {
+                // Not taken: its lines are released, never leaked (13.5).
+                hal_->close_channel(config_->channels[handed.index], *left);
+            }
+        }
         kept_lines_->close();
         kept_lines_.reset();
     }
@@ -3310,7 +3353,7 @@ void Driver::Impl::log_end_failures() noexcept {
 }
 
 detail::ChannelEnd Driver::Impl::local_end() const noexcept {
-    detail::ChannelEnd end{.every = true, .gone = {}};
+    detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
     if (!fallback_.has_value() || fallback_->loaded.config == nullptr) {
         return end;
     }
@@ -4155,6 +4198,14 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     Status status = assign_channels();
     if (!status.ok()) {
         return status;
+    }
+    if (kept_lines_ && scan_) {
+        // Before the first open (poll_local): a channel whose device went
+        // away while its lines were held is opened as a REOPEN, so that the
+        // scan takes it over as one (D-351).
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
     }
     running_id_ = config_->config_id;
     running_hash_ = config_->config_hash;
