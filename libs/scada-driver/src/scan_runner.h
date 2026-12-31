@@ -213,12 +213,16 @@ public:
     // changes, when not paused or already given.
     // `carry`, by the new channel's index: what each takes over of the old
     // engine (ScanEngine::carry_from), so that the rebuild shows nothing on
-    // any display; empty, nothing.
-    [[nodiscard]] bool rebuild(
-        std::span<const CompiledChannel> channels, ChannelOpener& opener,
-        int priority, std::shared_ptr<LogQueue> log,
-        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry = {},
-        std::int64_t control_attach_grace_ns = 0) noexcept;
+    // any display; empty, nothing. `control_attach_grace_ns` is as
+    // `begin`'s, counted from the first engine's making, whose attach time
+    // the rebuilt one keeps (D-404). No default: a grace left out is one
+    // ended, and an output moved.
+    [[nodiscard]] bool rebuild(std::span<const CompiledChannel> channels,
+                               ChannelOpener& opener, int priority,
+                               std::shared_ptr<LogQueue> log,
+                               std::vector<ScanBegin> begins,
+                               std::vector<EngineCarry> carry,
+                               std::int64_t control_attach_grace_ns) noexcept;
     // Any thread: the rebuilds run so far; the main thread swaps what it
     // keeps by channel when it sees this move (C++ (c)).
     [[nodiscard]] std::uint64_t rebuilds() const noexcept {
@@ -528,7 +532,8 @@ public:
     [[nodiscard]] Status rebuild(std::span<const CompiledChannel> channels,
                                  std::vector<ScanBegin> begins,
                                  std::vector<EngineCarry> carry, int priority,
-                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+                                 std::shared_ptr<LogQueue> scan_log,
+                                 std::int64_t control_attach_grace_ns) noexcept;
     // `rebuild` in two (d2d-2): `prepare_rebuild` builds the opener and the
     // records aside, then `seed`, `adopt_handed` and `reopen_next` go to
     // that opener, so that the states handed over are in its slots before
@@ -538,7 +543,8 @@ public:
     [[nodiscard]] Status start_rebuild(
         std::span<const CompiledChannel> channels,
         std::vector<ScanBegin> begins, std::vector<EngineCarry> carry,
-        int priority, std::shared_ptr<LogQueue> scan_log) noexcept;
+        int priority, std::shared_ptr<LogQueue> scan_log,
+        std::int64_t control_attach_grace_ns) noexcept;
     // A rebuild was given, and `poll` has not yet seen it run.
     [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
     // Once the rebuild runs: frees what it retired, the old opener with
@@ -583,6 +589,17 @@ public:
     }
     // The opener `seed`, `adopt_handed` and `reopen_next` go to: a rebuild's
     // prepared one, else the running one.
+    // For tests: the setup of the helper channel `index` runs on, of the
+    // records a rebuild prepared while one is (as `target_opener`), else of
+    // the running ones; null for none.
+    [[nodiscard]] const HelperThread::Setup* helper_setup(
+        std::size_t index) const noexcept {
+        const std::vector<std::unique_ptr<HelperThread>>& helpers =
+            next_ != nullptr ? next_->helpers : helpers_;
+        return index < helpers.size() && helpers[index] != nullptr
+                   ? &helpers[index]->setup()
+                   : nullptr;
+    }
     [[nodiscard]] ChannelOpener* target_opener() const noexcept {
         if (next_ != nullptr && next_->opener != nullptr) {
             return next_->opener.get();
@@ -704,7 +721,9 @@ private:
                   std::int64_t start_ns) noexcept;
     void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
                  std::int64_t start_ns) noexcept;
-    void log_helper_started(std::size_t index) noexcept;
+    // `channel`: its name, of the records the helper was built from (#687).
+    void log_helper_started(std::string_view channel,
+                            std::size_t index) noexcept;
     // `io.h` and at most ten digits.
     static constexpr std::size_t HELPER_NAME_BYTES = 16;
     // `io.h<index>`, the helper's thread name, in `name`'s storage.
@@ -738,6 +757,7 @@ private:
     // by channel, device and output. Built aside for a rebuild, so that the
     // swap is one move on the main thread (C++ (c)).
     struct Records {
+        // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a record the runner moves whole; its destructor only orders the helpers' joins
         std::unique_ptr<ChannelOpener> opener;
         std::vector<std::pair<std::size_t, std::size_t>> keys;
         std::optional<DemotionLog> demotions;
@@ -756,6 +776,20 @@ private:
         std::vector<StallLog::Record> stall_records;
         std::vector<Uncertain> uncertain_records;
         std::vector<std::unique_ptr<HelperThread>> helpers;
+        // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
+
+        Records() = default;
+        Records(const Records&) = delete;
+        Records& operator=(const Records&) = delete;
+        Records(Records&&) noexcept = default;
+        // Deleted: a defaulted move assignment would free the old opener
+        // before joining its helpers (members in order), against the
+        // destructor's order (C++ on PR 690).
+        Records& operator=(Records&&) = delete;
+        // The helpers first, each stopped and joined, while the opener whose
+        // mailboxes and states they use still lives (#687; C++'s review):
+        // by this order, not by the members', so a reorder cannot break it.
+        ~Records() { helpers.clear(); }
     };
     // May throw std::bad_alloc.
     [[nodiscard]] Records make_records(
