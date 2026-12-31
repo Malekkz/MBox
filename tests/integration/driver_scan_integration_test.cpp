@@ -7299,6 +7299,7 @@ struct LineCalls {
     std::size_t read = 0;     // and those that read them
     std::string others;       // the request codes of any other ioctl
     std::vector<long> without_ioctls;
+    std::string unread;  // the first line that is not a call's
 };
 
 void add_call(LineCalls& calls, long number, std::uint64_t request) {
@@ -7313,8 +7314,7 @@ void add_call(LineCalls& calls, long number, std::uint64_t request) {
     }
 }
 
-// Empty if a line is not a call's.
-std::optional<LineCalls> line_calls(const std::string& out) {
+LineCalls line_calls(const std::string& out) {
     LineCalls calls;
     std::istringstream lines(out);
     for (std::string line; std::getline(lines, line);) {
@@ -7327,11 +7327,24 @@ std::optional<LineCalls> line_calls(const std::string& out) {
         int first = 0;
         std::uint64_t second = 0;
         if (!(words >> number >> first >> second)) {
-            return std::nullopt;
+            calls.unread = line;
+            return calls;
         }
         add_call(calls, number, second);
     }
     return calls;
+}
+
+// One scan thread, whose ioctl calls read the lines or write them, a write
+// for each of `orders`.
+void expect_lines_read_and_written(const LineCalls& calls, std::size_t orders) {
+    EXPECT_EQ(calls.unread, "");
+    EXPECT_EQ(calls.threads, 1U);
+    EXPECT_EQ(calls.others, "");
+    EXPECT_GE(calls.read, orders);
+    // Each order's, and the stop's `on_shutdown` where the scan made it.
+    EXPECT_GE(calls.written, orders);
+    EXPECT_LE(calls.written, orders + 1);
 }
 
 // The scan thread on gpio while it writes (13.3): between its first and its
@@ -7348,15 +7361,10 @@ TEST_F(IoGpioSimOutputs, TheScanThreadReadsAndWritesLinesOnly) {
     }
     ASSERT_TRUE(reads_now("d1.button"));
     EXPECT_TRUE(stops());
-    const std::optional<LineCalls> calls = line_calls(driver().out());
-    ASSERT_TRUE(calls.has_value()) << driver().out();
-    ASSERT_EQ(calls->threads, 1U) << driver().err();
-    EXPECT_EQ(calls->others, "");
-    EXPECT_GE(calls->read, WRITES);
-    // Each order's, and the stop's `on_shutdown` where the scan made it.
-    EXPECT_GE(calls->written, WRITES);
-    EXPECT_LE(calls->written, WRITES + 1);
-    expect_only_the_calls_of_13_3(calls->without_ioctls, WRITES + 1,
+    const LineCalls calls = line_calls(driver().out());
+    expect_lines_read_and_written(calls, WRITES);
+    ASSERT_FALSE(HasFailure()) << driver().out() << driver().err();
+    expect_only_the_calls_of_13_3(calls.without_ioctls, WRITES + 1,
                                   WRITES + 1 + read_nows_to_open);
 }
 #endif  // SCADA_IO_TRACED
