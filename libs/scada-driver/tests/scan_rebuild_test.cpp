@@ -210,7 +210,7 @@ protected:
                 hal_, next_.config.channels, clock_);
         }
         return thread_->rebuild(next_.config.channels, *next_opener_, 0,
-                                nullptr, std::move(begins));
+                                nullptr, std::move(begins), {}, 0);
     }
 
     // The old sinks published the stopped states (`SystemTags::stopped`):
@@ -393,8 +393,8 @@ TEST_F(ScanThreadRebuild, ARebuildWritesNoNotInitAndCarriesEveryKeptPoint) {
     next_opener_ =
         std::make_unique<ChannelOpener>(hal_, next_.config.channels, clock_);
     ASSERT_TRUE(thread_->rebuild(next_.config.channels, *next_opener_, 0,
-                                 nullptr, one_channel_begin(),
-                                 std::move(carry)));
+                                 nullptr, one_channel_begin(), std::move(carry),
+                                 0));
     ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
     EXPECT_EQ(seen.state, DeviceStatus::RUNNING);
     EXPECT_TRUE(seen.published);
@@ -480,7 +480,7 @@ TEST_F(ScanThreadRebuild, TheRebuildRunsUnderTheNormalScheduler) {
     next_opener_ =
         std::make_unique<ChannelOpener>(hal_, next_.config.channels, clock_);
     ASSERT_TRUE(thread_->rebuild(next_.config.channels, *next_opener_, PRIORITY,
-                                 nullptr, one_channel_begin()));
+                                 nullptr, one_channel_begin(), {}, 0));
     ASSERT_TRUE(eventually([&] { return thread_->rebuilds() == 1U; }));
     EXPECT_EQ(during, SCHED_OTHER);
     bool next_applied = !first_applied;
@@ -607,7 +607,7 @@ protected:
         begins.push_back(one_channel_begin().front());
         ASSERT_TRUE(runner_
                         .rebuild(next_.config.channels, std::move(begins), {},
-                                 0, nullptr)
+                                 0, nullptr, 0)
                         .ok());
     }
 
