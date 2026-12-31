@@ -213,12 +213,16 @@ public:
     // changes, when not paused or already given.
     // `carry`, by the new channel's index: what each takes over of the old
     // engine (ScanEngine::carry_from), so that the rebuild shows nothing on
-    // any display; empty, nothing.
-    [[nodiscard]] bool rebuild(
-        std::span<const CompiledChannel> channels, ChannelOpener& opener,
-        int priority, std::shared_ptr<LogQueue> log,
-        std::vector<ScanBegin> begins, std::vector<EngineCarry> carry = {},
-        std::int64_t control_attach_grace_ns = 0) noexcept;
+    // any display; empty, nothing. `control_attach_grace_ns` is as
+    // `begin`'s, counted from the first engine's making, whose attach time
+    // the rebuilt one keeps (D-404). No default: a grace left out is one
+    // ended, and an output moved.
+    [[nodiscard]] bool rebuild(std::span<const CompiledChannel> channels,
+                               ChannelOpener& opener, int priority,
+                               std::shared_ptr<LogQueue> log,
+                               std::vector<ScanBegin> begins,
+                               std::vector<EngineCarry> carry,
+                               std::int64_t control_attach_grace_ns) noexcept;
     // Any thread: the rebuilds run so far; the main thread swaps what it
     // keeps by channel when it sees this move (C++ (c)).
     [[nodiscard]] std::uint64_t rebuilds() const noexcept {
@@ -528,7 +532,8 @@ public:
     [[nodiscard]] Status rebuild(std::span<const CompiledChannel> channels,
                                  std::vector<ScanBegin> begins,
                                  std::vector<EngineCarry> carry, int priority,
-                                 std::shared_ptr<LogQueue> scan_log) noexcept;
+                                 std::shared_ptr<LogQueue> scan_log,
+                                 std::int64_t control_attach_grace_ns) noexcept;
     // `rebuild` in two (d2d-2): `prepare_rebuild` builds the opener and the
     // records aside, then `seed`, `adopt_handed` and `reopen_next` go to
     // that opener, so that the states handed over are in its slots before
@@ -538,7 +543,8 @@ public:
     [[nodiscard]] Status start_rebuild(
         std::span<const CompiledChannel> channels,
         std::vector<ScanBegin> begins, std::vector<EngineCarry> carry,
-        int priority, std::shared_ptr<LogQueue> scan_log) noexcept;
+        int priority, std::shared_ptr<LogQueue> scan_log,
+        std::int64_t control_attach_grace_ns) noexcept;
     // A rebuild was given, and `poll` has not yet seen it run.
     [[nodiscard]] bool rebuilding() const noexcept { return next_ != nullptr; }
     // Once the rebuild runs: frees what it retired, the old opener with

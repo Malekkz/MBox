@@ -838,6 +838,70 @@ TEST(Configure, AnIdentityDeviceWithNoKeepAliveRequestIsCW641) {
     EXPECT_FALSE(has_no_probe_warning(warnings)) << joined(warnings);
 }
 
+// --- CF-650 from the plan (A.6; #136 D-6, D-384) --------------------------
+
+// The refusal lines of compiling `yaml`, which must be refused.
+std::vector<std::string> refusals_of(std::string_view yaml) {
+    const Compiled compiled = compile_modbus(yaml);
+    EXPECT_FALSE(compiled.status.ok());
+    return compiled.errors;
+}
+
+TEST(Configure, ASideEffectRangeWhosePointsOneRequestCannotReadIsCF650) {
+    // Points 0 and 199 of one side_effect range are read in one request
+    // (A.4), and 200 registers exceed max_registers (125).
+    EXPECT_EQ(refusals_of(one_device(
+                  point("p", "table: holding, register: 0") +
+                      point("q", "table: holding, register: 199"),
+                  "        read: { ranges: [ { kind: side_effect, table: "
+                  "holding, first: 0, last: 199 } ] }\n")),
+              std::vector<std::string>{
+                  "drivers/modbus/c1.yaml:6:9: error CF-650: device d1 cannot "
+                  "be planned: points that must be read together exceed one "
+                  "request"});
+    // An exclusive range is read alone in the same way.
+    EXPECT_EQ(refusals_of(one_device(
+                  point("p", "table: holding, register: 0") +
+                      point("q", "table: holding, register: 199"),
+                  "        read: { ranges: [ { kind: exclusive, table: "
+                  "holding, first: 0, last: 199 } ] }\n")),
+              std::vector<std::string>{
+                  "drivers/modbus/c1.yaml:6:9: error CF-650: device d1 cannot "
+                  "be planned: points that must be read together exceed one "
+                  "request"});
+}
+
+TEST(Configure, AValueWhoseCompanionsReadTwoSideEffectsIsCF650) {
+    // p at 1 and its quality companion s at 300 are one cluster in two
+    // requests, each reading a side_effect range (D-135 D3).
+    EXPECT_EQ(refusals_of(one_device(
+                  point("s", "table: holding, register: 300") +
+                      "        - { name: p, address: { table: holding, "
+                      "register: 1 }, quality_from: [ { point: s, map: { 0: "
+                      "good, default: bad } } ] }\n",
+                  "        read: { ranges: [ { kind: side_effect, table: "
+                  "holding, first: 0, last: 1 }, { kind: side_effect, table: "
+                  "holding, first: 300, last: 300 } ] }\n")),
+              std::vector<std::string>{
+                  "drivers/modbus/c1.yaml:6:9: error CF-650: device d1 cannot "
+                  "be planned: a value and its companions read two "
+                  "side-effect ranges in separate requests"});
+}
+
+TEST(Configure, ThePlansOtherRefusalsStayCF641) {
+    // A point in a no_read range: the planner's own guard, behind stage
+    // 5's CF-610, keeps the framework's code.
+    const std::vector<std::string> refusals = refusals_of(one_device(
+        point("p", "table: holding, register: 5"),
+        "        read: { ranges: [ { kind: no_read, table: holding, first: "
+        "5, last: 5 } ] }\n"));
+    ASSERT_EQ(refusals.size(), 1U) << joined(refusals);
+    EXPECT_NE(refusals.front().find("error CF-641: device d1 cannot be "
+                                    "planned"),
+              std::string::npos)
+        << refusals.front();
+}
+
 }  // namespace
 }  // namespace scada::drv_modbus::test
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

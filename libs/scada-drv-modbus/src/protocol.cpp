@@ -1117,6 +1117,10 @@ driver::PointCaps ModbusProtocol::point_caps(
                                  binding->table != Table::INPUT};
 }
 
+std::uint16_t ModbusProtocol::plan_refusal_code() const noexcept {
+    return detail::CF_PLAN;
+}
+
 Status ModbusProtocol::plan(const driver::CompiledDevice& device,
                             const driver::ReadRules& rules,
                             driver::ReadPlan& out) const noexcept {
