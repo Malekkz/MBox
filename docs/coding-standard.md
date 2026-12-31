@@ -265,6 +265,7 @@ no logging inside `SCADA_RT` functions. In addition:
 | Detached threads, manual `lock`/`unlock` | `std::jthread`, scoped locks |
 | `goto`, `setjmp`, `longjmp` | Structured control flow |
 | `std::istreambuf_iterator` (GCC 13 at `-O2` reports a false `-Wnull-dereference`, so the release build fails; D-382) | Read a file by its size (`std::filesystem::file_size`, then `read`), or through `out << in.rdbuf()` |
+| `select`, `pselect`, `fd_set` and `FD_SET` (an `fd_set` holds descriptors below `FD_SETSIZE`, 1,024, only; the units allow 65,536; D-414) | `poll` or `ppoll` |
 
 ## 13. Tools and gates
 
