@@ -776,7 +776,9 @@ TEST_F(SlowCallRunnerTest, AMoveWithNoMemoryForAHelperStaysAndSaysSo) {
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(slow_reads(3));
     ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
-    EXPECT_FALSE(scan().counts(0).movable);
+    // The scan clears movable at its next cycle, after the main thread's
+    // record (#685): a wait, which still fails if it is never cleared.
+    EXPECT_TRUE(eventually([&] { return !scan().counts(0).movable; }));
     ASSERT_TRUE(slow_reads(3));
     EXPECT_TRUE(polled_past_reads(3));
     expect_stayed(logged(), "out of memory");
@@ -790,7 +792,9 @@ TEST_F(SlowCallRunnerTest, AMoveWhoseHelperThreadFailsStaysAndSaysSo) {
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(slow_reads(3));
     ASSERT_TRUE(polled_until_logged("WHY=move_failed|REASON=", 1));
-    EXPECT_FALSE(scan().counts(0).movable);
+    // The scan clears movable at its next cycle, after the main thread's
+    // record (#685): a wait, which still fails if it is never cleared.
+    EXPECT_TRUE(eventually([&] { return !scan().counts(0).movable; }));
     ASSERT_TRUE(slow_reads(3));
     EXPECT_TRUE(polled_past_reads(3));
     expect_stayed(logged(), "thread creation failed");
