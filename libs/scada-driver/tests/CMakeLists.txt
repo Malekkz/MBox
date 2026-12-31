@@ -20,6 +20,14 @@ add_test(NAME scada-driver-conformance-index-check
 set_tests_properties(scada-driver-conformance-index-check PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# The scan runner's test-only seam (D-410): no source outside tests/ calls
+# start_helpers_for_tests.
+add_test(NAME scada-driver-test-only-seam
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
+set_tests_properties(scada-driver-test-only-seam PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_health_limit_test.cpp
@@ -39,6 +47,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_fail_safe_test.cpp
     scan_open_test.cpp
     scan_slow_call_test.cpp
+    scan_move_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
     scan_rebuild_test.cpp
