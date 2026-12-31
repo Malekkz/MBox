@@ -685,7 +685,7 @@ TEST_F(ScanRunnerRebuild, AStateHandedOntoAHelperPastTheOldCountIsServed) {
     begins.push_back(one_channel_begin().front());
     ASSERT_TRUE(runner_
                     .start_rebuild(next_.config.channels, std::move(begins), {},
-                                   0, nullptr)
+                                   0, nullptr, 0)
                     .ok());
     ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
     EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
