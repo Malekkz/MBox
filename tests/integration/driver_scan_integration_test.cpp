@@ -662,6 +662,51 @@ TEST_F(ScanProcess, TheTestsRealtimeAssumptionIsLoggedOnce) {
         << driver().err();
 }
 
+// b2s. 13.1's move with the tests' assumption (D-410): three slow reads
+// on the scan thread move the channel to a helper, logged once; the move
+// lasts until the process restarts, so a reload through the detach and a
+// generation change each place it on a helper, WHY `moved`, though the
+// HAL's placement says the scan thread. Every open is closed by the stop,
+// and no HAL call follows a close.
+TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--assume-realtime",
+                              "--slow-read-after", "2", "--slow-read-ms", "5",
+                              "--slow-read-count", "3"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-moved")"))
+        << driver().err();
+    EXPECT_TRUE(has_record(
+        driver().err(), {R"(MESSAGE_ID="io-channel-moved")", R"(CHANNEL="c1")",
+                         R"(SLOW_CALLS="3")", R"(THREAD="io.h0")"}))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    constexpr std::string_view MOVED = R"(PLACEMENT="helper" WHY="moved")";
+    // A reload through the detach and reattach (D-324): a new opener.
+    add_active(2, ID_B, INPUTS_SLOWER_RETRY, "20ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-fallback")"));
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, MOVED) >= 1; },
+        WAIT_LIMIT))
+        << driver().err();
+    EXPECT_TRUE(reads("d1.button", 1));
+    // Another tag set: a generation change.
+    prepare_tag_set({inputs_tags({"d1.extra"})});
+    add_active(3, ID_C, INPUTS);
+    restart_tagd();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-generation-changed")"));
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, MOVED) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    observe();
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 3U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 1U)
+        << driver().err();
+}
+
 // b3. A live re-time while the channel is gone (DI 12, D-323): the reload
 // is applied, and the channel opened again scans at the new period.
 TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
@@ -4142,6 +4187,33 @@ TEST_F(ScanOutputChange, AFailedHandOverOpensAsAReopen) {
     EXPECT_EQ(counts.reopen, 1U);
     EXPECT_EQ(counts.level, 0U);
     EXPECT_EQ(counts.reconfigures, 1U);
+}
+
+// t3. 13.1's rule with the tests' assumption on a channel that serves
+// outputs (D-411; the committee's ruling on g3d's Q2): three slow reads hold
+// the rule, and the channel stays on the scan thread. The refusal is logged
+// once, the slow calls are `io-slow-calls`', and nothing is moved.
+TEST_F(ScanOutputChange, AChannelWithOutputsIsNeverMovedToAHelper) {
+    start_written({"--assume-realtime", "--slow-read-after", "2",
+                   "--slow-read-ms", "5", "--slow-read-count", "3"});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-slow-call-move-refused")"))
+        << driver().err();
+    EXPECT_TRUE(
+        has_record(driver().err(), {R"(MESSAGE_ID="io-slow-call-move-refused")",
+                                    R"(CHANNEL="c1")", R"(REASON="outputs")"}))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-slow-calls")"))
+        << driver().err();
+    EXPECT_TRUE(writes("d1.lamp", 1));
+    const std::string& err = driver().err();
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-slow-call-move-refused")"), 1U)
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-channel-moved")"), 0U) << err;
+    EXPECT_EQ(count_of(err, R"(PLACEMENT="helper")"), 0U) << err;
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
 }
 
 // D-335's merge conditions: the commands of 8.2 and 8.6 on scada-io with a
