@@ -339,6 +339,21 @@ TEST(FailSafeCarry, AnActionNowHoldWritesNothingAndIsJournalled) {
     EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
 }
 
+// A grace already over before the reload stays over (C++ on PR 626): the
+// row saw control UP at 1 s, inside the grace counted from the attach at 0,
+// and is carried at 2 s. A DOWN read at 3 s, still inside that grace, is
+// control lost at once: the row's grace flag came with it, and neither the
+// carry nor `carry_attach` reset it, since a live reload does not attach.
+TEST(FailSafeCarry, AGraceAlreadyOverStaysOver) {
+    Rig old_rig;
+    seen_up(old_rig);
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 2 * SECOND_NS);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
 // The grace does not start again: the new table, made at the reload long
 // after the old one's attach, keeps that attach, so a row carried before
 // any UP read sees control lost at once, not a grace later.
