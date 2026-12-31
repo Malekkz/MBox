@@ -80,6 +80,8 @@ public:
     static constexpr std::int64_t SCAN_DECIDED_WAIT_NS = 1'000'000'000;
 
     explicit HelperThread(const Setup& setup) noexcept : setup_(setup) {}
+    // What the helper was built on (for tests: #687).
+    [[nodiscard]] const Setup& setup() const noexcept { return setup_; }
     HelperThread(const HelperThread&) = delete;
     HelperThread& operator=(const HelperThread&) = delete;
     HelperThread(HelperThread&&) = delete;
