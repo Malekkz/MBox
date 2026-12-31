@@ -246,6 +246,7 @@ TEST_F(SlowCallWindowTest, ThreeSlowCallsInTheWindowWantAMove) {
     slow_after(10);
     EXPECT_TRUE(counts().move_wanted);
     EXPECT_EQ(counts().slow_calls, 3U);
+    EXPECT_EQ(counts().scan_slow_unarmed, 0U);
 }
 
 // The window is 1,000 cycles: the third slow call 999 cycles after the
@@ -321,6 +322,7 @@ TEST_F(SlowCallWindowTest, AHelperChannelsSlowCallsAreNotTheScanThreads) {
     }
     EXPECT_GE(counts().slow_calls, 3U);
     EXPECT_EQ(counts().scan_slow_calls, 0U);
+    EXPECT_EQ(counts().scan_slow_unarmed, 0U);
     EXPECT_FALSE(counts().move_wanted);
     EXPECT_EQ(slowest(), 0);
 }
@@ -362,6 +364,36 @@ TEST_F(SlowCallWindowTest, AChannelThatServesAnOutputIsNeverWanted) {
     EXPECT_FALSE(counts().move_wanted);
     EXPECT_TRUE(counts().move_refused);
     EXPECT_EQ(counts().scan_slow_calls, 5U);
+    EXPECT_EQ(counts().scan_slow_unarmed, 5U);
+}
+
+// `io-slow-calls`' count is the scan's own, decided at each call (#685): an
+// armed, movable channel's slow calls are the window's and not counted;
+// unarmed, an explicit `every_cycle`'s and a kept channel's are. The main
+// thread reads one count, so a move between two of its reads cannot count
+// an armed channel's calls as unarmed.
+TEST_F(SlowCallWindowTest, AnArmedChannelsCallsAreNotTheRecordsCount) {
+    open(true, PlacementReason::AUTO_PLATFORM);
+    slow_after(0);
+    slow_after(0);  // two: the rule has not held
+    EXPECT_EQ(counts().scan_slow_calls, 2U);
+    EXPECT_EQ(counts().scan_slow_unarmed, 0U);
+}
+
+TEST_F(SlowCallWindowTest, UnarmedScanCallsAreTheRecordsCount) {
+    open(false, PlacementReason::AUTO_PLATFORM);
+    for (int each = 0; each < 4; ++each) {
+        slow_after(0);
+    }
+    EXPECT_EQ(counts().scan_slow_unarmed, 4U);
+}
+
+TEST_F(SlowCallWindowTest, AnExplicitEveryCyclesCallsAreTheRecordsCount) {
+    open(true, PlacementReason::SCAN_EXPLICIT);
+    for (int each = 0; each < 4; ++each) {
+        slow_after(0);
+    }
+    EXPECT_EQ(counts().scan_slow_unarmed, 4U);
 }
 
 // The same channel without its output is movable, and wanted: the guard is

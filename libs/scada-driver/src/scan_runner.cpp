@@ -792,8 +792,6 @@ ScanRunner::Records ScanRunner::make_records(
     out.kinds_logged.assign(out.keys.size(), false);
     out.stalls.emplace(channels.size());
     out.slow.emplace(channels.size());
-    out.slow_seen.assign(channels.size(), 0);
-    out.slow_unarmed.assign(channels.size(), 0);
     out.slow_logged_cycles.assign(channels.size(), 0);
     out.refusal_logged.assign(channels.size(), false);
     for (std::size_t index = 0; index < channels.size(); ++index) {
@@ -835,8 +833,6 @@ void ScanRunner::take(Records records) noexcept {
     kinds_logged_ = std::move(records.kinds_logged);
     stalls_ = std::move(records.stalls);
     slow_ = std::move(records.slow);
-    slow_seen_ = std::move(records.slow_seen);
-    slow_unarmed_ = std::move(records.slow_unarmed);
     slow_logged_cycles_ = std::move(records.slow_logged_cycles);
     refusal_logged_ = std::move(records.refusal_logged);
     output_keys_ = std::move(records.output_keys);
@@ -1186,17 +1182,13 @@ void ScanRunner::log_slow_calls(std::int64_t now) noexcept {
     try {
         // The scan thread's slow calls only (a helper's are not the scan
         // thread's), and of them those not armed: an armed channel's are
-        // the window's, and its move `io-channel-moved`'s (D-410).
+        // the window's, and its move `io-channel-moved`'s (D-410). The scan
+        // decides at each call (#685), so a move between two reads here
+        // cannot count an armed channel's calls as unarmed.
         for (std::size_t index = 0; index < slow_logged_cycles_.size();
              ++index) {
-            const ScanCounts counts = scan_->counts(index);
-            const std::uint64_t added =
-                counts.scan_slow_calls - slow_seen_[index];
-            slow_seen_[index] = counts.scan_slow_calls;
-            if (!counts.slow_rule_armed) {
-                slow_unarmed_[index] += added;
-            }
-            slow_->look(index, slow_unarmed_[index], now, slow_records_);
+            slow_->look(index, scan_->counts(index).scan_slow_unarmed, now,
+                        slow_records_);
         }
     } catch (const std::bad_alloc&) {
         return;  // not reached: the room was reserved (above)

@@ -744,8 +744,6 @@ private:
         std::vector<bool> kinds_logged;
         std::optional<StallLog> stalls;
         std::optional<StallLog> slow;
-        std::vector<std::uint64_t> slow_seen;
-        std::vector<std::uint64_t> slow_unarmed;
         std::vector<std::uint64_t> slow_logged_cycles;
         std::vector<bool> refusal_logged;
         std::vector<std::pair<std::size_t, std::size_t>> output_keys;
@@ -793,12 +791,9 @@ private:
     std::optional<StallLog> stalls_;
     std::vector<StallLog::Record> stall_records_;  // one look's, reused
     // `io-slow-calls`' limit, the same as the stalls' (D-410); per channel,
-    // the scan thread's slow calls last seen, those of them not armed, and
     // the scan's cycles at the channel's last record (its CYCLES).
     std::optional<StallLog> slow_;
     std::vector<StallLog::Record> slow_records_;
-    std::vector<std::uint64_t> slow_seen_;
-    std::vector<std::uint64_t> slow_unarmed_;
     std::vector<std::uint64_t> slow_logged_cycles_;
     // Per channel: its `io-slow-call-move-refused` was logged (D-411).
     std::vector<bool> refusal_logged_;
