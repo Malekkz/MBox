@@ -7,6 +7,7 @@
 #include "channel_thread.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
+#include "helper_thread.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -672,6 +673,14 @@ TEST_F(ScanRunnerRebuild, AStateHandedOntoAHelperPastTheOldCountIsServed) {
     const std::uint32_t opens = lines_.opens;
     lines_.placement.helper = true;
     EXPECT_EQ(runner_.adopt_handed(1, std::move(state)), nullptr);
+    // Built on the new records (C++ on PR 690): their channel 1 and the new
+    // opener's mailbox 1, never the old configuration's.
+    const detail::HelperThread::Setup* const setup = runner_.helper_setup(1);
+    ASSERT_NE(setup, nullptr);
+    EXPECT_EQ(setup->channel, &next_.config.channels.at(1));
+    ASSERT_NE(runner_.target_opener(), nullptr);
+    EXPECT_EQ(setup->mailbox, &runner_.target_opener()->mailbox(1));
+    EXPECT_EQ(setup->index, 1U);
     std::vector<detail::ScanBegin> begins = one_channel_begin();
     begins.push_back(one_channel_begin().front());
     ASSERT_TRUE(runner_
