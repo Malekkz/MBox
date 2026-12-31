@@ -862,12 +862,14 @@ bool ScanRunner::pause() noexcept {
 Status ScanRunner::rebuild(std::span<const CompiledChannel> channels,
                            std::vector<ScanBegin> begins,
                            std::vector<EngineCarry> carry, int priority,
-                           std::shared_ptr<LogQueue> scan_log) noexcept {
+                           std::shared_ptr<LogQueue> scan_log,
+                           std::int64_t control_attach_grace_ns) noexcept {
     if (const Status prepared = prepare_rebuild(channels); !prepared.ok()) {
         return prepared;
     }
     return start_rebuild(channels, std::move(begins), std::move(carry),
-                         priority, std::move(scan_log));
+                         priority, std::move(scan_log),
+                         control_attach_grace_ns);
 }
 
 Status ScanRunner::prepare_rebuild(
@@ -894,15 +896,17 @@ Status ScanRunner::prepare_rebuild(
     return {};
 }
 
-Status ScanRunner::start_rebuild(std::span<const CompiledChannel> channels,
-                                 std::vector<ScanBegin> begins,
-                                 std::vector<EngineCarry> carry, int priority,
-                                 std::shared_ptr<LogQueue> scan_log) noexcept {
+Status ScanRunner::start_rebuild(
+    std::span<const CompiledChannel> channels, std::vector<ScanBegin> begins,
+    std::vector<EngineCarry> carry, int priority,
+    std::shared_ptr<LogQueue> scan_log,
+    std::int64_t control_attach_grace_ns) noexcept {
     if (scan_ == nullptr || !scan_->paused() || next_ == nullptr) {
         return {StatusCode::FAILED_PRECONDITION, "no rebuild prepared"};
     }
     if (!scan_->rebuild(channels, *next_->opener, priority, std::move(scan_log),
-                        std::move(begins), std::move(carry))) {
+                        std::move(begins), std::move(carry),
+                        control_attach_grace_ns)) {
         next_.reset();
         return {StatusCode::FAILED_PRECONDITION,
                 "the scan refused the rebuild"};
