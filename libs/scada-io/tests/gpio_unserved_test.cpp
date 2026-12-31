@@ -51,15 +51,8 @@ struct Lamp : Fixture {
     explicit Lamp(std::string_view channel, Bus bus)
         : Fixture(input("button", "0") + std::string(LAMP), channel, LAMP_CMD) {
         EXPECT_TRUE(compiled.status.ok()) << compiled.errors;
-        runs(compiled.config.channels.at(0));
         kernel.add_chip("gpiochip0", "board", LINES);
         kernel.chip_model.at(0).bus = bus;
-    }
-    // The compile refuses every `gpio` output until 107-g3d-2: `not_run`,
-    // and the channel disabled. The backend's own rule is tested without that.
-    static void runs(driver::CompiledChannel& channel) {
-        channel.not_run.clear();
-        channel.enabled = true;
     }
 };
 
@@ -96,6 +89,10 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
     Lamp fixture(HELPER, Bus::PLATFORM);
+    // The compile already leaves such a channel out (CF-671's rule): the
+    // backend's own rule is tested without that.
+    fixture.compiled.config.channels.at(0).not_run.clear();
+    fixture.compiled.config.channels.at(0).enabled = true;
     EXPECT_EQ(fixture.open(), HalStatus::FAILED);
     EXPECT_TRUE(fixture.kernel.attempts_made.empty());
     EXPECT_EQ(count_with(fixture.records_now(),
@@ -144,7 +141,6 @@ struct ToAuto {
     ToAuto() {
         EXPECT_EQ(fixture.open(), HalStatus::OK);
         EXPECT_TRUE(next.status.ok()) << next.errors;
-        Lamp::runs(next.config.channels.at(0));
         fixture.kernel.events.clear();
     }
     [[nodiscard]] HalStatus release() const {

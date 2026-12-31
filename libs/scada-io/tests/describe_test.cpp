@@ -467,71 +467,102 @@ TEST(IoDescribe, AHelperChannelWithAnOutputIsCompiledAndNotRun) {
     EXPECT_TRUE(inputs.config.channels.at(0).not_run.empty());
     const IoCompiled output = compile_io(lamp_tree("safe", helper));
     ASSERT_TRUE(output.status.ok()) << output.errors;
-    EXPECT_NE(output.config.channels.at(0).not_run.find("scan: helper"),
+    EXPECT_NE(output.config.channels.at(0).not_run.find(
+                  "outputs on a helper channel are not served"),
               std::string::npos);
     const IoCompiled scanned = compile_io(lamp_tree("safe", std::string(SIM)));
     ASSERT_TRUE(scanned.status.ok()) << scanned.errors;
     EXPECT_TRUE(scanned.config.channels.at(0).not_run.empty());
 }
 
-// An output on a `gpio` channel (D-305, amended): the run-time compile
-// accepts it and marks the channel not run, so a tree active before an
-// upgrade still starts; the check mode's compile refuses it, once, at its
-// target line (CF-671), so such a tree is not committed. A simulator
-// output is accepted by both.
-TEST(IoDescribe, AGpioOutputIsCf671InTheCheckAndNotRunAtRunTime) {
-    const std::string tree = lamp_tree("safe", "backend: gpio, chip: board");
+// The check and the run-time compile go by one rule (D-411): a tree that the
+// check refuses for an output (CF-671, once, at its target line) has its
+// channel not run at `scada-io`'s start, with the same reason, and a tree
+// the check accepts has it run. The one case the check cannot know is
+// `scan: auto` on a chip off the platform bus: accepted here, and refused at
+// the open (`GpioUnserved.AnOutputOnAChipThatNeedsAHelperIsRefusedOnce`).
+struct Served {
+    std::string_view channel;
+    bool in_gpio_build;  // served where the build has the gpio backend
+    bool in_any_build;
+};
+class ServedOutputs : public ::testing::TestWithParam<Served> {};
+
+TEST_P(ServedOutputs, TheCheckAndTheRunTimeCompileAgree) {
+    const bool served =
+        SCADA_IO_GPIO_V2 ? GetParam().in_gpio_build : GetParam().in_any_build;
+    const std::string tree = lamp_tree("safe", std::string(GetParam().channel));
     const IoCompiled run = compile_io(tree);
     ASSERT_TRUE(run.status.ok()) << run.errors;
-    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
+    const std::string& not_run = run.config.channels.at(0).not_run;
+    EXPECT_EQ(not_run.empty(), served) << not_run;
     EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
     const IoCompiled checked = compile_io(tree, std::nullopt, true);
-    EXPECT_FALSE(checked.status.ok());
+    EXPECT_EQ(checked.status.ok(), served) << checked.errors;
     const std::size_t first = checked.errors.find("CF-671");
-    ASSERT_NE(first, std::string::npos) << checked.errors;
-    EXPECT_EQ(checked.errors.find("CF-671", first + 1), std::string::npos)
-        << checked.errors;
-    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: a gpio "
-                                  "channel serves no outputs yet"),
-              std::string::npos)
-        << checked.errors;
-    EXPECT_TRUE(compile_io(lamp_tree(), std::nullopt, true).status.ok());
+    EXPECT_EQ(first == std::string::npos, served) << checked.errors;
+    if (!served) {
+        EXPECT_EQ(checked.errors.find("CF-671", first + 1), std::string::npos)
+            << checked.errors;
+        EXPECT_NE(
+            checked.errors.find("channel c1: output lamp_cmd: " + not_run),
+            std::string::npos)
+            << checked.errors;
+    }
 }
 
-// The same for an output on a simulator channel with `scan: helper`, which
-// this build does not serve either (D-355): not run at run time, CF-671 in
-// the check, with that reason.
-TEST(IoDescribe, AHelperChannelOutputIsCf671InTheCheckAndNotRunAtRunTime) {
-    const std::string tree =
-        lamp_tree("safe", "backend: simulator, scan: helper");
-    const IoCompiled run = compile_io(tree);
-    ASSERT_TRUE(run.status.ok()) << run.errors;
-    EXPECT_FALSE(run.config.channels.at(0).not_run.empty());
-    EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
-    const IoCompiled checked = compile_io(tree, std::nullopt, true);
-    EXPECT_FALSE(checked.status.ok());
-    EXPECT_NE(checked.errors.find("CF-671"), std::string::npos)
-        << checked.errors;
-    EXPECT_NE(checked.errors.find("channel c1: output lamp_cmd: outputs on "
-                                  "a helper channel are not served by this "
-                                  "build (D-355)"),
-              std::string::npos)
-        << checked.errors;
-    EXPECT_TRUE(compile_io(lamp_tree("safe", "backend: simulator, scan: auto"),
-                           std::nullopt, true)
-                    .status.ok());
+INSTANTIATE_TEST_SUITE_P(
+    Channels, ServedOutputs,
+    ::testing::Values(
+        Served{"backend: gpio, chip: board", true, false},
+        Served{"backend: gpio, chip: board, scan: auto", true, false},
+        Served{"backend: gpio, chip: board, scan: every_cycle", true, false},
+        Served{"backend: gpio, chip: board, scan: helper", false, false},
+        Served{"backend: simulator", true, true},
+        Served{"backend: simulator, scan: every_cycle", true, true},
+        Served{"backend: simulator, scan: helper", false, false}));
+
+// CW-673 (D-411): each `gpio` output of an explicit `every_cycle` channel,
+// in the check and at run time, beside the channel's CW-660. None for
+// `auto`, for a channel of inputs, or on the simulator.
+TEST(IoDescribe, AGpioOutputInAnEveryCycleChannelIsCw673) {
+    const std::string every = "backend: gpio, chip: board, scan: every_cycle";
+    for (const bool checking : {false, true}) {
+        const IoCompiled warned =
+            compile_io(lamp_tree("safe", every), std::nullopt, checking);
+        const std::size_t first = warned.warnings.find("CW-673");
+        ASSERT_NE(first, std::string::npos) << warned.warnings;
+        EXPECT_EQ(warned.warnings.find("CW-673", first + 1), std::string::npos);
+        EXPECT_NE(warned.warnings.find("channel c1: output lamp_cmd: on an "
+                                       "I2C, SPI or USB chip a hung bus"),
+                  std::string::npos)
+            << warned.warnings;
+        EXPECT_NE(warned.warnings.find("CW-660"), std::string::npos);
+    }
+    const std::string button =
+        "          - { name: button, address: { line: 3, direction: input } "
+        "}\n";
+    for (const std::string& tree :
+         {lamp_tree("safe", "backend: gpio, chip: board"),
+          lamp_tree("safe", "backend: simulator, scan: every_cycle"),
+          io_tree(every, button)}) {
+        const IoCompiled quiet = compile_io(tree);
+        ASSERT_TRUE(quiet.status.ok()) << quiet.errors;
+        EXPECT_EQ(quiet.warnings.find("CW-673"), std::string::npos)
+            << quiet.warnings;
+    }
 }
 
-// A gpio channel with an output is compiled and not run until the gpio
-// outputs come (DI 11.3); an iio channel is compiled and run (107-h1,
+// A gpio channel with an output is compiled and run where the build has the
+// backend (107-g3d-2, D-411); an iio channel is compiled and run (107-h1,
 // D-403).
 TEST(IoDescribe, GpioAndIioChannelsAreCompiled) {
     const IoCompiled gpio =
         compile_io(lamp_tree("safe", "backend: gpio, chip: board-gpio"));
     ASSERT_TRUE(gpio.status.ok()) << gpio.errors;
     EXPECT_EQ(channel_binding(gpio.config.channels.at(0))->chip, "board-gpio");
-    EXPECT_NE(gpio.config.channels.at(0).not_run.find("gpio backend"),
-              std::string::npos);
+    EXPECT_EQ(gpio.config.channels.at(0).not_run.empty(),
+              SCADA_IO_GPIO_V2 != 0);
     EXPECT_EQ(gpio.warnings.find("CW-664"), std::string::npos);
     const IoCompiled iio = compile_io(io_tree(
         "backend: iio, device: adc0",

@@ -1019,30 +1019,22 @@ TEST(GpioBackend, AWriteOfNoOutputIsRefused) {
     EXPECT_EQ(fixture.kernel.sets, 0U);
 }
 
-// A `gpio` channel with an output is not run until the outputs come with
-// their fail-safe rules (107-c2b; D-345): compiled, no line requested.
-TEST(GpioBackend, AChannelWithAnOutputIsNotRun) {
-    const IoCompiled compiled = compile_io(test::io_tree(
-        GPIO_CHANNEL,
+// A `gpio` channel with an output is run (107-g3d-2; D-411): the compile
+// gives no reason against it, and the open requests its line.
+TEST(GpioBackend, AChannelWithAnOutputIsRunAndOpened) {
+    const std::string points =
         input("a", "1") +
-            "          - { name: lamp, access: rw, storage: volatile, "
-            "address: { line: 2, direction: output, at_start: safe } }\n",
-        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
-        "target: d1.lamp, no_feedback: true }\n"));
-    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-    EXPECT_NE(compiled.config.channels.at(0).not_run.find(
-                  "the gpio backend has no outputs in this build yet"),
-              std::string::npos)
-        << compiled.config.channels.at(0).not_run;
-    // A disabled channel is not run whatever it holds: no reason is kept.
-    const IoCompiled disabled = compile_io(test::io_tree(
-        "backend: gpio, chip: board, enabled: false",
         "          - { name: lamp, access: rw, storage: volatile, "
-        "address: { line: 2, direction: output, at_start: safe } }\n",
-        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
-        "target: d1.lamp, no_feedback: true }\n"));
-    ASSERT_TRUE(disabled.status.ok()) << disabled.errors;
-    EXPECT_TRUE(disabled.config.channels.at(0).not_run.empty());
+        "address: { line: 2, direction: output, at_start: safe } }\n";
+    Fixture fixture(points, GPIO_CHANNEL,
+                    "  - { name: lamp_cmd, area: a, safe_state: off, kind: "
+                    "single, target: d1.lamp, no_feedback: true }\n");
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    EXPECT_EQ(fixture.channel().not_run, "");
+    EXPECT_TRUE(driver::serves_outputs(fixture.channel()));
+    fixture.kernel.add_chip("gpiochip0", "board", 8);
+    EXPECT_EQ(fixture.open(), HalStatus::OK);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

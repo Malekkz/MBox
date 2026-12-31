@@ -3464,13 +3464,13 @@ TEST_F(IoOutputs, AnOutputGoneAtARestartThatWentSafeIsNotReported) {
     EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
-// A simulator channel with an input beside a `gpio` channel with an output,
-// whose outputs no build serves yet: the `gpio` channel is not run, as a
-// disabled one, with its record and the output's at ERROR; the simulator
-// channel opens and is read; the process runs on and stops cleanly (D-305,
-// amended by the committee's ruling on 107-e2 Q5). Stage 7 refuses such a
-// tree (CF-671), so this is a tree active before an upgrade.
-constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
+// A simulator channel with an input beside a `gpio` channel with an output
+// and `scan: helper`, whose outputs no build serves: the `gpio` channel is not
+// run, as a disabled one, with its record and the output's at ERROR; the
+// simulator channel opens and is read; the process runs on and stops cleanly
+// (D-305, amended by the committee's ruling on 107-e2 Q5). Stage 7 refuses such
+// a tree (CF-671), so this is a tree active before an upgrade.
+constexpr std::string_view SIM_BESIDE_HELPER_OUTPUT =
     "channels:\n"
     "  - protocol: io\n"
     "    file: drivers/io/c1.yaml\n"
@@ -3482,7 +3482,7 @@ constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
     "direction: input } }\n"
     "  - protocol: io\n"
     "    file: drivers/io/c2.yaml\n"
-    "    channel: { name: c2, backend: gpio, chip: board }\n"
+    "    channel: { name: c2, backend: gpio, chip: board, scan: helper }\n"
     "    devices:\n"
     "      - name: d2\n"
     "        points:\n"
@@ -3492,7 +3492,7 @@ constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
     "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, target: "
     "d2.lamp, no_feedback: true }\n";
 
-TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
+TEST_F(IoOutputs, AGpioHelperChannelWithAnOutputIsNotRunAndTheOthersRun) {
     sources = {"cmd"};
     with_requester({.sources = {"cmd"}});
     start_tagd(
@@ -3502,7 +3502,7 @@ TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
                      .owner = "io.scan",
                      .bool_tags = {"d2.lamp"},
                      .typed_tags = {{"lamp_cmd.failsafe", "int64"}}}});
-    add_active(1, ID_A, SIM_BESIDE_GPIO_OUTPUT);
+    add_active(1, ID_A, SIM_BESIDE_HELPER_OUTPUT);
     attach_again();
     ASSERT_FALSE(HasFatalFailure());
     launch_serving();
