@@ -261,6 +261,10 @@ struct DriverSettings {
     // For tests only: true makes the rebuild of a local reload fail on the
     // scan thread, as a build without memory does (C++ (f); d2d-2).
     std::function<bool()> local_rebuild_fault;
+    // For tests only: true keeps the main thread from finishing a move of a
+    // channel to a helper (D-410), so that it stays MOVING. A stop's polls
+    // never look at it.
+    std::function<bool()> move_hold;
     // For tests only: how the hold of the running configuration's file for
     // a reload through the detach fails (D-223, D-292). NONE: as the store
     // gives it. STORE: the store's open fails with an I/O error (passes);

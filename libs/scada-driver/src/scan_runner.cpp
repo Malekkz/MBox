@@ -946,7 +946,8 @@ Status ScanRunner::retime(ChannelThread& thread,
     return {};
 }
 
-std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
+std::int64_t ScanRunner::poll(std::int64_t now, bool open,
+                              bool moves) noexcept {
     if (opener_ == nullptr) {
         return NEVER_NS;
     }
@@ -958,7 +959,9 @@ std::int64_t ScanRunner::poll(std::int64_t now, bool open) noexcept {
     }
     // Before the opener: a move is not an open, and goes at every poll, a
     // stop's included (13.1; D-410).
-    finish_moves();
+    if (moves) {
+        finish_moves();
+    }
     const std::int64_t next = opener_->poll(now, open);
     if (log_ != nullptr) {
         // Each helper's start records, once it runs (D-359).
@@ -1454,6 +1457,15 @@ void ScanRunner::keep(KeptLines& kept) noexcept {
                 // and the next configuration reopens it (D-351, D-406).
                 kept.hold(index, nullptr, true);
                 continue;
+            }
+            // MOVING at a reload's pause (D-410; C++'s revised ruling on PR
+            // 683): the slow-call verdict stands, as at a generation's end.
+            // No helper holds the state (the poll that would give it one
+            // did not run): it is taken here as any open one's, the channel
+            // remembered as moved, and the new opener's hand-over places it
+            // on a helper.
+            if (opener_->slot(index).status() == OpenStatus::MOVING) {
+                note_moved(index, "none");
             }
             // A GONE answered after the scan's last cycle (D-406): before
             // the state is held as live, its helper's result is taken.

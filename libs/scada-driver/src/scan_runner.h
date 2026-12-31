@@ -551,7 +551,10 @@ public:
     // fail-safe journal (8.13.5, D-274). Returns the earliest retry still to
     // come, NEVER_NS without an opener. With `open` false no channel is
     // opened, the rest is done, and NEVER_NS is returned (D-354).
-    std::int64_t poll(std::int64_t now, bool open = true) noexcept;
+    // With `moves` false (tests only: a move held, d2d-2), the channels the
+    // scan set MOVING stay so.
+    std::int64_t poll(std::int64_t now, bool open = true,
+                      bool moves = true) noexcept;
     // Main thread, before channel `place.channel` takes a state handed over:
     // output `place` shows `seed` at its take-over (D-404).
     void seed(const OutputAt& place, const OutputSeed& seed) noexcept;
