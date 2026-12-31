@@ -19,6 +19,7 @@ scada_add_test(scada-io-unit-test KIND unit
     hal_test.cpp
     handover_test.cpp
     iio_backend_test.cpp
+    lock_watch_test.cpp
     process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
