@@ -231,10 +231,20 @@ public:
     // of each poll group into requests within the read rules (6.3), each
     // with its split form, and names the device's keep-alive and probe
     // requests (6.5, 7.4). `out.by_group` arrives with one empty list per
-    // poll group of the channel. Allocates.
+    // poll group of the channel. Allocates. OUT_OF_RANGE means only that
+    // points cannot be read within the request limits, as `plan_blocks`
+    // gives it (6.6; D-384); any other refusal uses another code.
     [[nodiscard]] virtual Status plan(const CompiledDevice& device,
                                       const ReadRules& rules,
                                       ReadPlan& out) const noexcept = 0;
+
+    // The CS code the compile gives an OUT_OF_RANGE refusal of `plan`
+    // (2.2, 17.1; #136 D-6, D-384): one of the protocol's own, 650 to 699.
+    // Any other value, and the default, is the framework's CF-641.
+    [[nodiscard]] virtual std::uint16_t plan_refusal_code() const noexcept {
+        return DEFAULT_PLAN_REFUSAL_CODE;
+    }
+    static constexpr std::uint16_t DEFAULT_PLAN_REFUSAL_CODE = 641;
 
     // Channel worker. Encodes one request into `out`, a buffer of the
     // framework sized at configure. Takes the next transaction id from
