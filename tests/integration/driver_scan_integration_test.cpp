@@ -723,10 +723,13 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
-    ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same",
-                              "--assume-realtime", "--slow-read-after", "2",
-                              "--slow-read-ms", "5", "--slow-read-count", "3",
-                              "--hold-moves", hold.string()}));
+    // Line 3 as the test sets it (`--input-file`), high to begin with.
+    const fs::path input = temp_dir() / "input";
+    std::ofstream(input) << "3 1\n";
+    ASSERT_TRUE(start_inputs(
+        {"--input-file", input.string(), "--reconfigure-same",
+         "--assume-realtime", "--slow-read-after", "2", "--slow-read-ms", "5",
+         "--slow-read-count", "3", "--hold-moves", hold.string()}));
     ASSERT_TRUE(reads("d1.button", 1));
     // MOVING: the requests stand still, so their tag, written only when it
     // changes, ages past the second at which counters are published.
@@ -755,7 +758,12 @@ TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
         EXPECT_LT(err.find(R"(MESSAGE_ID="io-channel-moved")"), err.find(MOVED))
             << err;
     }
-    EXPECT_TRUE(reads("d1.button", 1));
+    // Served by the new helper (SCADA on #687): the input changed after the
+    // reload reaches its tag both ways, not a value carried over.
+    std::ofstream(input) << "3 0\n";
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    std::ofstream(input) << "3 1\n";
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
     fs::remove(hold);
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
@@ -2259,6 +2267,48 @@ TEST_F(IoProcess, AChannelOnAHelperFollowsItsInputAfterALocalReload) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(stops());
+}
+
+// j0c. #687, SCADA's test 3: a reload in place that reorders the handed
+// channel's points (the same lines, new indexes) while the channel is on a
+// helper. Each tag shows its own line's value, never its neighbour's:
+// `button` follows line 3 and `other` line 4, both ways.
+TEST_F(IoProcess, AReorderedChannelOnAHelperShowsEachLineOnItsOwnTag) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "0"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    yaml.insert(yaml.find(backend) + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(reads("d1.other", 0));
+    // `other` first, then `button`: the same points and lines, reindexed.
+    const std::string button =
+        "          - { name: button, value_type: int64, address: { line: 3, "
+        "direction: input } }\n";
+    std::string reordered(yaml);
+    const std::size_t found = reordered.find(button);
+    ASSERT_NE(found, std::string::npos);
+    reordered.erase(found, button.size());
+    reordered.append(button);
+    add_active(2, ID_B, reordered);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "1"}));
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    EXPECT_TRUE(reads("d1.other", 1)) << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "0"}));
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
+    EXPECT_TRUE(reads("d1.other", 0)) << driver().err();
     EXPECT_TRUE(stops());
 }
 
