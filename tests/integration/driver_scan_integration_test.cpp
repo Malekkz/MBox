@@ -4072,6 +4072,97 @@ TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
         << driver().err();
 }
 
+// e2b. A generation change to a version over the descriptor limit (#107
+// 107-e2b; the SCADA ruling: G3 of DI 13.5, "cannot be used"). The new
+// version's file is read and refused before anything moves: every output
+// takes its on_shutdown, once, and the process stays up, refusing the
+// version (driver-config-refused, io-files-short) and waiting for the next
+// one; the running record keeps the version last served. B is A with `c2`,
+// ten inputs of an IIO device, and a tag more: with the one source, A needs
+// at most 51 descriptors (28, the state, 17 queue files, 4 of the command
+// thread, 1 link), B after A 62 (2 links, 10 attributes).
+std::string with_iio_channel(std::string yaml) {
+    std::string c2 =
+        "  - protocol: io\n"
+        "    file: drivers/io/c2.yaml\n"
+        "    channel: { name: c2, backend: iio, device: adc }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        points:\n";
+    for (int at = 0; at < 10; ++at) {
+        c2 += "          - { name: a" + std::to_string(at) +
+              ", value_type: float64, address: { channel: in_voltage" +
+              std::to_string(at) + " } }\n";
+    }
+    yaml.insert(yaml.find("outputs:\n"), c2);
+    return yaml;
+}
+
+class IoOutputFilesLimit : public IoOutputChange {
+protected:
+    // To a new generation of `yaml` with c2, over the limit.
+    void to_a_generation_over_the_limit(const std::string& yaml) {
+        ChannelTags analog{.name = "c2", .tags = {}, .owner = "io.scan"};
+        for (int at = 0; at < 10; ++at) {
+            analog.typed_tags.emplace_back("d2.a" + std::to_string(at),
+                                           "float64");
+        }
+        prepare_tag_set({more_tags(), analog});
+        ASSERT_FALSE(HasFatalFailure());
+        add_active(2, ID_B, with_iio_channel(yaml));
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"))
+            << driver().err();
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-generation-unread")",
+                                     R"(REASON="refused")"}))
+            << err;
+        EXPECT_TRUE(has(std::string(record_of(
+                            err, R"(MESSAGE_ID="driver-config-refused")")),
+                        "io-files-short"))
+            << err;
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-files-short")", R"(ESTIMATE="62")",
+                  R"(LIMIT="56")", R"(FIRST="no")"}))
+            << err;
+        // The record keeps the version last served; the process is up.
+        EXPECT_TRUE(has(record(), ID_A)) << record();
+        EXPECT_FALSE(driver().wait_for_exit(std::chrono::milliseconds(200)));
+    }
+};
+
+// The output whose on_shutdown is safe: its safe value written once.
+TEST_F(IoOutputFilesLimit, AGenerationOverTheLimitWritesASafeOutputSafe) {
+    driver_nofile = 56;
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    to_a_generation_over_the_limit(std::string(SIM_OUTPUT));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+}
+
+// The output whose on_shutdown is hold: not written, and named no longer
+// controlled (Q3 on #528).
+TEST_F(IoOutputFilesLimit, AGenerationOverTheLimitLeavesAHeldOutputNamed) {
+    driver_nofile = 56;
+    start_outputs(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    to_a_generation_over_the_limit(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-output-uncontrolled")", R"(OUTPUT="other_cmd")"}))
+        << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{});
+}
+
 // p4. G6 (CS 13.5): no version of the new generation can be run, so the
 // limit passes: the kept output goes safe once, journalled, and stays there
 // when a version runs again.
