@@ -152,6 +152,18 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     or released: a helper serves no output (DI 13.1, D-411). The record is
     `io-outputs-not-served` at ERROR, with CHANNEL, OUTPUT and REASON, once
     per reason.
+  - **Refused for good** (DI 13.5, `REFUSED`; #675, D-416). An open that no
+    retry can change answers REFUSED: such an output, a channel that is not
+    the backend's, a chip label of 32 bytes or more, a kernel with no GPIO,
+    one whose chips all lack the character device, and one without the
+    version 2 interface (ENOTTY, or EINVAL from the line-info probe). The
+    record is at ERROR with REMEDY: fix the configuration or the unit, then
+    commit or restart `scada-io`. `scada-io` tries again only at the
+    channel's maximum back-off; the stop step does not try again and fails.
+    These stay FAILED, tried again at the back-off: a line in use (EBUSY),
+    EPERM or EACCES, a line request's EINVAL, some chips without the
+    character device yet (one being registered), and a chip's bus that
+    could not be read.
   - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
     A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
     line gives the kernel no interrupt) is made again with a debounce of 0

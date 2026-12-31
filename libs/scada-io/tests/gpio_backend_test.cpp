@@ -5,6 +5,7 @@
 // line requests and their settings, the read of the cycle, and the release
 // of every line.
 
+#include "gpio_backend.h"
 #include "gpio_fake_kernel.h"
 #include "gpio_fixture.h"
 #include "gpio_uapi.h"
@@ -121,6 +122,33 @@ TEST(GpioBackend, TheInputsOfAChipFoundByItsLabelAreRequested) {
     ASSERT_EQ(fixture.kernel.requests_made.size(), 1U);
     EXPECT_EQ(gpio::name_of(fixture.kernel.requests_made[0].consumer),
               "scada-io");
+}
+
+// A channel the gpio backend is given that is not one of its own is refused
+// for good (#675): its binding will not change while the process runs.
+TEST(GpioBackend, AChannelNotOfTheBackendIsRefused) {
+    const Fixture fixture(input("a", "1"), "backend: simulator");
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    std::unique_ptr<driver::HalChannelState> state;
+    const detail::GpioOpened opened = detail::gpio_open(
+        fixture.kernel, fixture.channel(), driver::OpenKind::START, state);
+    EXPECT_EQ(opened.status, HalStatus::REFUSED);
+    EXPECT_EQ(opened.reason, "not a gpio channel");
+    EXPECT_EQ(state, nullptr);
+}
+
+// A chip being registered lacks its `dev` for a moment: FAILED, which the
+// back-off retries, and the retry opens once every chip has it (#675).
+TEST(GpioBackend, AChipWithoutItsDeviceYetIsRetriedAndOpened) {
+    Fixture fixture(THREE_INPUTS);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    two_chips(fixture.kernel);
+    fixture.kernel.support_is = gpio::Support::SOME_WITHOUT_CDEV;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(fixture.state, nullptr);
+    fixture.kernel.support_is = gpio::Support::OK;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // Its reads follow the lines, by the point's index within the channel;
@@ -360,25 +388,33 @@ INSTANTIATE_TEST_SUITE_P(
                  [](FakeKernel& kernel) {
                      kernel.support_is = gpio::Support::NO_GPIO;
                  },
-                 HalStatus::FAILED, "the kernel has no GPIO"},
+                 HalStatus::REFUSED, "the kernel has no GPIO"},
         OpenCase{"NoCharacterDevice", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      kernel.support_is = gpio::Support::NO_CDEV;
                      board_of_8(kernel);
                  },
-                 HalStatus::FAILED, "has no character device"},
+                 HalStatus::REFUSED, "has no character device"},
+        // Some chips have their `dev` and one not: one being registered,
+        // which a retry may find (#675).
+        OpenCase{"SomeChipsWithoutTheirDevice", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.support_is = gpio::Support::SOME_WITHOUT_CDEV;
+                     board_of_8(kernel);
+                 },
+                 HalStatus::FAILED, "has no character device yet"},
         OpenCase{"NoVersion2", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      board_of_8(kernel);
                      kernel.line_info_error = ENOTTY;
                  },
-                 HalStatus::FAILED, "no version 2"},
+                 HalStatus::REFUSED, "no version 2"},
         OpenCase{"NoVersion2ByName", input("a", "line1"), "",
                  [](FakeKernel& kernel) {
                      board_of_8(kernel);
                      kernel.line_info_error = EINVAL;
                  },
-                 HalStatus::FAILED, "no version 2"},
+                 HalStatus::REFUSED, "no version 2"},
         OpenCase{"NoChipOfTheLabel", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      kernel.add_chip("gpiochip0", "other", 8);
@@ -420,7 +456,7 @@ INSTANTIATE_TEST_SUITE_P(
                  input("a", "1"),
                  "",
                  board_of_8,
-                 HalStatus::FAILED,
+                 HalStatus::REFUSED,
                  "the chip label has more than 31 bytes, the kernel's limit",
                  {},
                  lengthen_chip_label},
@@ -443,6 +479,18 @@ INSTANTIATE_TEST_SUITE_P(
                  },
                  HalStatus::FAILED,
                  "may not be requested: EACCES (the device's group or "
+                 "permissions)",
+                 "a"},
+        // EPERM too: an administrator may grant it while the unit runs, so
+        // it stays FAILED (#675).
+        OpenCase{"NotPermittedByThePolicy", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = EPERM;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "may not be requested: EPERM (the device's group or "
                  "permissions)",
                  "a"},
         // A refused debounce is retried without it (D-350); a retry refused

@@ -80,15 +80,28 @@ public:
                 return Support::NO_GPIO;
             }
             // A chip registered without the character device has no `dev`
-            // attribute.
+            // attribute; one being registered may lack it for a moment, so
+            // only when no chip has it is the device missing for good (#675).
+            bool with = false;
+            bool without = false;
             for (std::filesystem::directory_iterator each(GPIO_DEVICES, error),
                  end;
                  !error && each != end; each.increment(error)) {
                 const std::string name = each->path().filename().string();
-                if (chip_name(name) &&
-                    !std::filesystem::exists(each->path() / "dev", error)) {
-                    return Support::NO_CDEV;
+                if (!chip_name(name)) {
+                    continue;
                 }
+                std::error_code looked;
+                if (std::filesystem::exists(each->path() / "dev", looked)) {
+                    with = true;
+                } else {
+                    without = true;
+                    // A failed read says nothing for good: not NO_CDEV.
+                    with = with || static_cast<bool>(looked);
+                }
+            }
+            if (without) {
+                return with ? Support::SOME_WITHOUT_CDEV : Support::NO_CDEV;
             }
         } catch (const std::bad_alloc&) {
             // Unknown: the lookup of the chips says more.
@@ -162,8 +175,9 @@ public:
         return ::ioctl(held_lines, SET_CONFIG, &config) == 0 ? 0 : errno;
     }
 
-    [[nodiscard]] Bus bus(std::string_view name) const noexcept override {
-        return chip_bus(SYSTEM_FILE_SYSTEM, name);
+    [[nodiscard]] Bus bus(std::string_view name,
+                          bool& read) const noexcept override {
+        return chip_bus(SYSTEM_FILE_SYSTEM, name, read);
     }
 
     void close(int descriptor) const noexcept override {
@@ -187,7 +201,9 @@ public:
 
 }  // namespace
 
-Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
+Bus chip_bus(std::string_view sysfs_root, std::string_view name,
+             bool& read) noexcept {
+    read = true;
     if (!chip_name(name)) {
         return Bus::UNKNOWN;
     }
@@ -197,6 +213,7 @@ Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
         const std::filesystem::path device = std::filesystem::canonical(
             base / CHIP_LINKS / std::filesystem::path(name), error);
         if (error) {
+            read = false;
             return Bus::UNKNOWN;
         }
         // Where the walk ends, as the walk sees it (a test's tree may sit
@@ -204,6 +221,7 @@ Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
         const std::filesystem::path root =
             std::filesystem::weakly_canonical(base / ALL_DEVICES, error);
         if (error) {
+            read = false;
             return Bus::UNKNOWN;
         }
         // A device outside `devices` is none the walk can place: what lies
@@ -218,10 +236,10 @@ Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
              above != root && above.has_relative_path() &&
              above != above.parent_path();
              above = above.parent_path()) {
-            std::error_code read;
+            std::error_code link;
             const std::filesystem::path bus =
-                std::filesystem::read_symlink(above / "subsystem", read);
-            if (read) {
+                std::filesystem::read_symlink(above / "subsystem", link);
+            if (link) {
                 continue;  // a directory that is no device of a bus
             }
             if (bus.filename() != PLATFORM_BUS) {
@@ -231,8 +249,14 @@ Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
         }
         return platform ? Bus::PLATFORM : Bus::UNKNOWN;
     } catch (const std::bad_alloc&) {
+        read = false;
         return Bus::UNKNOWN;
     }
+}
+
+Bus chip_bus(std::string_view sysfs_root, std::string_view name) noexcept {
+    bool read = true;
+    return chip_bus(sysfs_root, name, read);
 }
 
 const Kernel& system_kernel() noexcept {

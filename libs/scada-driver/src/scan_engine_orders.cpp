@@ -429,9 +429,9 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
     // no call, and its orders are answered as not written.
     HalStatus status = HalStatus::GONE;
     if (channel.state != nullptr) {
-        status =
+        status = cycle_status(
             hal_->write_outputs(*channel.served.compiled, scan_state(channel),
-                                channel.writes, channel.results);
+                                channel.writes, channel.results));
     }
     const std::int64_t last_sent = clock_->monotonic_ns();
     return apply_writes(channel, status, first_sent, last_sent,

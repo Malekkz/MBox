@@ -284,8 +284,18 @@ void KeptLines::release_channel(Held& held, const CompiledConfig& next,
         log_reopened(channel.name);
         return;
     }
-    if (hal_->release_lines(old, channel, handover.changes, *held.state) !=
-        HalStatus::OK) {
+    const HalStatus released =
+        hal_->release_lines(old, channel, handover.changes, *held.state);
+    if (released == HalStatus::REFUSED) {
+        // `next` asks of this unit what its backend cannot serve (13.5;
+        // #675): no line was released, and it is no defect, so no fallback
+        // is counted. Closed and opened again, which answers REFUSED and is
+        // logged once there.
+        close_held(held);
+        reopens_.push_back(handover.new_channel);
+        return;
+    }
+    if (released != HalStatus::OK) {
         fall_back(held, channel.name, "release_lines answered FAILED",
                   failures);
     }

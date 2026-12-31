@@ -51,6 +51,7 @@ using SimText = std::array<char, SIM_TEXT_BYTES>;
 inline constexpr std::uint32_t SIM_OPEN_OK = 0;
 inline constexpr std::uint32_t SIM_OPEN_FAILED = 1;
 inline constexpr std::uint32_t SIM_OPEN_ABSENT = 2;
+inline constexpr std::uint32_t SIM_OPEN_REFUSED = 3;  // #675
 
 // Values of `SimLine::write_mode`.
 inline constexpr std::uint32_t SIM_WRITE_APPLY = 0;
