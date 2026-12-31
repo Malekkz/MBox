@@ -161,6 +161,24 @@ public:
         const driver::DriverConfig& config, driver::CompiledConfig& out,
         driver::ConfigErrors& errors) const noexcept override;
 
+    // Main thread (driver::Hal::admit; #107 107-e2b). `next` is admitted when
+    // the most descriptors the process holds while serving it, having
+    // served `running` (estimate_files), fit RLIMIT_NOFILE's soft limit,
+    // which `raise_files_limit` raised to the hard one before the first
+    // call. Otherwise RESOURCE_EXHAUSTED, "io-files-short: ...", the reason
+    // a refusal names, after the ERROR `io-files-short` with ESTIMATE and
+    // LIMIT (DI 11.3). Without
+    // memory for the estimate: admitted, with a WARNING, since memory is no
+    // limit that a refusal would keep.
+    [[nodiscard]] Status admit(
+        const driver::CompiledConfig* running,
+        const driver::CompiledConfig& next) const noexcept override;
+
+    // Tests: the limit `admit` compares with, in place of RLIMIT_NOFILE.
+    void limit_files_for_test(std::uint64_t limit) noexcept {
+        files_limit_ = limit;
+    }
+
     // Main thread, outside the cycle. A simulator channel's lines at their
     // `at_start` level: `safe` at the output's safe state (in the shared
     // state, a write reported as SAFE), `hold` at the level last written
@@ -356,6 +374,8 @@ private:
     const iio::Sysfs* iio_;
     // The check mode's: the compile is stage 7's (CF-671).
     bool checking_ = false;
+    // A test's descriptor limit for `admit`; 0: RLIMIT_NOFILE's.
+    std::uint64_t files_limit_ = 0;
     // The reason of each `gpio` or `iio` channel's last failed open, by
     // channel (names are unique): its record is written once per change.
     // Main thread only.

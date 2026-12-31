@@ -60,7 +60,7 @@ struct FileEstimate {
 // Helper threads hold none (their mailbox is atomic), and the set retired
 // during a rebuild holds none (its lines are released or kept, D-404). A
 // channel not opened (disabled, or not run, DI 11.3) has none.
-[[nodiscard]] FileEstimate estimate_files(
-    const driver::CompiledConfig* running, const driver::CompiledConfig& next);
+[[nodiscard]] FileEstimate estimate_files(const driver::CompiledConfig* running,
+                                          const driver::CompiledConfig& next);
 
 }  // namespace scada::io

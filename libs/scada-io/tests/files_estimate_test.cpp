@@ -2,10 +2,10 @@
 // opens it, the gpio packing as gpio_open's, and a reload at the larger of
 // a channel's two counts.
 
+#include "scada/io/files_estimate.h"
 #include "io_fixture.h"
 #include "scada/driver/compiled.h"
 #include "scada/io/binding.h"
-#include "scada/io/files_estimate.h"
 
 #include <gtest/gtest.h>
 
@@ -108,20 +108,19 @@ constexpr const char* GPIO = "backend: gpio, chip: board";
 
 TEST(FilesEstimate, AGpioChannelPacksItsInputsAsTheOpenDoes) {
     // 64 lines of the same flags: one request, and the chip.
-    EXPECT_EQ(estimate_files(nullptr, compiled(GPIO, inputs(64)).config)
-                  .channels,
-              2U);
+    EXPECT_EQ(
+        estimate_files(nullptr, compiled(GPIO, inputs(64)).config).channels,
+        2U);
     // 65: two requests.
-    EXPECT_EQ(estimate_files(nullptr, compiled(GPIO, inputs(65)).config)
-                  .channels,
-              3U);
+    EXPECT_EQ(
+        estimate_files(nullptr, compiled(GPIO, inputs(65)).config).channels,
+        3U);
 }
 
 TEST(FilesEstimate, DistinctDebouncePeriodsSplitARequestPastTenAttributes) {
     std::string points;
     for (int at = 0; at < 11; ++at) {
-        points += inputs(1, at,
-                         ", debounce: " + std::to_string(at + 1) + "ms");
+        points += inputs(1, at, ", debounce: " + std::to_string(at + 1) + "ms");
     }
     // Eleven distinct periods: ten attributes fill the first request.
     EXPECT_EQ(estimate_files(nullptr, compiled(GPIO, points).config).channels,

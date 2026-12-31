@@ -489,6 +489,8 @@ int exit_status(RunEnd end) noexcept {
             return EXIT_OK;
         case RunEnd::STALLED:
             return EXIT_STALL;
+        case RunEnd::LIMIT_SHORT:
+            return EXIT_LIMIT;
         case RunEnd::FAILED:
             break;
     }
@@ -1468,6 +1470,9 @@ private:
     // (the memory bound), and the recovery onto the held file (D-223).
     bool fallback_memory_ = false;
     bool recovering_ = false;
+    // A configuration has been served since the process started: a later
+    // admission refused is a refused version, not a refused start.
+    bool served_once_ = false;
     // A load that keeps failing for a reason that passes (D-320), and an
     // episode kept through the recovery of 11B, which applies the running
     // configuration, not the one failing.
@@ -3377,6 +3382,16 @@ detail::ChannelEnd Driver::Impl::new_version_end(
         result->loaded.config == nullptr) {
         return unread_end("unreadable", result->loaded.reason);
     }
+    if (hal_ != nullptr) {
+        // The HAL's admission, before D-404's step 0: a version the process
+        // cannot run cannot be used, and every output takes its on_shutdown
+        // (13.5's rule for a file that cannot be used; DI 0.xx).
+        if (const Status admitted =
+                hal_->admit(config_, *result->loaded.config);
+            !admitted.ok()) {
+            return unread_end("refused", admitted.message());
+        }
+    }
     try {
         detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
         if (hal_ != nullptr) {
@@ -4380,6 +4395,10 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     fallback_applied();
     reload_settled();
     waiting_for(RUNNING_STATUS, LogLevel::INFO, "driver-ready");
+    served_once_ = true;
+    if (settings_.served) {
+        settings_.served();
+    }
     return {};
 }
 
@@ -4631,6 +4650,15 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         result.loaded.config == nullptr) {
         refuse_reload(reason);
         return;
+    }
+    if (hal_ != nullptr && config_ != nullptr) {
+        // The HAL's admission, before the plan and the build (DI 0.xx): the
+        // running configuration stays.
+        if (const Status admitted = hal_->admit(config_, *result.loaded.config);
+            !admitted.ok()) {
+            refuse_reload(admitted.message());
+            return;
+        }
     }
     reload_->loaded_ns = scada::monotonic_ns();
     reload_->config = std::move(result.loaded.config);
@@ -5426,6 +5454,9 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
                 " until restart",
             {{"MESSAGE_ID", "driver-pending-writes-capped"},
              {"CHANNEL", config_->channels[capped.channel].name}});
+    }
+    if (settings_.served) {
+        settings_.served();
     }
 }
 
@@ -6621,6 +6652,27 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
     }
     unreadable_.clear();
     backoff_ = 0;
+    if (result->loaded.outcome == LoadOutcome::LOADED &&
+        result->loaded.config != nullptr && hal_ != nullptr) {
+        // The HAL's admission, before anything of the version is used
+        // (DI 0.xx): the first version refused ends the run; a later one,
+        // after a generation change, is refused and waited past.
+        const Status admitted = hal_->admit(served_once_ ? config_ : nullptr,
+                                            *result->loaded.config);
+        if (!admitted.ok()) {
+            if (!served_once_) {
+                failure = admitted;
+                return start_failed(RunEnd::LIMIT_SHORT, failure);
+            }
+            result->loaded.outcome = LoadOutcome::REFUSED;
+            result->loaded.config.reset();
+            try {
+                result->loaded.reason = std::string(admitted.message());
+            } catch (const std::bad_alloc&) {
+                result->loaded.reason.clear();
+            }
+        }
+    }
     if (result->loaded.outcome != LoadOutcome::LOADED) {
         refuse(*result);
         wait_in(StorePhase::REFUSED);
