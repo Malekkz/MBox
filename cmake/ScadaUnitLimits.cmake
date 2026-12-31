@@ -10,6 +10,15 @@
 # The module only defines functions and the table, so a script run with -P
 # can include it (the render test, tests/install).
 
+# The LimitMEMLOCK of scada-io's unit, in bytes (D-312, amended by #107
+# 107-d2d-2, the Linux systems ruling): at least twice the highest VmLck peak
+# of an event that holds two copies (a generation change, a live reload),
+# measured in the perf build with MALLOC_ARENA_MAX=1 at the size limit with
+# the most outputs, rounded up to the next 32 MiB. 107-e2's unit takes it
+# from here, and scada-io-memory-perf-test fails a peak above half of it,
+# so the two cannot disagree.
+set(SCADA_IO_LIMIT_MEMLOCK_BYTES 301989888)  # 288 MiB
+
 # scada_unit_limits(<service> [RTPRIO <priority>] [MEMLOCK <bytes>])
 #
 # Records the limits of the unit <service>.service: LimitRTPRIO, the highest

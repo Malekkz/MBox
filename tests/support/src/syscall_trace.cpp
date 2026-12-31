@@ -211,7 +211,8 @@ void record_thread_stop(pid_t tid, std::string_view name, Followed& thread,
         // In range: a system call number is small.
         result.threads.at(*thread.record)
             .push_back(ThreadCall{.number = static_cast<long>(entry.nr),
-                                  .first = first});
+                                  .first = first,
+                                  .second = entry.args[1]});
     }
     thread.naming = entry.nr == SYS_prctl && first == PR_SET_NAME;
 }

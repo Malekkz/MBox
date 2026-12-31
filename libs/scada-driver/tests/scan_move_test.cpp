@@ -152,6 +152,38 @@ protected:
         ASSERT_EQ(slot_.status(), OpenStatus::MOVING);
         lines_.forbid_calls = true;
     }
+    // A rebuild in place (d2d-2): an engine over the same channel, `slot`
+    // handed its open state, that carries this one's state (`carry_from`)
+    // and replaces it, its slow-call rule armed.
+    void rebuild_onto(detail::ChannelSlot& slot) {
+        // The rebuilt engine, over the same channel, handed the open state.
+        slot.hand_over(state_.get(), false, test::TEST_CALL_BOUND_NS,
+                       TakeOver::HANDED, true);
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .slot = &slot,
+                        .mailbox = &mailbox_,
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto made =
+            ScanEngine::create(hal_, channels, clock_,
+                               detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                                        .journal_capacity = 64},
+                               false);
+        ASSERT_TRUE(made.ok());
+        std::unique_ptr<ScanEngine> next = std::move(made).value();
+        std::vector<detail::EngineCarry> carry(1);
+        carry.front().old_channel = 0;
+        for (std::uint32_t point = 0;
+             point < config_.channels.at(0).devices.at(0).points.size();
+             ++point) {
+            carry.front().old_points.push_back(point);
+        }
+        next->carry_from(*engine_, carry);
+        next->arm_slow_rule(true);
+        engine_ = std::move(next);
+    }
     // `count` scans a period apart.
     void scans(int count) {
         for (int each = 0; each < count; ++each) {
@@ -276,6 +308,25 @@ TEST_F(ScanMoveTest, TheRuleMovesTheChannelAtTheEndOfTheCycleItHeldIn) {
     EXPECT_EQ(slot_.status(), OpenStatus::MOVING);
     EXPECT_TRUE(counts().move_wanted);
     EXPECT_EQ(counts().move_window_cycles, 2U);
+}
+
+// A reload in place (d2d-2; C++'s ruling on PR 683): the rebuilt engine's
+// slow-call window starts empty, as a generation change's does; the carry
+// keeps the channel's state, not its slow calls. Two slow reads before the
+// rebuild and one after move nothing; three after it do, and the rebuilt
+// engine's count holds only its own.
+TEST_F(ScanMoveTest, ARebuildStartsTheSlowCallWindowAgain) {
+    slow_scans(2);
+    ASSERT_EQ(slot_.status(), OpenStatus::OPEN);
+    detail::ChannelSlot next_slot;
+    rebuild_onto(next_slot);
+    scan();  // taken over
+    slow_scans(1);
+    EXPECT_EQ(next_slot.status(), OpenStatus::OPEN);
+    EXPECT_EQ(engine_->counts(0).scan_slow_calls, 1U);
+    slow_scans(2);
+    EXPECT_EQ(next_slot.status(), OpenStatus::MOVING);
+    EXPECT_EQ(engine_->counts(0).scan_slow_calls, 3U);
 }
 
 // While MOVING the scan makes no HAL call on the channel, whatever the
