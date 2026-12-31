@@ -1570,12 +1570,13 @@ HelperStart ScanRunner::to_helper(std::size_t index,
     // While a rebuild is prepared (#687), only its new opener places a
     // channel (the old one is paused): the helper is the new records', built
     // on their channel and mailbox, and moves with them at `take()`.
+    Records* const next = next_.get();
     std::vector<std::unique_ptr<HelperThread>>& helpers =
-        next_ != nullptr ? next_->helpers : helpers_;
+        next != nullptr ? next->helpers : helpers_;
     const std::span<const CompiledChannel> channels =
-        next_ != nullptr ? next_->channels : channels_;
+        next != nullptr ? next->channels : channels_;
     ChannelOpener* const opener =
-        next_ != nullptr ? next_->opener.get() : opener_.get();
+        next != nullptr ? next->opener.get() : opener_.get();
     if (index >= helpers.size() || index >= channels.size() ||
         scan_ == nullptr || clock_ == nullptr || opener == nullptr) {
         // No thread can be made without its setup.
