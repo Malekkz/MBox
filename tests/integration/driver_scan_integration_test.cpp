@@ -2222,6 +2222,46 @@ TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
     ASSERT_TRUE(stops());
 }
 
+// j0b. #687: a reload in place hands a channel on a helper over to the
+// rebuilt scan, whose opener places it on a helper again. That helper is
+// the new records' (their channel and mailbox), so the input followed after
+// the reload, both ways, reaches its tag through it. Before the fix it was
+// built from the old records and destroyed at the swap while it held the
+// handed state.
+TEST_F(IoProcess, AChannelOnAHelperFollowsItsInputAfterALocalReload) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    yaml.insert(yaml.find(backend) + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    constexpr std::string_view ON_HELPER = R"(CHANNEL="c1" PLACEMENT="helper")";
+    ASSERT_TRUE(logs(driver(), ON_HELPER)) << driver().err();
+    // A slower reconnect: a reload in place (D-404), the channel handed over.
+    std::string slower(yaml);
+    constexpr std::string_view KEY = "max: 2s";
+    slower.replace(slower.find(KEY), KEY.size(), "max: 3s");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, ON_HELPER) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(stops());
+}
+
 // j1. Started under SCHED_BATCH (it needs no privilege, and stands for a
 // real-time policy), scada-tagd and scada-io each put their main thread
 // under the normal scheduler first, so no thread of theirs stays under the

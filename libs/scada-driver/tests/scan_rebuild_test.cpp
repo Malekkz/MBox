@@ -653,6 +653,37 @@ TEST_F(ScanRunnerRebuild,
     EXPECT_TRUE(runner_.release_retired());
 }
 
+// #687: a state handed over to the rebuild, for a channel the new
+// configuration has past the old one's count, placed on a helper. The
+// helper is the new records' (prepared aside), so the placement is taken,
+// the channel is served through it after the swap, and nothing reopens it:
+// the only open after the hand-over is the new opener's of channel 0.
+// Before the fix the old records had no helper for index 1: the placement
+// was refused and the channel closed and opened again.
+TEST_F(ScanRunnerRebuild, AStateHandedOntoAHelperPastTheOldCountIsServed) {
+    ASSERT_TRUE(runner_.pause());
+    ASSERT_TRUE(eventually([&] { return runner_.paused(); }));
+    ASSERT_TRUE(runner_.prepare_rebuild(next_.config.channels).ok());
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(
+        hal_.open_channel(next_.config.channels.at(1), OpenKind::START, state),
+        HalStatus::OK);
+    const std::uint32_t opens = lines_.opens;
+    lines_.placement.helper = true;
+    EXPECT_EQ(runner_.adopt_handed(1, std::move(state)), nullptr);
+    std::vector<detail::ScanBegin> begins = one_channel_begin();
+    begins.push_back(one_channel_begin().front());
+    ASSERT_TRUE(runner_
+                    .start_rebuild(next_.config.channels, std::move(begins), {},
+                                   0, nullptr)
+                    .ok());
+    ASSERT_TRUE(polled_until([&] { return !runner_.rebuilding(); }));
+    EXPECT_TRUE(polled_until([&] { return scan().counts(1).reads > 2; }));
+    EXPECT_TRUE(polled_until([&] { return lines_.opens > opens; }));
+    EXPECT_EQ(lines_.opens, opens + 1);  // channel 0's, never channel 1's
+    EXPECT_TRUE(runner_.release_retired());
+}
+
 // C++'s V3 on PR 682, the same with something due during the pause: the
 // scan is paused before the runner's first poll, so its channel's open is
 // due. The polls during the pause make no open and no record; the first

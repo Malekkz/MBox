@@ -703,7 +703,9 @@ private:
                   std::int64_t start_ns) noexcept;
     void give_up(std::size_t index, std::unique_ptr<HelperThread>& helper,
                  std::int64_t start_ns) noexcept;
-    void log_helper_started(std::size_t index) noexcept;
+    // `channel`: its name, of the records the helper was built from (#687).
+    void log_helper_started(std::string_view channel,
+                            std::size_t index) noexcept;
     // `io.h` and at most ten digits.
     static constexpr std::size_t HELPER_NAME_BYTES = 16;
     // `io.h<index>`, the helper's thread name, in `name`'s storage.
