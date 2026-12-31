@@ -486,6 +486,15 @@ struct Served {
     bool in_gpio_build;  // served where the build has the gpio backend
     bool in_any_build;
 };
+// `errors` has `code` once, with `text` in its line.
+void expect_once(const std::string& errors, std::string_view code,
+                 const std::string& text) {
+    const std::size_t first = errors.find(code);
+    ASSERT_NE(first, std::string::npos) << errors;
+    EXPECT_EQ(errors.find(code, first + 1), std::string::npos) << errors;
+    EXPECT_NE(errors.find(text), std::string::npos) << errors;
+}
+
 class ServedOutputs : public ::testing::TestWithParam<Served> {};
 
 TEST_P(ServedOutputs, TheCheckAndTheRunTimeCompileAgree) {
@@ -499,15 +508,11 @@ TEST_P(ServedOutputs, TheCheckAndTheRunTimeCompileAgree) {
     EXPECT_EQ(run.errors.find("CF-671"), std::string::npos) << run.errors;
     const IoCompiled checked = compile_io(tree, std::nullopt, true);
     EXPECT_EQ(checked.status.ok(), served) << checked.errors;
-    const std::size_t first = checked.errors.find("CF-671");
-    EXPECT_EQ(first == std::string::npos, served) << checked.errors;
-    if (!served) {
-        EXPECT_EQ(checked.errors.find("CF-671", first + 1), std::string::npos)
-            << checked.errors;
-        EXPECT_NE(
-            checked.errors.find("channel c1: output lamp_cmd: " + not_run),
-            std::string::npos)
-            << checked.errors;
+    if (served) {
+        EXPECT_EQ(checked.errors, "");
+    } else {
+        expect_once(checked.errors, "CF-671",
+                    "channel c1: output lamp_cmd: " + not_run);
     }
 }
 
@@ -530,14 +535,10 @@ TEST(IoDescribe, AGpioOutputInAnEveryCycleChannelIsCw673) {
     for (const bool checking : {false, true}) {
         const IoCompiled warned =
             compile_io(lamp_tree("safe", every), std::nullopt, checking);
-        const std::size_t first = warned.warnings.find("CW-673");
-        ASSERT_NE(first, std::string::npos) << warned.warnings;
-        EXPECT_EQ(warned.warnings.find("CW-673", first + 1), std::string::npos);
-        EXPECT_NE(warned.warnings.find("channel c1: output lamp_cmd: on an "
-                                       "I2C, SPI or USB chip a hung bus"),
-                  std::string::npos)
-            << warned.warnings;
-        EXPECT_NE(warned.warnings.find("CW-660"), std::string::npos);
+        expect_once(warned.warnings, "CW-673",
+                    "channel c1: output lamp_cmd: on an I2C, SPI or USB chip "
+                    "a hung bus");
+        expect_once(warned.warnings, "CW-660", "channel c1: every_cycle");
     }
     const std::string button =
         "          - { name: button, address: { line: 3, direction: input } "

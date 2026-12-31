@@ -103,6 +103,15 @@ struct Visited {
     bool files_open_at_the_end = false;
     // NOLINTEND(misc-non-private-member-variables-in-classes)
 
+    // `seeks` but those that a thread makes about its name.
+    static std::map<int, std::size_t> of_the_threads(
+        std::map<int, std::size_t> seeks) {
+        std::erase_if(seeks, [](const auto& each) {
+            return each.first > FIRST_TRACED_FD || each.first < MAIN_FD;
+        });
+        return seeks;
+    }
+
     void visit(const scada::test::CallStop& stop) {
         using Kind = scada::test::CallStop::Kind;
         if (stop.kind == Kind::ENDING) {
@@ -136,11 +145,12 @@ TEST(ThreadTrace, EveryCallIsVisitedAtItsEntryAndItsReturn) {
     EXPECT_EQ(result.exit_code, 7);
     EXPECT_EQ(seen.endings, 1U);
     EXPECT_TRUE(seen.files_open_at_the_end);
-    for (const int descriptor :
-         {FIRST_TRACED_FD, SECOND_TRACED_FD, OTHER_FD, MAIN_FD}) {
-        EXPECT_EQ(seen.entered[descriptor], SEEKS) << descriptor;
-        EXPECT_EQ(seen.refused[descriptor], SEEKS) << descriptor;
-    }
+    const std::map<int, std::size_t> every{{FIRST_TRACED_FD, SEEKS},
+                                           {SECOND_TRACED_FD, SEEKS},
+                                           {OTHER_FD, SEEKS},
+                                           {MAIN_FD, SEEKS}};
+    EXPECT_EQ(Visited::of_the_threads(seen.entered), every);
+    EXPECT_EQ(Visited::of_the_threads(seen.refused), every);
 }
 
 TEST(ThreadTrace, AProgramThatDoesNotStartIsNotTraced) {

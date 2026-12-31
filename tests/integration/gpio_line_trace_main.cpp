@@ -161,8 +161,11 @@ private:
                     std::next(offsets.begin(),
                               static_cast<std::ptrdiff_t>(made->num_lines)));
         for (const std::uint32_t offset : held) {
-            done_.push_back("request " + std::to_string(offset) + " " +
-                            direction);
+            std::string request = "request ";
+            request.append(std::to_string(offset))
+                .append(" ")
+                .append(direction);
+            done_.push_back(std::move(request));
         }
     }
 
@@ -177,7 +180,12 @@ private:
             if (!std::getline(value, level) || level.empty()) {
                 level = "?";
             }
-            done_.push_back(how + " " + std::to_string(offset) + " " + level);
+            std::string given_up = how;
+            given_up.append(" ")
+                .append(std::to_string(offset))
+                .append(" ")
+                .append(level);
+            done_.push_back(std::move(given_up));
         }
     }
 
