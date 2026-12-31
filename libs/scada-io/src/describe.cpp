@@ -1058,7 +1058,7 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
     if (checking) {
         // CW-1015 (#107 107-e2b): the tree's descriptors against the limit
         // this build installs in the unit, with the estimate the start uses.
-        const std::uint64_t needed = estimate_files(nullptr, out).total();
+        const std::uint64_t needed = total(estimate_files(nullptr, out));
         if (needed > UNIT_FILES_LIMIT) {
             describer.warn(CW_UNIT_LIMITS, config.root,
                            "process io needs " + std::to_string(needed) +

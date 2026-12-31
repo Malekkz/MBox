@@ -53,10 +53,13 @@ struct FileEstimate {
     // The channels' own: gpio line requests and the chip, iio attributes,
     // the simulator state.
     std::uint64_t channels = 0;
-    [[nodiscard]] std::uint64_t total() const noexcept {
-        return fixed + commands + channels;
-    }
 };
+
+// The sum of an estimate's parts: the descriptors compared with the limit.
+[[nodiscard]] constexpr std::uint64_t total(
+    const FileEstimate& estimate) noexcept {
+    return estimate.fixed + estimate.commands + estimate.channels;
+}
 
 // The most `scada-io` holds while it serves `next`, having served `running`
 // (null at its first version): every channel at the larger of its old and

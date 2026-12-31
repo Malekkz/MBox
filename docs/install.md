@@ -213,6 +213,39 @@ costs elsewhere:
   journal has rate limits of its own; size them for the same burst, or
   they drop the records the journal kept.
 
+**Too many descriptors for the limit** (decision D-415). At its start
+`scada-io` raises its soft descriptor limit to the hard one, and admits each
+configuration only if the most descriptors it would hold fit: one per gpio
+output and per gpio input request, one per iio point, 17 per command
+source, and a fixed set. If the first configuration does not fit, it logs
+`io-files-short` with ESTIMATE and LIMIT and exits with status 5, which the
+unit's `RestartPreventExitStatus=5` keeps systemd from restarting; the stop
+step still runs once. Raise `LimitNOFILE` in a drop-in, or split the tree.
+A later version that does not fit is refused and the running one stays
+(at a generation change, every output takes its `on_shutdown` and
+`scada-io` waits for the next version). `scada-conf`'s check warns of such
+a tree with CW-1015, against the limit this build installs (65,536), not
+against a drop-in.
+
+**Locked memory near the limit.** `scada-io` logs
+`io-memory-lock-near-limit` (LOCKED_KIB, LIMIT_KIB) once when its locked
+memory reaches 75 % of `LimitMEMLOCK`, at its start or after a
+configuration change, and again only after it fell below 70 %. A tree with
+many more outputs needs a larger limit (D-312).
+
+**The device groups.** `scada-io` runs as its own user. Name the groups
+that own the target's GPIO character devices (`/dev/gpiochip*`) and IIO
+devices at configure time, and each becomes a supplementary group of the
+unit through its own drop-in:
+
+```
+cmake --preset release -DSCADA_GPIO_GROUP=<group> -DSCADA_IIO_GROUP=<group>
+```
+
+Empty, the default: no drop-in, and `scada-io` opens only what its own
+user and groups may. The unit restricts no device, so no `DeviceAllow=`
+is needed.
+
 #### Required for a real-time unit: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if

@@ -67,8 +67,8 @@ inline constexpr std::uint16_t CHECK_NO_PROBE_WARNING_CODE = 609;
 inline constexpr std::uint16_t CHECK_UNIT_LIMITS_WARNING_CODE = 1015;
 
 // True when a check may give `code` with `severity` (13.1): CF or CW from
-// 641 to 699, or CW-606, CW-608, CW-609 or CW-1015. Anything else means the check
-// could not run.
+// 641 to 699, or CW-606, CW-608, CW-609 or CW-1015. Anything else means the
+// check could not run.
 [[nodiscard]] bool check_code_allowed(std::uint16_t code,
                                       Severity severity) noexcept;
 

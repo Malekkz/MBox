@@ -70,7 +70,8 @@ TEST(LockWatch, BetweenSeventyAndSeventyFiveNeitherWarnsNorRearms) {
 
 TEST(LockWatch, NoLimitNeverWarnsAndKeepsItsState) {
     LockWatch watch;
-    EXPECT_EQ(watch.look(LIMIT, LockWatch::UNLIMITED), LockWatchEvent::NONE);
+    constexpr std::uint64_t LOCKED = LIMIT;
+    EXPECT_EQ(watch.look(LOCKED, LockWatch::UNLIMITED), LockWatchEvent::NONE);
     EXPECT_EQ(watch.look(LIMIT, 0), LockWatchEvent::NONE);
     EXPECT_TRUE(watch.armed());
     EXPECT_EQ(watch.look(LIMIT, LIMIT), LockWatchEvent::NEAR_LIMIT);

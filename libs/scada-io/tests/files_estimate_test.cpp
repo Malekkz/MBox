@@ -6,7 +6,6 @@
 #include "io_fixture.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
-#include "scada/io/binding.h"
 #include "scada/io/io_hal.h"
 
 #include <gtest/gtest.h>
@@ -47,10 +46,13 @@ Outputs outputs(int count, int first) {
                       ", access: rw, storage: volatile, address: { line: " +
                       std::to_string(first + at) +
                       ", direction: output, at_start: safe } }\n";
-        out.outputs += "  - { name: " + name +
-                       "_cmd, area: a, safe_state: off, kind: single, "
-                       "target: d1." +
-                       name + ", no_feedback: true }\n";
+        out.outputs += "  - { name: ";
+        out.outputs += name;
+        out.outputs +=
+            "_cmd, area: a, safe_state: off, kind: single, "
+            "target: d1.";
+        out.outputs += name;
+        out.outputs += ", no_feedback: true }\n";
     }
     return out;
 }
@@ -73,7 +75,7 @@ TEST(FilesEstimate, ASimulatorChannelAddsTheStateFileOnce) {
     EXPECT_EQ(estimate.fixed, FIXED_DESCRIPTORS);
     EXPECT_EQ(estimate.commands, 0U);
     EXPECT_EQ(estimate.channels, 1U);
-    EXPECT_EQ(estimate.total(), FIXED_DESCRIPTORS + 1);
+    EXPECT_EQ(total(estimate), FIXED_DESCRIPTORS + 1);
 }
 
 TEST(FilesEstimate, AnIioChannelHoldsOneAttributePerPoint) {
@@ -113,7 +115,7 @@ TEST(IoHalAdmit, RefusesExactlyWhenTheEstimateExceedsTheLimit) {
     second.config.sources = {"cmd"};
     const test::TestClock clock;
     IoHal hal(clock);
-    const std::uint64_t start = estimate_files(nullptr, first.config).total();
+    const std::uint64_t start = total(estimate_files(nullptr, first.config));
     hal.limit_files_for_test(start);
     EXPECT_TRUE(hal.admit(nullptr, first.config).ok());
     hal.limit_files_for_test(start - 1);
@@ -122,7 +124,7 @@ TEST(IoHalAdmit, RefusesExactlyWhenTheEstimateExceedsTheLimit) {
     EXPECT_TRUE(refused.message().starts_with("io-files-short"));
 
     const std::uint64_t reload =
-        estimate_files(&first.config, second.config).total();
+        total(estimate_files(&first.config, second.config));
     EXPECT_GT(reload, start);
     hal.limit_files_for_test(reload);
     EXPECT_TRUE(hal.admit(&first.config, second.config).ok());

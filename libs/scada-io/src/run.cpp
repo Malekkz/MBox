@@ -38,6 +38,9 @@ namespace scada::io {
 
 namespace {
 
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t NO_RLIMIT = ~rlim_t{0};
+
 // The name of a refusal's errno in the record, as `io-scan-realtime` names
 // its own (DI 11.3).
 [[nodiscard]] std::string errno_name(int error) {
@@ -111,7 +114,7 @@ void look_at_locked_memory(LockWatch& watch, Logger& logger) {
         return;
     }
     const std::uint64_t limit =
-        memory.rlim_cur == RLIM_INFINITY
+        memory.rlim_cur == NO_RLIMIT
             ? LockWatch::UNLIMITED
             : static_cast<std::uint64_t>(memory.rlim_cur);
     const std::uint64_t locked_bytes = *locked > LockWatch::UNLIMITED / KIB

@@ -16,6 +16,7 @@
 #include "scada/io/files_estimate.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
+#include "scada/test/child_process.h"
 #include "scada/test/compaction.h"
 #include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
@@ -44,6 +45,7 @@
 #include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -2498,10 +2500,9 @@ TEST_F(IoFilesLimit, AFirstConfigurationOverTheLimitEndsTheStartWithExitLimit) {
     add_active(1, ID_A, SIM_INPUTS, "10ms");
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(launch());
-    const std::optional<int> code =
-        driver().wait_for_exit(std::chrono::seconds(10));
-    ASSERT_TRUE(code.has_value()) << driver().err();
-    EXPECT_EQ(*code, 5) << driver().err();
+    EXPECT_EQ(driver().wait_for_exit(std::chrono::seconds(10)),
+              std::optional<int>(5))
+        << driver().err();
     const std::string& err = driver().err();
     EXPECT_TRUE(has(err, R"(MESSAGE_ID="io-files-short")")) << err;
     EXPECT_TRUE(has(err, R"(ESTIMATE="29")")) << err;
@@ -2553,6 +2554,27 @@ protected:
     }
 
     [[nodiscard]] fs::path gate() const { return temp_dir() / "hold-rebuilt"; }
+
+    // Version 2: SIM_INPUTS with a slower reconnect, a reload in place
+    // (D-404).
+    void add_slower_version() {
+        std::string slower(SIM_INPUTS);
+        constexpr std::string_view RECONNECT =
+            "reconnect: { min: 1s, max: 2s }";
+        slower.replace(slower.find(RECONNECT), RECONNECT.size(),
+                       "reconnect: { min: 2s, max: 4s }");
+        add_active(2, ID_B, slower, "10ms");
+    }
+
+    // The most of a few counts of the process's descriptors.
+    [[nodiscard]] std::uint64_t most_descriptors() {
+        std::uint64_t most = 0;
+        for (int look = 0; look < 5; ++look) {
+            most = std::max(most, descriptors_of(driver().pid()));
+            std::this_thread::yield();
+        }
+        return most;
+    }
 };
 
 TEST_F(IoFilesHandOver, AReloadInPlaceHeldRebuiltStaysUnderTheEstimate) {
@@ -2560,20 +2582,13 @@ TEST_F(IoFilesHandOver, AReloadInPlaceHeldRebuiltStaysUnderTheEstimate) {
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 0));
     std::ofstream(gate()) << "held\n";
-    std::string slower(SIM_INPUTS);
-    constexpr std::string_view RECONNECT = "reconnect: { min: 1s, max: 2s }";
-    slower.replace(slower.find(RECONNECT), RECONNECT.size(),
-                   "reconnect: { min: 2s, max: 4s }");
-    add_active(2, ID_B, slower, "10ms");
+    add_slower_version();
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rebuilt")"))
         << driver().err();
     // Held now with the rebuilt scan running, before the hand-over is
-    // settled; read the count a few times.
-    for (int look = 0; look < 5; ++look) {
-        EXPECT_LE(descriptors_of(driver().pid()), INPUTS_ESTIMATE);
-        std::this_thread::yield();
-    }
+    // settled.
+    EXPECT_LE(most_descriptors(), INPUTS_ESTIMATE);
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-handed")"));
     fs::remove(gate());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
@@ -2588,81 +2603,128 @@ TEST_F(IoFilesHandOver, AReloadInPlaceHeldRebuiltStaysUnderTheEstimate) {
 // limit the same version is refused at the start, io-files-short with the
 // same estimate. An IIO channel's points hold one attribute each, so 100
 // more points than the limit pass it whatever the fixed part.
-TEST_F(IoFilesLimit, TheCheckAndTheStartAgreeOnATreeOverTheUnitsLimit) {
-    const std::uint64_t points = scada::io::UNIT_FILES_LIMIT + 100;
-    // In two devices: a YAML collection holds at most 65,536 entries.
-    std::string yaml =
-        "channels:\n"
-        "  - protocol: io\n"
-        "    file: drivers/io/c1.yaml\n"
-        "    channel: { name: c1, backend: iio, device: adc }\n"
-        "    devices:\n";
-    ChannelTags analog{.name = "c1", .tags = {}, .owner = "io.scan"};
+// The tree of TheCheckAndTheStart...: `points` iio points in two devices
+// (a YAML collection holds at most 65,536 entries), and its tags.
+struct IioTree {
+    std::string yaml;
+    ChannelTags tags;
+};
+
+IioTree iio_tree(std::uint64_t points) {
+    IioTree tree{.yaml =
+                     "channels:\n"
+                     "  - protocol: io\n"
+                     "    file: drivers/io/c1.yaml\n"
+                     "    channel: { name: c1, backend: iio, device: adc }\n"
+                     "    devices:\n",
+                 .tags = {.name = "c1", .tags = {}, .owner = "io.scan"}};
     for (const std::string device : {"d1", "d2"}) {
-        yaml += "      - name: " + device + "\n        points:\n";
+        tree.yaml += "      - name: ";
+        tree.yaml += device;
+        tree.yaml += "\n        points:\n";
         const std::uint64_t first = device == "d1" ? 0 : points / 2;
         const std::uint64_t last = device == "d1" ? points / 2 : points;
-        for (std::uint64_t at = first; at < last; ++at) {
-            const std::string name = "a" + std::to_string(at);
-            yaml += "          - { name: " + name +
-                    ", value_type: float64, address: { channel: in_voltage" +
-                    std::to_string(at) + " } }\n";
-            analog.typed_tags.emplace_back(device + "." + name, "float64");
+        for (std::uint64_t point = first; point < last; ++point) {
+            const std::string name = "a" + std::to_string(point);
+            tree.yaml += "          - { name: ";
+            tree.yaml += name;
+            tree.yaml +=
+                ", value_type: float64, address: { channel: in_voltage";
+            tree.yaml += std::to_string(point);
+            tree.yaml += " } }\n";
+            std::string tag = device;
+            tag += ".";
+            tag += name;
+            tree.tags.typed_tags.emplace_back(std::move(tag), "float64");
         }
     }
-    start_tagd({analog});
-    add_active(1, ID_A, yaml, "10ms");
+    return tree;
+}
+
+// The estimate in a CW-1015 line of `out`; empty if none.
+std::string cw1015_estimate(const std::string& out) {
+    const std::size_t code = out.find("CW-1015");
+    const std::size_t needs =
+        code == std::string::npos ? code : out.find("needs ", code);
+    if (needs == std::string::npos) {
+        return {};
+    }
+    constexpr std::size_t NEEDS = 6;
+    const std::size_t end = out.find(' ', needs + NEEDS);
+    return out.substr(needs + NEEDS, end - (needs + NEEDS));
+}
+
+// The lower of the limit this build installs and this test's own hard
+// limit, which an unprivileged test cannot raise a child above.
+std::uint64_t start_limit() {
+    rlimit own{};
+    if (::getrlimit(RLIMIT_NOFILE, &own) != 0 ||
+        own.rlim_max == ~rlim_t{0}) {  // RLIM_INFINITY, without its cast
+        return scada::io::UNIT_FILES_LIMIT;
+    }
+    return std::min<std::uint64_t>(scada::io::UNIT_FILES_LIMIT, own.rlim_max);
+}
+
+class IoFilesParity : public IoFilesLimit {
+protected:
+    // `scada-io --check` of version 1's expanded file: its exit status and
+    // output, or a failure.
+    ::testing::AssertionResult check_version_1(std::string& out) {
+        const fs::path file = temp_dir() / "store" / "versions" /
+                              scada::confstore::version_name(1) / "expanded" /
+                              "io.json";
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): no other form
+        const scada::Fd source(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
+        if (!source.valid()) {
+            return ::testing::AssertionFailure() << "cannot open " << file;
+        }
+        std::optional<ChildProcess> check = ChildProcess::start(
+            command_words("SCADA_IO_COMMAND", {"--check"}),
+            scada::test::ChildOptions{.working_directory = {},
+                                      .descriptor_3 = source.get(),
+                                      .nofile = 0});
+        if (!check) {
+            return ::testing::AssertionFailure() << "--check did not start";
+        }
+        const std::optional<int> status =
+            check->wait_for_exit(std::chrono::seconds(60));
+        out = check->out();
+        if (status != std::optional<int>(scada::driver::CHECK_ACCEPTED)) {
+            return ::testing::AssertionFailure()
+                   << "--check: " << status.value_or(-1) << "\n"
+                   << out.substr(0, 2000) << check->err().substr(0, 2000);
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+TEST_F(IoFilesParity, TheCheckAndTheStartAgreeOnATreeOverTheUnitsLimit) {
+    const std::uint64_t points = scada::io::UNIT_FILES_LIMIT + 100;
+    const IioTree tree = iio_tree(points);
+    start_tagd({tree.tags});
+    add_active(1, ID_A, tree.yaml, "10ms");
     ASSERT_FALSE(HasFatalFailure());
 
     // The check: CW-1015, accepted, with the estimate.
-    const fs::path file = temp_dir() / "store" / "versions" /
-                          scada::confstore::version_name(1) / "expanded" /
-                          "io.json";
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
-    const scada::Fd source(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
-    ASSERT_TRUE(source.valid());
-    std::optional<ChildProcess> check = ChildProcess::start(
-        command_words("SCADA_IO_COMMAND", {"--check"}),
-        scada::test::ChildOptions{.working_directory = {},
-                                  .descriptor_3 = source.get(),
-                                  .nofile = 0});
-    ASSERT_TRUE(check.has_value());
-    const std::optional<int> checked =
-        check->wait_for_exit(std::chrono::seconds(60));
-    ASSERT_TRUE(checked.has_value()) << check->err();
-    EXPECT_EQ(*checked, scada::driver::CHECK_ACCEPTED)
-        << check->out().substr(0, 2000) << check->err().substr(0, 2000);
-    const std::string& out = check->out();
-    const std::size_t at = out.find("CW-1015");
-    ASSERT_NE(at, std::string::npos) << out.substr(0, 2000);
-    const std::size_t needs = out.find("needs ", at);
-    ASSERT_NE(needs, std::string::npos);
-    const std::string estimate =
-        out.substr(needs + 6, out.find(' ', needs + 6) - (needs + 6));
-    EXPECT_EQ(estimate, std::to_string(FIXED_DESCRIPTORS_HERE + points));
+    std::string out;
+    ASSERT_TRUE(check_version_1(out));
+    const std::string estimate = cw1015_estimate(out);
+    EXPECT_EQ(estimate, std::to_string(FIXED_DESCRIPTORS_HERE + points))
+        << out.substr(0, 2000);
     EXPECT_TRUE(has(out, "its unit allows " +
                              std::to_string(scada::io::UNIT_FILES_LIMIT) +
                              " (the limit this build installs)"))
-        << out.substr(at, 300);
+        << out.substr(0, 2000);
 
-    // The start under that limit: refused, with the same estimate. A test
-    // whose own hard limit is lower (an unprivileged one cannot raise it)
-    // starts the process under its hard limit, which the tree also passes;
-    // the estimate is the same either way.
-    rlimit own{};
-    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &own), 0);
-    const std::uint64_t limit =
-        own.rlim_max == RLIM_INFINITY
-            ? scada::io::UNIT_FILES_LIMIT
-            : std::min<std::uint64_t>(scada::io::UNIT_FILES_LIMIT,
-                                      own.rlim_max);
+    // The start under that limit (start_limit): refused, with the same
+    // estimate.
+    const std::uint64_t limit = start_limit();
     ASSERT_GT(points + FIXED_DESCRIPTORS_HERE, limit);
     driver_nofile = limit;
     ASSERT_TRUE(launch());
-    const std::optional<int> code =
-        driver().wait_for_exit(std::chrono::seconds(120));
-    ASSERT_TRUE(code.has_value()) << driver().err();
-    EXPECT_EQ(*code, 5) << driver().err();
+    EXPECT_EQ(driver().wait_for_exit(std::chrono::seconds(120)),
+              std::optional<int>(5))
+        << driver().err();
     const std::string& err = driver().err();
     EXPECT_TRUE(has(err, "ESTIMATE=\"" + estimate + "\"")) << err;
     EXPECT_TRUE(has(err, "LIMIT=\"" + std::to_string(limit) + "\"")) << err;
@@ -4154,19 +4216,21 @@ TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
 // at most 51 descriptors (28, the state, 17 queue files, 4 of the command
 // thread, 1 link), B after A 62 (2 links, 10 attributes).
 std::string with_iio_channel(std::string yaml) {
-    std::string c2 =
+    std::string channel =
         "  - protocol: io\n"
         "    file: drivers/io/c2.yaml\n"
         "    channel: { name: c2, backend: iio, device: adc }\n"
         "    devices:\n"
         "      - name: d2\n"
         "        points:\n";
-    for (int at = 0; at < 10; ++at) {
-        c2 += "          - { name: a" + std::to_string(at) +
-              ", value_type: float64, address: { channel: in_voltage" +
-              std::to_string(at) + " } }\n";
+    for (int point = 0; point < 10; ++point) {
+        channel += "          - { name: a";
+        channel += std::to_string(point);
+        channel += ", value_type: float64, address: { channel: in_voltage";
+        channel += std::to_string(point);
+        channel += " } }\n";
     }
-    yaml.insert(yaml.find("outputs:\n"), c2);
+    yaml.insert(yaml.find("outputs:\n"), channel);
     return yaml;
 }
 
@@ -4175,8 +4239,8 @@ protected:
     // To a new generation of `yaml` with c2, over the limit.
     void to_a_generation_over_the_limit(const std::string& yaml) {
         ChannelTags analog{.name = "c2", .tags = {}, .owner = "io.scan"};
-        for (int at = 0; at < 10; ++at) {
-            analog.typed_tags.emplace_back("d2.a" + std::to_string(at),
+        for (int point = 0; point < 10; ++point) {
+            analog.typed_tags.emplace_back("d2.a" + std::to_string(point),
                                            "float64");
         }
         prepare_tag_set({more_tags(), analog});
@@ -4186,6 +4250,12 @@ protected:
         restart_tagd();
         ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"))
             << driver().err();
+        expect_refused_and_up();
+    }
+
+    // The version refused for its descriptors, A kept as served, the
+    // process up.
+    void expect_refused_and_up() {
         const std::string& err = driver().err();
         EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-generation-unread")",
                                      R"(REASON="refused")"}))

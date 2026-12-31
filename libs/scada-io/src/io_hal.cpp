@@ -61,6 +61,8 @@ using driver::HalWriteResult;
 // A point with no line in the shared state: an output never written, an
 // input never overridden.
 constexpr std::uint32_t NO_LINE = UINT32_MAX;
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t NO_RLIMIT = ~rlim_t{0};
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 
 // The record's note when a duration debounced in the decode is shorter than
@@ -525,12 +527,12 @@ Status IoHal::admit(const driver::CompiledConfig* running,
     if (limit == 0) {
         rlimit files{};
         limit = ::getrlimit(RLIMIT_NOFILE, &files) == 0 &&
-                        files.rlim_cur != RLIM_INFINITY
+                        files.rlim_cur != NO_RLIMIT
                     ? static_cast<std::uint64_t>(files.rlim_cur)
                     : std::numeric_limits<std::uint64_t>::max();
     }
     try {
-        const std::uint64_t needed = estimate_files(running, next).total();
+        const std::uint64_t needed = total(estimate_files(running, next));
         if (needed <= limit) {
             return {};
         }

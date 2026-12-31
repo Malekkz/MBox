@@ -7,8 +7,8 @@
 // block in poll() until the process writes output or exits.
 
 #include <chrono>
-#include <functional>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>

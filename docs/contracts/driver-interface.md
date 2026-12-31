@@ -2724,6 +2724,20 @@ log at configure), counts per exception code (the log:
     thread can then take a minor page fault. The file is read once, read
     only; a missing file or any other value logs nothing. None of the
     three stops the start.
+  - The locked memory against RLIMIT_MEMLOCK (0.xx; #107 107-e2b): looked
+    at on the main thread after the lock and each time a configuration has
+    been served (a start, a generation change's restart, a live reload).
+    `io-memory-lock-near-limit` (WARNING, LOCKED_KIB, LIMIT_KIB) when the
+    locked memory (VmLck) reaches 75 % of the limit, once; again only after
+    it fell below 70 %. No limit, or a limit of 0, never warns.
+  - The descriptors against RLIMIT_NOFILE (0.xx; #107 107-e2b): the soft
+    limit is raised to the hard one once at the start, or
+    `io-files-not-raised` (WARNING, ERRNO). Each version is admitted when
+    the most descriptors the process holds while serving it fit the soft
+    limit; otherwise `io-files-short` (ERROR, ESTIMATE, LIMIT, FIRST `yes`
+    or `no`), and the version is refused (`Hal::admit`, 13.5): the first
+    ends the process with EXIT_LIMIT (5). `io-files-not-estimated`
+    (WARNING): no memory for the estimate; the version is admitted.
   - `io-scan-retimed`: NOTICE, once per live re-time of the scan
     (13.1, 12; 0.31): OLD_PERIOD_NS and NEW_PERIOD_NS.
   - `io-iio-channel-not-opened` (WARNING, 0.57): an `iio` channel's open
@@ -2898,8 +2912,9 @@ log at configure), counts per exception code (the log:
     could not be told.
   - At a generation change (13.5; 0.44): `io-generation-read` (DURATION_MS;
     INFO, WARNING past half the bound): the time the new version's file
-    took; `io-generation-unread` (ERROR, REASON `timeout` or `unreadable`):
-    it was not read in time, and every output takes its `on_shutdown`.
+    took; `io-generation-unread` (ERROR, REASON `timeout`, `unreadable` or,
+    0.xx, `refused`, with DETAIL): it was not read in time, could not be
+    used, or was not admitted, and every output takes its `on_shutdown`.
   - `io-running-not-recorded` (ERROR, REASON), at most once per 10 s:
     `scada-io` could not record its configuration for the stop step (13.4);
     no line is opened and no live reload applied until it can (0.39).
@@ -3628,6 +3643,20 @@ public:
         const DriverConfig& config, CompiledConfig& out,
         ConfigErrors& errors) const noexcept = 0;
 
+    // Main thread (0.xx), where a loaded version is first handled: at the
+    // start, at a generation change (after G3's read and before D-404's
+    // step 0) and at a live reload, before any plan, build, end, pause or
+    // hand-over. `running` is the configuration served, null for the
+    // process's first; `next` the one loaded. Not OK refuses `next` for a
+    // limit of the process: the first version ends the run with EXIT_LIMIT
+    // (5); a later one is refused as a reload is, or, at a generation
+    // change, cannot be used (G3 below), and the process keeps running.
+    // The HAL keeps no copy of either. The default admits every
+    // configuration. `scada-io` refuses a version whose descriptors
+    // (its estimate, 13.1) exceed RLIMIT_NOFILE.
+    [[nodiscard]] virtual Status admit(const CompiledConfig* running,
+                                       const CompiledConfig& next) const noexcept;
+
     // Main thread, outside the cycle. Finds each device by its stable
     // identity (a GPIO chip's label, an IIO device's name), never by its
     // number, so a device plugged back in under another number is found
@@ -4027,7 +4056,13 @@ public:
     output the new version does not serve ends as above. An output whose
     line may have changed counts as not served.
   - The wait for the file is bounded. If the file is not read in that time or
-    cannot be used, every output takes its `on_shutdown`.
+    cannot be used, every output takes its `on_shutdown`. A file that the
+    HAL does not admit (`Hal::admit`, 0.xx; `scada-io`'s descriptors) cannot
+    be used: every output takes its `on_shutdown` (a `hold` output is not
+    written and is named no longer controlled), the process stays up,
+    refuses the version (`driver-config-refused`, its REASON naming the
+    HAL's) and waits for the next one; the running record keeps the version
+    last served.
   - The scan thread and the helpers are then joined. The main thread alone
     holds the lines of the outputs that stay, open, until the new
     configuration is ready. If the limit of G6 passes first, it writes their
@@ -4766,6 +4801,7 @@ match, so these are no longer differences from the reference in force.
 | 0.69 | 2026-12-30 | #107, 107-f2b-2: the move of the committee's ruling on the 107-f2b plan (D-410, Q2 and Q3), under D-359's slices. **Review by a person: fail-safe output behaviour, command handling.** 13.1: the move stated. At the end of the cycle the rule holds in the scan thread makes no further call on the channel; the main thread gives the state to the channel's helper at its next poll, at most one heartbeat period later (100 ms by default), a stop's and a channel end's included; the scan takes the channel up there at its next cycle, with no reopen or take-over: the devices keep their state and epoch, and `sys.drv.<channel>.state` stays 1. While it moves, the inputs are not read, orders and READ_NOWs wait and each ends at its own expiry, and the fail-safe rows are evaluated every cycle, a write due going at the helper's first exchange, journalled once. A moved channel is placed on a helper at every later open until `scada-io` restarts, a reload's and a generation change's included, whatever `placement` answers; with no helper thread it stays on the scan thread until the next generation (a reload, a generation change or a restart), which retries the move. 11.3: `io-slow-calls` is no longer logged for a channel whose rule is armed: its slow calls are the window's, and its move is `io-channel-moved`'s (SCADA's interim record of 0.62 ends); `io-channel-placement` WHY `moved`, and its WARNING when no helper could be had, WHY `move_failed` and REASON `out of memory` or `thread creation failed`; `io-channel-moved`'s SLOW_CALLS and CYCLES stated, logged once per move by the main thread after the helper's `io-helper-started`, THREAD `none` when the generation ended first, the next generation's `io-helper-started` naming the thread. **Migration:** none for a backend, a key, a default, a tag or a `config_hash`. Under `SCHED_FIFO`, a channel placed on the scan thread by `auto` whose HAL calls take over 1 ms 3 times within 1,000 cycles now runs on a helper until `scada-io` restarts, its orders and fail-safe writes one helper exchange later, and `io-channel-moved` is logged; before, it stayed on the scan thread, counted only. An explicit `every_cycle` and the normal scheduler are unchanged. **The outputs guard (D-411; the committee's ruling on g3d's Q2):** 13.1 and 11.3: a channel that serves an output is never moved, under `SCHED_FIFO` included; its slow calls stay `io-slow-calls`', and the held rule is logged once per channel and generation as the new `io-slow-call-move-refused` (NOTICE, REASON `outputs`). The predicate is the framework's one `serves_outputs` (an enabled, run channel with an enabled device that has an output). **Migration:** a channel with outputs behaves as before 0.69; a log reader accepts the new message. |
 | 0.70 | 2026-12-30 | #107 107-d2d-2, SCADA's ruling on the hand-over record (D-404). 11.3: `io-channel-open`'s WAS takes `handed`, for a channel taken over by a hand-over (13.5) at a reload in place or a generation change; nothing was opened on the hardware. **Migration:** a consumer that counts real opens of a channel leaves out the records with WAS `handed`; before this version such a take-over logged WAS `not tried`. |
 | 0.71 | 2026-12-31 | Ruled by the committee under the product owner's delegation (#136 batch 2, D-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-384), with the C++ reviewer's conditions on the lead's plan. 2.2: `plan` gives OUT_OF_RANGE only for points that cannot be read within the request limits, as `plan_blocks` gives it, and `plan_refusal_code()` (default 641) names the protocol's code for that refusal, used when it is 650 to 699. 6.6: the planning of side effects (one request per range's points; a chain reads at most one side effect). 17.1: a refused plan is CF-641 except that case. **Migration:** a protocol that passes `plan_blocks`' status on changes nothing unless it overrides `plan_refusal_code`; one that returns OUT_OF_RANGE from `plan` for anything else must use another code. The Modbus driver now gives CF-650 for an oversized side-effect span and a two-side-effect chain, where it gave CF-641; the trees refused stay refused. |
+| 0.xx | 2026-12-31 | Ruled by the committee on the 107-e2b design (#107; D-415): SCADA and C++, through the lead. **Review by a person: the start and reload refusals.** 13.5: `Hal::admit(running, next)`, main thread, where a loaded version is first handled (the start, a generation change after G3's read, a live reload), before any plan, build, end, pause or hand-over; the default admits. Not admitted: the first version ends the run with a new exit status, EXIT_LIMIT (5; 3 stays the test support's); a later one is refused as a reload is, or at a generation change cannot be used (G3: every output takes its `on_shutdown`, the process stays up and waits for the next version, the running record keeps the last served). 11.3: `io-files-short`, `io-files-not-raised`, `io-files-not-estimated`, `io-memory-lock-near-limit`, and `io-generation-unread`'s REASON `refused`. **Migration:** none for a tree, a key, a default, a tag or a `config_hash`; every `Hal` implementation inherits the default `admit`. A `scada-io` whose first configuration needs more descriptors than its limit, which ran before, now ends with 5 and is not restarted by its unit (RestartPreventExitStatus=5). |
 | 0.4 | 2026-11-23 | Third pass of the committee on 0.3. The fail-safe state machine (8.13.1 to 8.13.5): the definition of control lost with its grace (`control_attach_grace`), what ends a condition (a mode change, an accepted request, control back), states and `<output>.failsafe`, a writer restart, which checks of 8.2 a fail-safe write passes, repeats with back-off, refusals and budgets (`failsafe_max_refusals`), the journal; removed outputs and slow writers at a generation change (O-18); tests 37 and 38 row by row. The run of consecutive timeouts as one determinate rule (7.3); a reconnect within `connect_timeout`; `TCP_USER_TIMEOUT` from the loss rule; a broken frame on `tcp` closes; a wrong unit id on `rtu_over_tcp` is dropped. `DecodeResult` with read-side kinds; the transaction id in a per-attempt record; run-time objects in the object table. Check 8 refuses a device before its identity check. Inverse scaling cites CS 7.2. Rulings R-18, O-18 to O-20; consequences of R-11, R-16, R-17. Tests 40 to 43. Migration: none |
 | 0.3 | 2026-11-23 | Delta check of 0.2 by the committee. Consecutive timeouts close a connection only when they span every live unit; a close the driver makes itself keeps tags and states; `rtu_over_tcp` read timeouts do not close; a side-effect read timeout closes (7.3, R-15). Two-stage timeout with a margin of 3.5 characters or 20 ms (7.1). Transaction ids per connection; `EncodeResult`, `FrameState`, `DecodeResult` defined; IEC 104 and DNP3 stated as room (2.2). Outcome-queue admission rule (2.4). Stall rule: waits capped, connect counted (2.6). Run-time state kept across a reload (3.2, 12). Non-finite values BAD with OUT_OF_RANGE; `keep_last` UNCERTAIN and STALE then BAD; health point as CS (5). Command kinds with target types and safe actions; master-timed pulses refused (8.3, O-16). Exact integer conversion (8.4). Local-panel input for `local_blocks_auto` (8.2, R-16). Fail-safe actions repeated until confirmed, `<output>.failsafe`; warning for remote switching outputs left at `hold` (8.13, R-11, O-12). `READ_NOW` as a probe on a demoted device (8.14, R-12). Apply as CS 13; a driver without a channel idles (10). A logger thread writes the journal (11.3). Local I/O: helper channels by bus, AO reserved, `hold` keeps direction, the stop step's scope and what it promises (13). Tests 35 to 39; the #108 composition is CS's. One ruling id across both contracts (18). Migration: none; no code depends on 0.2 |
 | 0.2 | 2026-11-22 | Committee review of 0.1 (C++, SCADA and Linux reviewers). The protocol interface is one request per call, the framework owns the exchange (2.2, D-93). Keys, defaults and codes are CS's; this contract cites them. Real-time tier in phase 2 is `scada-io` only; the `SCADA_RT` check stated as it is; allocation and system-call tests (2.5). Request queues per process and source, as reference 5.1. Watchdog ends the process (2.6). Reload builds aside and swaps (3.2). Raw pattern after byte and word order; non-finite values; exponent and integer arithmetic; counters (5). Side effects on register ranges (6.6). Timeout defined, frame time, serial lines, TCP rules: abortive close on a write timeout, consecutive timeouts, idle close, back-off, literal addresses (7). Command kinds, value conversion, selection on mode change, DIRECT on a selected output, `local_blocks_auto`, demoted devices refused, results retried, rate count at the first byte, refresh setpoint only and visible, one fail-safe table, fail-safe without waiting for audit (8). Process start and stop (10). Logging (11.3). Local I/O (13). Simulators and conformance tests extended; a composition for #108 (14, 15). Replayed events deferred (5.9). Decisions D-82 to D-99. Migration: none; no code depends on 0.1 |
