@@ -1,5 +1,6 @@
 #include "scan_engine.h"
 
+#include "channel_end.h"
 #include "channel_opener.h"
 #include "command_link.h"
 #include "fail_safe.h"
@@ -11,17 +12,22 @@
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/channel_engine.h"
+#include "scada/driver/command_check.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/exchange.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/driver/sample_processing.h"
+#include "scada/driver/tag_value.h"
 #include "scada/driver/transport.h"
+#include "scada/driver/write_outcome.h"
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +35,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -37,6 +44,16 @@ namespace {
 
 // No companion inputs: a local point has none (CS annex B).
 constexpr std::span<const CompanionInput> NO_COMPANIONS{};
+
+// `slowest` = max(`slowest`, `value`), lock-free: the scan thread raises it
+// and the main thread takes it (D-410). No system call.
+SCADA_RT void keep_max(std::atomic<std::int64_t>& slowest,
+                       std::int64_t value) noexcept {
+    std::int64_t seen = slowest.load(std::memory_order_relaxed);
+    while (value > seen && !slowest.compare_exchange_weak(
+                               seen, value, std::memory_order_relaxed)) {
+    }
+}
 
 // Whether the scan serves `device`: neither it nor its channel is disabled
 // (3.5; #517).
@@ -181,9 +198,78 @@ void ScanEngine::prepare_link(Channel& channel) {
     served.link->set_deferred_wake(true);
 }
 
+void ScanEngine::publish_first() noexcept {
+    for (Channel& channel : channels_) {
+        const CompiledChannel& compiled = *channel.served.compiled;
+        const DeviceStatus open = channel.state != nullptr
+                                      ? DeviceStatus::RUNNING
+                                      : DeviceStatus::CONNECTING;
+        for (std::size_t device = 0; device < compiled.devices.size();
+             ++device) {
+            if (device < channel.local.devices.size() &&
+                channel.local.devices[device].published) {
+                continue;  // carried over: the old engine published it
+            }
+            set_device_state(channel, static_cast<std::uint32_t>(device),
+                             serves(compiled, compiled.devices[device])
+                                 ? open
+                                 : DeviceStatus::DISABLED);
+        }
+    }
+}
+
+void ScanEngine::carry_from(const ScanEngine& old,
+                            std::span<const EngineCarry> carry) noexcept {
+    const std::size_t count = std::min(carry.size(), channels_.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        const EngineCarry& each = carry[index];
+        if (each.old_channel >= old.channels_.size()) {
+            continue;
+        }
+        Channel& channel = channels_[index];
+        const Channel& before = old.channels_[each.old_channel];
+        channel.local.link = before.local.link;
+        channel.local.connects = before.local.connects;
+        channel.local.requests = before.local.requests;
+        channel.local.write_calls = before.local.write_calls;
+        channel.local.periods = before.local.periods;
+        const CompiledChannel& compiled = *channel.served.compiled;
+        const CompiledChannel& was = *before.served.compiled;
+        for (std::size_t device = 0; device < compiled.devices.size() &&
+                                     device < channel.local.devices.size();
+             ++device) {
+            for (std::size_t old_device = 0;
+                 old_device < was.devices.size() &&
+                 old_device < before.local.devices.size();
+                 ++old_device) {
+                if (was.devices[old_device].name !=
+                    compiled.devices[device].name) {
+                    continue;
+                }
+                // Its own: what the new configuration reads of it.
+                const std::uint64_t per_scan =
+                    channel.local.devices[device].requests_per_scan;
+                channel.local.devices[device] =
+                    before.local.devices[old_device];
+                channel.local.devices[device].requests_per_scan = per_scan;
+            }
+        }
+        const std::size_t points =
+            std::min(each.old_points.size(), channel.states.size());
+        for (std::size_t point = 0; point < points; ++point) {
+            const std::uint32_t from = each.old_points[point];
+            if (from >= before.states.size()) {
+                continue;
+            }
+            channel.states[point] = before.states[from];
+            channel.written[point] = before.written[from];
+        }
+    }
+}
+
 Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
     const Hal& hal, std::span<const ScanChannel> channels, const Clock& clock,
-    const FailSafeSettings& fail_safe) noexcept {
+    const FailSafeSettings& fail_safe, bool publish) noexcept {
     try {
         auto engine = std::make_unique<ScanEngine>(Key{}, hal, clock);
         const std::int64_t now = clock.monotonic_ns();
@@ -260,20 +346,30 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
             if (served.link != nullptr) {
                 prepare_link(channel);
             }
-            // Only a channel whose open succeeded runs (D-265).
-            publish_devices(channel, channel.state != nullptr
-                                         ? DeviceStatus::RUNNING
-                                         : DeviceStatus::CONNECTING);
+        }
+        // Only a channel whose open succeeded runs (D-265): each device's
+        // state, unless a rebuild publishes it later (publish_first).
+        if (publish) {
+            engine->publish_first();
         }
         engine->samples_.resize(largest);
         engine->budgets_ = fail_safe.budgets;
         engine->table_ = std::make_unique<FailSafeTable>(
-            row_outputs, fail_safe.grace_ns, now, fail_safe.journal_capacity);
+            row_outputs, fail_safe.grace_ns, now,
+            fail_safe.journal_capacity != 0
+                ? fail_safe.journal_capacity
+                : fail_safe_journal_capacity(row_outputs.size()));
         // 8 is no state: the first cycle writes every `<output>.failsafe`.
         engine->shown_.assign(row_outputs.size(), NOT_SHOWN);
         engine->published_ =
             std::vector<std::atomic<std::uint8_t>>(row_outputs.size());
         engine->end_rows_.assign(row_outputs.size(), 0);
+        std::size_t outputs = 0;
+        for (Channel& channel : engine->channels_) {
+            channel.first_uncertain = outputs;
+            outputs += channel.row_of.size();
+        }
+        engine->uncertain_ = std::vector<std::atomic<std::uint64_t>>(outputs);
         return engine;
     } catch (const std::bad_alloc&) {
         return Status{StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
@@ -282,17 +378,12 @@ Result<std::unique_ptr<ScanEngine>> ScanEngine::create(
 
 SCADA_RT void ScanEngine::scan() noexcept {
     OrderLink* posted = nullptr;
+    // This cycle's number (13.1's window, D-410); one writer, this thread.
+    cycles_.store(cycles_.load(std::memory_order_relaxed) + 1,
+                  std::memory_order_relaxed);
     take_fail_safe_requests(clock_->monotonic_ns());
     for (Channel& channel : channels_) {
-        adopt(channel);
-        const bool took = take_orders(channel, clock_->monotonic_ns());
-        // A helper channel's calls go through its mailbox (13.1; D-359).
-        const bool wrote =
-            channel.on_helper
-                ? helper_cycle(channel)
-                : fail_safe_cycle(channel, clock_->monotonic_ns());
-        const bool read = !channel.on_helper && scan_channel(channel);
-        if (took || wrote || read) {
+        if (cycle_channel(channel)) {
             posted = channel.served.link;
         }
     }
@@ -319,6 +410,115 @@ SCADA_RT void ScanEngine::scan() noexcept {
     }
 }
 
+SCADA_RT bool ScanEngine::cycle_channel(Channel& channel) noexcept {
+    adopt(channel);
+    const bool took = take_orders(channel, clock_->monotonic_ns());
+    if (channel.moving) {
+        return moving_cycle(channel, clock_->monotonic_ns()) || took;
+    }
+    // A helper channel's calls go through its mailbox (13.1; D-359).
+    if (channel.on_helper) {
+        return helper_cycle(channel) || took;
+    }
+    const bool wrote = fail_safe_cycle(channel, clock_->monotonic_ns());
+    const bool read = scan_channel(channel);
+    start_move(channel);
+    return took || wrote || read;
+}
+
+SCADA_RT void ScanEngine::start_move(Channel& channel) noexcept {
+    ChannelSlot* const slot = channel.served.slot;
+    // A channel the cycle ended (GONE) keeps the rule's verdict for its
+    // reopen. One with no slot has no main thread to move it, and one with
+    // no mailbox no way to its helper: the opener gives every channel both,
+    // so only a test's channel stays.
+    if (!channel.move_due || channel.state == nullptr || slot == nullptr ||
+        channel.served.mailbox == nullptr) {
+        return;
+    }
+    channel.move_due = false;
+    channel.moving = true;
+    // The cycle's orders were written and left `pending`; what waits there
+    // now is picked by the helper's first exchange.
+    channel.batch.clear();
+    channel.dropped.clear();
+    // After the last call on the state: the main thread's from here on.
+    slot->moving();
+}
+
+SCADA_RT void ScanEngine::finish_move(Channel& channel) noexcept {
+    const ChannelSlot& slot = *channel.served.slot;
+    if (slot.status() != OpenStatus::OPEN) {
+        return;  // still MOVING: the main thread's next poll answers it
+    }
+    channel.moving = false;
+    channel.counters->slow_rule_armed.store(false, std::memory_order_relaxed);
+    if (!slot.on_helper()) {
+        // No helper could be had: on the scan thread again, never moved.
+        channel.movable = false;
+        channel.counters->movable.store(false, std::memory_order_relaxed);
+        return;
+    }
+    // Not a take-over: the devices, their epochs and the points' states
+    // stay as they are, and nothing is published (D-410).
+    channel.on_helper = true;  // start_move moved only a channel with one
+    channel.stall_after_ns = slot.call_bound_ns() + HELPER_STALL_MARGIN_NS;
+    channel.stalled = false;
+}
+
+SCADA_RT bool ScanEngine::moving_cycle(Channel& channel,
+                                       std::int64_t now) noexcept {
+    bool posted = sweep_pending(channel, now);
+    posted |= expire_reads(channel, now);
+    // Measured in time, as on a helper with an exchange out (8.13): a write
+    // that falls due goes at the helper's first exchange.
+    evaluate_rows(channel, now);
+    publish_fail_safe_states(channel);
+    check_staleness(channel, now);
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::expire_reads(Channel& channel,
+                                       std::int64_t now) noexcept {
+    if (channel.served.link == nullptr) {
+        return false;
+    }
+    bool posted = false;
+    std::size_t index = 0;
+    while (index < channel.reads.size()) {
+        const Order& order = channel.reads[index];
+        if (now < order.request.expiry_mono_ns) {
+            ++index;
+            continue;
+        }
+        const Answer expired =
+            judge_step(0, 1, StepEnd::EXPIRED, DecodeResult{}).answer;
+        posted |=
+            channel.served.link->refuse(order, expired.status, expired.reason);
+        // Within the capacity: no allocation.
+        channel.reads.erase(channel.reads.begin() +
+                            static_cast<std::ptrdiff_t>(index));
+    }
+    return posted;
+}
+
+SCADA_RT void ScanEngine::evaluate_rows(Channel& channel,
+                                        std::int64_t now) noexcept {
+    const bool usable = channel.state != nullptr && channel.hal_ok;
+    for (const std::uint32_t row : channel.rows) {
+        const FailSafePlace& place = places_[row];
+        FailSafeRead read{};
+        channel.served.host->fail_safe_read(place.device, place.output, now,
+                                            read);
+        table_->evaluate(
+            row, now,
+            FailSafeInput{.mode = read.mode,
+                          .control = read.control,
+                          .device_usable = usable,
+                          .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
+    }
+}
+
 ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
     if (index >= channels_.size()) {
         return {};
@@ -328,6 +528,8 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .reads = counters.reads.load(std::memory_order_relaxed),
         .read_failures = counters.read_failures.load(std::memory_order_relaxed),
         .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
+        .scan_slow_calls =
+            counters.scan_slow_calls.load(std::memory_order_relaxed),
         .stray_samples = counters.stray_samples.load(std::memory_order_relaxed),
         .missing_samples =
             counters.missing_samples.load(std::memory_order_relaxed),
@@ -340,7 +542,71 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .gone = counters.gone.load(std::memory_order_relaxed),
         .helper_stalls = counters.helper_stalls.load(std::memory_order_relaxed),
         .helper_stalled =
-            counters.helper_stalled.load(std::memory_order_relaxed)};
+            counters.helper_stalled.load(std::memory_order_relaxed),
+        .cycles = cycles_.load(std::memory_order_relaxed),
+        .move_wanted = counters.move_wanted.load(std::memory_order_relaxed),
+        .move_window_cycles =
+            counters.move_window_cycles.load(std::memory_order_relaxed),
+        .slow_rule_armed =
+            counters.slow_rule_armed.load(std::memory_order_relaxed),
+        .movable = counters.movable.load(std::memory_order_relaxed),
+        .move_refused = counters.move_refused.load(std::memory_order_relaxed)};
+}
+
+SCADA_RT void ScanEngine::note_call(Channel& channel,
+                                    std::int64_t duration_ns) noexcept {
+    if (duration_ns <= SLOW_HAL_CALL_NS) {
+        return;
+    }
+    channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
+    // A helper's calls may sleep on a bus: the rule and the record are the
+    // scan thread's (D-410).
+    if (channel.on_helper) {
+        return;
+    }
+    channel.counters->scan_slow_calls.fetch_add(1, std::memory_order_relaxed);
+    keep_max(channel.counters->slow_max_ns, duration_ns);
+    if (!slow_rule_armed_ || !(channel.movable || channel.kept)) {
+        return;
+    }
+    // The window holds the last SLOW_CALLS_TO_MOVE slow calls, oldest
+    // first; each call counts, two in one cycle as two (13.1: "calls").
+    const std::uint64_t cycle = cycles_.load(std::memory_order_relaxed);
+    std::array<std::uint64_t, SLOW_CALLS_TO_MOVE>& window = channel.slow_at;
+    std::shift_left(window.begin(), window.end(), 1);
+    window.back() = cycle;
+    channel.slow_seen = std::min(channel.slow_seen + 1, window.size());
+    if (channel.slow_seen < window.size() ||
+        cycle - window.front() >= SLOW_WINDOW_CYCLES) {
+        return;
+    }
+    if (!channel.movable) {
+        // It serves an output: never moved (D-411). The main thread notes
+        // the refusal once.
+        channel.counters->move_refused.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (!channel.move_due) {
+        // Stored before MOVING's release: the main thread's record reads it.
+        channel.counters->move_window_cycles.store(cycle - window.front(),
+                                                   std::memory_order_relaxed);
+        channel.counters->move_wanted.store(true, std::memory_order_relaxed);
+        channel.move_due = true;
+    }
+}
+
+std::int64_t ScanEngine::take_slow_max_ns(std::size_t index) noexcept {
+    return index < channels_.size()
+               ? channels_[index].counters->slow_max_ns.exchange(
+                     0, std::memory_order_relaxed)
+               : 0;
+}
+
+void ScanEngine::keep_slow_max_ns(std::size_t index,
+                                  std::int64_t slowest) noexcept {
+    if (index < channels_.size()) {
+        keep_max(channels_[index].counters->slow_max_ns, slowest);
+    }
 }
 
 Demotions ScanEngine::demotions(std::size_t index,
@@ -352,6 +618,23 @@ Demotions ScanEngine::demotions(std::size_t index,
     const DeviceHealth& health = channels_[index].health[device];
     return Demotions{.demoted = health.demoted.load(std::memory_order_relaxed),
                      .count = health.count.load(std::memory_order_relaxed)};
+}
+
+std::optional<SampleKindFault> ScanEngine::sample_kind(
+    std::size_t index, std::size_t device) const noexcept {
+    if (index >= channels_.size() ||
+        device >= channels_[index].local.devices.size()) {
+        return std::nullopt;
+    }
+    const std::uint64_t first = channels_[index].health[device].first_kind.load(
+        std::memory_order_relaxed);
+    if (first == 0) {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t KIND_MASK = (std::uint64_t{1} << KIND_BITS) - 1;
+    return SampleKindFault{
+        .point = static_cast<std::uint32_t>((first >> KIND_BITS) - 1),
+        .kind = static_cast<RawKind>(first & KIND_MASK)};
 }
 
 bool ScanEngine::hal_disagrees(std::size_t index) const noexcept {
@@ -370,6 +653,10 @@ FailSafeState ScanEngine::fail_safe_state(std::uint32_t row) const noexcept {
 SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // A disabled channel is never opened, and its points keep 9.1's
     // NOT_INIT (3.5): not the COMM_FAIL of one that could not be opened.
+    if (channel.moving) {
+        finish_move(channel);
+        return;
+    }
     if (channel.state != nullptr || !channel.served.compiled->enabled) {
         return;
     }
@@ -391,7 +678,13 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
         return;
     }
     // Taken over (13.5): from this cycle on the channel is read and
-    // written. `at_start` was applied in the open itself.
+    // written. `at_start` was applied in the open itself. The take-over is
+    // a reopen's when the open was one, as the opener handed it over: after
+    // a GONE, and also after a failed open at LEVEL or a GONE while the
+    // lines were held across a generation change (D-351). A state handed
+    // from the previous generation (D-404) was neither opened nor written:
+    // its outputs keep their targets, seeded before this take-over.
+    const TakeOver take_over = slot->take_over();
     if (channel.gone) {
         // A reopen after the device came back (13.5; D-346): each point's
         // input state starts again, as at an attach; its tag stays ABSENT
@@ -410,6 +703,14 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     // and the opener's placement guarantees one (D-359).
     channel.on_helper = slot->on_helper() && channel.served.mailbox != nullptr;
     channel.stall_after_ns = slot->call_bound_ns() + HELPER_STALL_MARGIN_NS;
+    // 13.1's slow-call rule (D-410): for a scan-thread channel not placed
+    // there explicitly, while the scan's rule is armed.
+    channel.movable = slot->movable();
+    channel.kept = slot->kept();
+    channel.counters->movable.store(channel.movable, std::memory_order_relaxed);
+    channel.counters->slow_rule_armed.store(
+        slow_rule_armed_ && channel.movable && !channel.on_helper,
+        std::memory_order_relaxed);
     channel.stalled = false;
     channel.hal_ok = true;
     channel.shown_open = OpenStatus::OPEN;
@@ -419,9 +720,227 @@ SCADA_RT void ScanEngine::adopt(Channel& channel) noexcept {
     for (LocalDevice& device : channel.local.devices) {
         device.points_absent = 0;
     }
+    // Before RUNNING is published: a requester that sees it finds the
+    // outputs' rows and targets settled, and the main thread their counts.
+    if (take_over == TakeOver::REOPEN) {
+        reopen_outputs(channel, *slot);
+    } else {
+        if (take_over == TakeOver::HANDED) {
+            show_seeds(channel, *slot);
+        }
+        show_found(channel, *slot);
+    }
     publish_devices(channel, DeviceStatus::RUNNING);
     // The rows see the device usable at this cycle's evaluation: that edge
-    // is the device's return (D-253), so a write still due goes now.
+    // is the device's return (D-253), so a write still due goes now; one
+    // the reopen took (reopen_outputs) is APPLIED and is not sent again.
+}
+
+SCADA_RT void ScanEngine::reopen_outputs(Channel& channel,
+                                         const ChannelSlot& slot) noexcept {
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const std::int64_t now = clock_->monotonic_ns();
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;  // never requested: nothing of it changed (3.5)
+        }
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const CompiledOutput& out = each.outputs[output];
+            // The one rule the backend applied to the open (hal.h).
+            const bool at_safe = opens_at_safe(out, OpenKind::REOPEN);
+            if (const std::uint32_t row = row_of(channel, device, output);
+                row != NO_FAIL_SAFE_ROW) {
+                table_->reopened(row, now, at_safe);
+            }
+            if (at_safe) {
+                // As an OK write of the safe value (0.16's tag rules).
+                settle_point(channel, device, out.point, HalWriteResult::OK,
+                             out.fail_safe.safe_shown);
+                continue;
+            }
+            // Its level is the one the open found, or not known.
+            if (!show_level(channel, slot, device, out)) {
+                show_not_init(channel, device, out.point);
+            }
+            // A held output was never driven by this process (W1): its
+            // level was never one it set, so no reopen of it is counted.
+            if (out.held.empty()) {
+                uncertain_[channel.first_uncertain +
+                           channel.first_output[device] + output]
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+    tags.delivery_ends();
+    publish_fail_safe_states(channel);
+}
+
+SCADA_RT void ScanEngine::show_found(Channel& channel,
+                                     const ChannelSlot& slot) noexcept {
+    // The open at START holds an output without a level of its own at the
+    // level it found (13.4; D-411), and a hand-over does so for an output
+    // that is new. A kept output's line was not opened: nothing found.
+    const CompiledChannel& compiled = *channel.served.compiled;
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;
+        }
+        for (const CompiledOutput& output : each.outputs) {
+            (void)show_level(channel, slot, device, output);
+        }
+    }
+    tags.delivery_ends();
+}
+
+SCADA_RT bool ScanEngine::show_level(Channel& channel, const ChannelSlot& slot,
+                                     std::uint32_t device,
+                                     const CompiledOutput& output) noexcept {
+    const LineLevel found =
+        slot.found(channel.first_point[device] + output.point);
+    if (found == LineLevel::NOT_KNOWN) {
+        return false;
+    }
+    const std::optional<TagValue> value = value_at_level(
+        channel.served.compiled->devices[device].points[output.point], output,
+        found == LineLevel::HIGH);
+    if (!value.has_value()) {
+        return false;
+    }
+    // As after an OK write (8.10): UNCERTAIN with LOCAL_TIME, never GOOD. It
+    // is not the value written last: nothing of this process set it.
+    settle_point(channel, device, output.point, HalWriteResult::OK, *value);
+    return true;
+}
+
+SCADA_RT void ScanEngine::show_seeds(Channel& channel,
+                                     ChannelSlot& slot) noexcept {
+    // Handed over (D-404): each output kept shows its target as it was,
+    // value and quality, and its line keeps the value written last; no
+    // record, nothing written. An output with no seed is new (REPLACE or a
+    // new line), requested by its `at_start` in `reconfigure_channel` as at
+    // a START: where that set its line to its safe value, one `replaced`
+    // record says so (the SCADA review of PR 663; 0.59), and the target
+    // shows it as an OK write; `hold` set nothing and records nothing.
+    TagSink& tags = *channel.served.tags;
+    tags.delivery_begins();
+    const std::span<std::optional<OutputSeed>> seeds = slot.seeds();
+    const std::size_t points = std::min(seeds.size(), channel.states.size());
+    const CompiledChannel& compiled = *channel.served.compiled;
+    const std::int64_t now = clock_->monotonic_ns();
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const CompiledDevice& each = compiled.devices[device];
+        if (!serves(compiled, each)) {
+            continue;
+        }
+        for (std::uint32_t output = 0; output < each.outputs.size(); ++output) {
+            const CompiledOutput& out = each.outputs[output];
+            const std::size_t index = channel.first_point[device] + out.point;
+            if (index >= points || seeds[index].has_value() ||
+                !opens_at_safe(out, OpenKind::START)) {
+                continue;
+            }
+            if (const std::uint32_t row = row_of(channel, device, output);
+                row != NO_FAIL_SAFE_ROW) {
+                table_->replaced(row, now);
+            }
+            settle_point(channel, device, out.point, HalWriteResult::OK,
+                         out.fail_safe.safe_shown);
+        }
+    }
+    for (std::uint32_t index = 0; index < points; ++index) {
+        std::optional<OutputSeed>& seed = seeds[index];
+        if (!seed.has_value()) {
+            continue;
+        }
+        const OutputSeed taken = *seed;
+        seed.reset();
+        channel.written[index] = taken.written;
+        const PointRef ref = channel.points[index];
+        if (taken.shown == OutputSeed::Shown::NOT_KNOWN) {
+            show_not_init(channel, ref.device, ref.point);
+            continue;
+        }
+        const CompiledDevice& device =
+            channel.served.compiled->devices[ref.device];
+        const auto output = std::ranges::find(device.outputs, ref.point,
+                                              &CompiledOutput::point);
+        if (taken.shown == OutputSeed::Shown::SAFE &&
+            output != device.outputs.end()) {
+            // As an OK write of the safe value (0.16's tag rules), as a
+            // reopen at it shows it (reopen_outputs).
+            settle_point(channel, ref.device, ref.point, HalWriteResult::OK,
+                         output->fail_safe.safe_shown);
+            continue;
+        }
+        channel.states[index] = taken.state;
+        const PointState& state = channel.states[index];
+        processed_ = ProcessedSample{
+            .write_tag = true,
+            .tag = TagWrite{.value = state.value,
+                            .quality = state.quality,
+                            .flags = state.flags,
+                            .source_time_ns = state.source_time_ns}};
+        write(channel, index);
+    }
+    tags.delivery_ends();
+    publish_fail_safe_states(channel);
+}
+
+SCADA_RT void ScanEngine::show_not_init(Channel& channel, std::uint32_t device,
+                                        std::uint32_t point_index) noexcept {
+    const CompiledPoint& point =
+        channel.served.compiled->devices[device].points[point_index];
+    if (!point.rules.has_tag) {
+        return;
+    }
+    const std::uint32_t index = channel.first_point[device] + point_index;
+    PointState& state = channel.states[index];
+    // The line was requested as it was: its level is not known, and after
+    // a device reset it is likely the chip's power-on default, not what
+    // this process last wrote. BAD with NOT_INIT, as before any write, so
+    // that no old level is shown (the SCADA review of PR 596; D-351); the
+    // next OK write settles it as any write does.
+    reset_point_state(state, point.rules.tag_type, clock_->monotonic_ns());
+    state.source_time_ns = clock_->realtime_ns();
+    processed_ = ProcessedSample{
+        .write_tag = true,
+        .tag = TagWrite{.value = state.value,
+                        .quality = state.quality,
+                        .flags = state.flags,
+                        .source_time_ns = state.source_time_ns}};
+    write(channel, index);
+}
+
+std::uint64_t ScanEngine::uncertain_reopens(std::size_t index,
+                                            std::size_t output) const noexcept {
+    if (index >= channels_.size() || output >= output_count(index)) {
+        return 0;
+    }
+    return uncertain_[channels_[index].first_uncertain + output].load(
+        std::memory_order_relaxed);
+}
+
+std::string_view ScanEngine::output_name(std::size_t index,
+                                         std::size_t output) const noexcept {
+    if (index >= channels_.size()) {
+        return {};
+    }
+    const Channel& channel = channels_[index];
+    const CompiledChannel& compiled = *channel.served.compiled;
+    for (std::uint32_t device = 0; device < compiled.devices.size(); ++device) {
+        const std::size_t first = channel.first_output[device];
+        const std::size_t count = compiled.devices[device].outputs.size();
+        if (output >= first && output < first + count) {
+            return compiled.devices[device].outputs[output - first].name;
+        }
+    }
+    return {};
 }
 
 SCADA_RT void ScanEngine::fail_unopened(Channel& channel,
@@ -486,7 +1005,9 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
                                      std::size_t reads) noexcept {
     channel.counters->reads.fetch_add(1, std::memory_order_relaxed);
     if (ends_gone(channel, status)) {
-        return end_gone(channel, reads);
+        // Every READ_NOW held, a helper's taken after its post included:
+        // none can reach the device now (D-406).
+        return end_gone(channel, channel.reads.size());
     }
     // An OK read after a failed call is the device's return (D-253, "for
     // c2"): a PENDING row is sent at once. A failed one makes it unusable
@@ -498,9 +1019,7 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
     }
     channel.hal_ok = status == HalStatus::OK;
     note_read(channel, status, duration_ns, times);
-    if (duration_ns > SLOW_HAL_CALL_NS) {
-        channel.counters->slow_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    note_call(channel, duration_ns);
     ++channel.scans;
     TagSink& tags = *channel.served.tags;
     tags.delivery_begins();
@@ -536,11 +1055,11 @@ SCADA_RT bool ScanEngine::apply_read(Channel& channel, HalStatus status,
 SCADA_RT bool ScanEngine::ends_gone(const Channel& channel,
                                     HalStatus status) noexcept {
     // A test channel built with its state and no slot has no main thread
-    // to give it back to: its GONE stays a FAILED call. GONE on a helper
-    // channel is #525's on a helper (107-f2): until then it reads as a
-    // failed call, and the helper keeps the state.
+    // to give it back to: its GONE stays a FAILED call. On a helper channel
+    // the helper let the state go before its answer (D-406), so the scan,
+    // which took that answer, gives it back.
     return status == HalStatus::GONE && channel.state != nullptr &&
-           !channel.on_helper && channel.served.slot != nullptr;
+           channel.served.slot != nullptr;
 }
 
 SCADA_RT bool ScanEngine::end_gone(Channel& channel,
@@ -690,6 +1209,20 @@ SCADA_RT void ScanEngine::deliver(Channel& channel,
         }
         process_sample(point.rules, channel.states[sample.point], sample.sample,
                        NO_COMPANIONS, times, processed_);
+        if (processed_.counts.kind_mismatch) {
+            // A protocol fault, refused BAD: counted in `invalid` (11.1),
+            // and the device's first one kept for the main thread's record
+            // (D-376).
+            ++counted.invalid;
+            std::atomic<std::uint64_t>& first =
+                channel.health[ref.device].first_kind;
+            if (first.load(std::memory_order_relaxed) == 0) {
+                first.store(
+                    ((std::uint64_t{ref.point} + 1) << KIND_BITS) |
+                        static_cast<std::uint8_t>(sample.sample.raw.kind),
+                    std::memory_order_relaxed);
+            }
+        }
         channel.delivered_in[sample.point] = channel.scans;
         write(channel, sample.point);
     }

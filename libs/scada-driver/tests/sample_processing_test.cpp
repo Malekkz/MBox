@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -142,12 +143,14 @@ private:
 
 PointRules int_rules() {
     PointRules rules;
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     rules.tag_type = TagType::INT64;
     return rules;
 }
 
 PointRules float_point_rules() {
     PointRules rules;
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     rules.tag_type = TagType::FLOAT64;
     return rules;
 }
@@ -601,6 +604,42 @@ TEST(SampleProcessing, ARefusedValueKeepsAKeptSubstitute) {
             .tag));
 }
 
+// A VALUE of another kind than the point's raw type is a protocol fault
+// (DI 5.1, D-376): BAD with OUT_OF_RANGE, never converted, the value read
+// before kept, the receive time with LOCAL_TIME, and counted; a sample of
+// the raw type after it is read as usual.
+TEST(SampleProcessing, ASampleOfAnotherKindIsBadAndKeepsTheValue) {
+    Point point(int_rules());
+    (void)point.value(FIRST_VALUE, SECOND);
+    const ProcessedSample refused = point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float32(3.0F)},
+        2 * SECOND);
+    EXPECT_TRUE(refused.counts.kind_mismatch);
+    EXPECT_EQ(refused.tag.quality, Quality::BAD);
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(refused.tag.value.i, FIRST_VALUE);
+    EXPECT_EQ(refused.tag.source_time_ns, RECEIVE_NS + (2 * SECOND));
+    const ProcessedSample read = point.value(FIRST_VALUE + 1, 3 * SECOND);
+    EXPECT_FALSE(read.counts.kind_mismatch);
+    EXPECT_EQ(read.tag.quality, Quality::GOOD);
+    EXPECT_EQ(read.tag.value.i, FIRST_VALUE + 1);
+}
+
+// A sample of another kind keeps a kept substitute and its flag, as a
+// refused value does: SUBSTITUTED describes the value kept (review R1 of
+// #157; the fuzz finding on PR 607).
+TEST(SampleProcessing, ASampleOfAnotherKindKeepsAKeptSubstitute) {
+    Point point(substituting_rules());
+    (void)point.value(-1, SECOND);
+    const ProcessedSample refused = point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float32(3.0F)},
+        2 * SECOND);
+    EXPECT_TRUE(refused.counts.kind_mismatch);
+    EXPECT_TRUE(keeps_the_substitute(refused.tag));
+    EXPECT_TRUE(has(refused.tag.flags, QualityFlag::OUT_OF_RANGE));
+}
+
 // A reset point holds no substitute (review of PR 157).
 TEST(SampleProcessing, AResetEndsASubstitute) {
     Point point(substituting_rules());
@@ -657,19 +696,19 @@ TEST(SampleProcessing, ASubstituteOfEveryTypeIsSubstituted) {
           float64_value(-1.0)}) {
         PointRules rules;
         rules.tag_type = substitute.type;
-        if (substitute.type == TagType::BOOL) {
-            rules.raw_kind = RawKind::BOOL;  // CF-504 (#169)
-        }
+        // A BOOL tag reads a bool raw (CF-504, #169), the others a 16-bit
+        // unsigned one; each sample is of its point's raw type (D-376).
+        const bool is_bool = substitute.type == TagType::BOOL;
+        rules.raw_kind = is_bool ? RawKind::BOOL : RawKind::UNSIGNED;
+        const RawValue raw =
+            is_bool ? raw_bool(true) : raw_unsigned(UINT16_ALL_ONES, INT16);
         rules.markers.push_back(
-            InvalidMarker{.pattern = UINT16_ALL_ONES,
+            InvalidMarker{.pattern = raw.pattern,
                           .action = InvalidAction::SUBSTITUTE,
                           .substitute = substitute});
         Point point(rules);
         const TagWrite write =
-            point
-                .feed(RawSample{.outcome = Outcome::VALUE,
-                                .raw = raw_unsigned(UINT16_ALL_ONES, INT16)},
-                      SECOND)
+            point.feed(RawSample{.outcome = Outcome::VALUE, .raw = raw}, SECOND)
                 .tag;
         EXPECT_EQ(write.quality, Quality::UNCERTAIN)
             << static_cast<int>(substitute.type);
@@ -885,6 +924,7 @@ TEST(SampleProcessing, KeepLastWithoutAValidValueIsBad) {
 
 TEST(SampleProcessing, NamedBitsFromOneReadWithInvert) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::UNSIGNED;
     rules.has_tag = false;
     rules.bits = {BitRule{.bit = 0}, BitRule{.bit = 3},
                   BitRule{.bit = BIT_7, .invert = true}};
@@ -1050,6 +1090,7 @@ TEST(SampleProcessing, TimePointValueIsUtcNanoseconds) {
     auto zone = ZoneTable::build("Europe/Berlin");
     ASSERT_TRUE(zone.ok());
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time = DeviceTimeRule{.local = true, .zone = &zone.value()};
     Point point(rules);
     const TagWrite write =
@@ -1068,6 +1109,7 @@ TEST(SampleProcessing, TimePointValueIsUtcNanoseconds) {
 PointRules gateway_rules(InvalidAction action) {
     PointRules rules;
     rules.tag_type = TagType::FLOAT64;
+    rules.raw_kind = RawKind::FLOAT;  // a float32 raw (NAN_SAMPLE)
     rules.max_age_ns = MAX_AGE_S * SECOND;
     rules.companions = {COMPANION_INDEX, COMPANION_INDEX + 1};
     add_online_rule(rules);
@@ -1340,6 +1382,52 @@ TEST(SampleProcessing, DivideByOneOnAnIntegerTagIsExact) {
     EXPECT_EQ(write.value.i, FIRST_VALUE + OFFSET_MINUS_3);
 }
 
+// #136 c21.9 (D-396): with a scale, the compile does not check that an
+// integer tag holds every raw value; the run time does, and a value that
+// does not fit is BAD with OVERFLOW, never wrapped: a negative result into
+// UINT64 here, and one above INT64_MAX into INT64 below.
+TEST(SampleProcessing, ANegativeIntegerIntoUint64IsBadWithOverflow) {
+    constexpr std::int64_t NEGATIVE = -20;
+    constexpr std::int64_t PLUS_10 = 10;
+    PointRules into_unsigned = int_rules();
+    into_unsigned.tag_type = TagType::UINT64;
+    into_unsigned.scale =
+        ScaleRule{.integer = true, .gain_i = 1, .offset_i = PLUS_10};
+    ASSERT_TRUE(validate_point_rules(into_unsigned).ok());
+    Point unsigned_point(into_unsigned);
+    const TagWrite below = unsigned_point.value(NEGATIVE, SECOND).tag;
+    EXPECT_EQ(below.quality, Quality::BAD);
+    EXPECT_TRUE(has(below.flags, QualityFlag::OVERFLOW));
+    const TagWrite fits = unsigned_point.value(0, 2 * SECOND).tag;
+    EXPECT_EQ(fits.quality, Quality::GOOD);
+    EXPECT_EQ(fits.value.u, static_cast<std::uint64_t>(PLUS_10));
+}
+
+TEST(SampleProcessing, AnIntegerAboveInt64MaxIsBadWithOverflow) {
+    PointRules into_signed = int_rules();
+    into_signed.tag_type = TagType::INT64;
+    into_signed.raw_kind = RawKind::UNSIGNED;
+    into_signed.raw_width = RAW_MAX_WIDTH;
+    into_signed.scale = ScaleRule{.integer = true, .gain_i = 1, .offset_i = 0};
+    ASSERT_TRUE(validate_point_rules(into_signed).ok());
+    Point signed_point(into_signed);
+    const auto feed = [&signed_point](std::uint64_t raw, std::int64_t when) {
+        return signed_point
+            .feed(RawSample{.outcome = Outcome::VALUE,
+                            .raw = raw_unsigned(raw, RAW_MAX_WIDTH)},
+                  when)
+            .tag;
+    };
+    const TagWrite above = feed(
+        std::uint64_t{std::numeric_limits<std::int64_t>::max()} + 1, SECOND);
+    EXPECT_EQ(above.quality, Quality::BAD);
+    EXPECT_TRUE(has(above.flags, QualityFlag::OVERFLOW));
+    const TagWrite top = feed(
+        std::uint64_t{std::numeric_limits<std::int64_t>::max()}, 2 * SECOND);
+    EXPECT_EQ(top.quality, Quality::GOOD);
+    EXPECT_EQ(top.value.i, std::numeric_limits<std::int64_t>::max());
+}
+
 // A floating raw value on an integer tag: BAD, and refused by the rules.
 void expect_floating_raw_refused(const PointRules& rules) {
     Point point(rules);
@@ -1605,6 +1693,7 @@ TEST(SampleProcessing, CounterOnANegativeOrFloatingRawIsBad) {
 
 TEST(SampleProcessing, DoublePointFromAFloatRawUsesTheTolerance) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::FLOAT;
     rules.double_point = DoublePointRule{
         .states = {{1, DoublePoint::OPEN}, {2, DoublePoint::CLOSED}}};
     Point point(rules);
@@ -1617,6 +1706,7 @@ TEST(SampleProcessing, DoublePointFromAFloatRawUsesTheTolerance) {
     EXPECT_EQ(near_one.quality, Quality::GOOD);
     // 3 (faulty) then a valid code: GOOD again.
     rules.double_point->states.push_back({3, DoublePoint::BAD_STATE});
+    rules.raw_kind = RawKind::SIGNED;  // value() reads a signed raw
     Point again(rules);
     EXPECT_EQ(again.value(3, SECOND).tag.quality, Quality::BAD);
     EXPECT_EQ(again.value(2, 2 * SECOND).tag.quality, Quality::GOOD);
@@ -1714,6 +1804,7 @@ TEST(SampleProcessing, ExponentAtItsLimits) {
 
 TEST(SampleProcessing, TimeValueWithTrustUnknownIsTimeUncertain) {
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time = DeviceTimeRule{};  // UTC, trust unknown
     Point point(rules);
     const TagWrite write =
@@ -1737,6 +1828,7 @@ TEST(SampleProcessing, TimeValueInTheRepeatedAndSkippedHour) {
     auto zone = ZoneTable::build("Europe/Berlin");
     ASSERT_TRUE(zone.ok());
     PointRules rules = int_rules();
+    rules.raw_kind = RawKind::TIME;
     rules.device_time =
         DeviceTimeRule{.local = true, .zone = &zone.value(), .synced = true};
     Point point(rules);
@@ -1878,6 +1970,166 @@ TEST(SampleProcessing, ASampleWithoutAValidValueGivesNoRuleValue) {
     Point marked(bad);
     EXPECT_FALSE(marked.value(-1, SECOND).rule_valid);
     EXPECT_TRUE(marked.value(4, 2 * SECOND).rule_valid);
+}
+
+// --- An analog rule: clamp, then filter (DI 5.1 step 4; D-412) ---------
+// The arithmetic is pinned by the golden vectors; these are the state's
+// rules the vectors cannot express.
+
+// A float raw point with an analog rule: `filter_ns` 3 s, so a sample one
+// second after the last takes a quarter of the step; clamped to [0, 100].
+PointRules analog_rules(AnalogRule rule = AnalogRule{.filter_ns = 3 * SECOND,
+                                                     .clamp = true,
+                                                     .min = 0,
+                                                     .max = 100}) {
+    PointRules rules;
+    rules.raw_kind = RawKind::FLOAT;
+    rules.tag_type = TagType::FLOAT64;
+    rules.max_age_ns = MAX_AGE_S * SECOND;
+    rules.analog = rule;
+    return rules;
+}
+
+ProcessedSample analog(Point& point, double value, std::int64_t mono_ns) {
+    return point.feed(
+        RawSample{.outcome = Outcome::VALUE, .raw = raw_float64(value)},
+        mono_ns);
+}
+
+// Rules validate_point_rules refuses: every sample is BAD with OUT_OF_RANGE.
+void expect_refused(const PointRules& rules) {
+    EXPECT_FALSE(validate_point_rules(rules).ok());
+    Point point(rules);
+    const ProcessedSample out = analog(point, 50, SECOND);
+    EXPECT_EQ(out.tag.quality, Quality::BAD);
+    EXPECT_TRUE(has(out.tag.flags, QualityFlag::OUT_OF_RANGE));
+}
+
+TEST(SampleProcessing, AnAnalogRuleIsOnlyForAFloatTagWithValidBounds) {
+    EXPECT_TRUE(validate_point_rules(analog_rules()).ok());
+    // [x, x] is a clamp.
+    EXPECT_TRUE(validate_point_rules(
+                    analog_rules({.clamp = true, .min = 100, .max = 100}))
+                    .ok());
+    PointRules on_int = analog_rules();
+    on_int.tag_type = TagType::INT64;
+    for (const PointRules& rules :
+         {on_int, analog_rules({.filter_ns = -1}),
+          analog_rules({.clamp = true, .min = 101, .max = 100}),
+          analog_rules({.clamp = true,
+                        .min = 0,
+                        .max = std::numeric_limits<double>::infinity()})}) {
+        expect_refused(rules);
+    }
+}
+
+// A clamped sample is UNCERTAIN, and still taken by the filter: the next
+// step starts from the bound.
+TEST(SampleProcessing, AClampedSampleIsUncertainAndFiltered) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    const ProcessedSample clamped = analog(point, 1000, 2 * SECOND);
+    EXPECT_EQ(clamped.tag.quality, Quality::UNCERTAIN);
+    EXPECT_TRUE(has(clamped.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_EQ(clamped.tag.value.f, 25.0);
+    // Its value is what the point's rules on other points read (5.5).
+    EXPECT_TRUE(clamped.rule_valid);
+    EXPECT_EQ(clamped.rule_value.f, 25.0);
+    const ProcessedSample inside = analog(point, 100, 3 * SECOND);
+    EXPECT_EQ(inside.tag.quality, Quality::GOOD);
+    EXPECT_FALSE(has(inside.tag.flags, QualityFlag::OUT_OF_RANGE));
+    EXPECT_EQ(inside.tag.value.f, 43.75);  // 25 + 75 / 4
+}
+
+// A sample at the time of the one the filter took leaves the output; the
+// next step counts from the time taken.
+TEST(SampleProcessing, ASampleAtTheSameTimeLeavesTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    EXPECT_EQ(analog(point, 100, SECOND).tag.value.f, 0.0);
+    EXPECT_EQ(analog(point, 100, 2 * SECOND).tag.value.f, 25.0);
+}
+
+// A reopen (reset_point_state, DI 13.5) and a BAD sample (here COMM_FAIL)
+// unseed the filter: the next valid sample is its value.
+TEST(SampleProcessing, AResetOrABadSampleSeedsTheFilterAgain) {
+    Point reopened(analog_rules());
+    (void)analog(reopened, 0, SECOND);
+    reopened.reset(2 * SECOND);
+    EXPECT_EQ(analog(reopened, 100, 3 * SECOND).tag.value.f, 100.0);
+
+    Point failed(analog_rules());
+    (void)analog(failed, 0, SECOND);
+    const ProcessedSample bad =
+        failed.feed(RawSample{.outcome = Outcome::COMM_FAIL}, 2 * SECOND);
+    EXPECT_EQ(bad.tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(failed, 100, 3 * SECOND).tag.value.f, 100.0);
+}
+
+// A held value that turns BAD past `max_age` (5 s) unseeds the filter
+// (D-412), whether by the next answer or by the boundary check: after an
+// outage that long, the next valid sample is the filter's value, not
+// 0 + 100 * 7 / 10.
+TEST(SampleProcessing, AHeldValueTurnedBadUnseedsTheFilter) {
+    const RawSample invalid{.outcome = Outcome::DEVICE_INVALID,
+                            .mark = {.quality = Quality::UNCERTAIN}};
+    Point answered(analog_rules());
+    (void)analog(answered, 0, SECOND);
+    EXPECT_EQ(answered.feed(invalid, 2 * SECOND).tag.quality,
+              Quality::UNCERTAIN);
+    EXPECT_EQ(answered.feed(invalid, 7 * SECOND).tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(answered, 100, 8 * SECOND).tag.value.f, 100.0);
+
+    Point checked(analog_rules());
+    (void)analog(checked, 0, SECOND);
+    (void)checked.feed(invalid, 2 * SECOND);
+    ProcessedSample out;
+    ASSERT_TRUE(checked.stale(7 * SECOND, out));
+    EXPECT_EQ(out.tag.quality, Quality::BAD);
+    EXPECT_EQ(analog(checked, 100, 8 * SECOND).tag.value.f, 100.0);
+}
+
+// A point withheld (`withhold_point`) is BAD and unseeds the filter
+// (D-412): the next valid sample is its own value, not 0 + 100 / 4.
+TEST(SampleProcessing, AWithheldPointUnseedsTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    EXPECT_EQ(
+        point.withhold(flags({QualityFlag::COMM_FAIL}), SECOND).tag.quality,
+        Quality::BAD);
+    EXPECT_EQ(analog(point, 100, 2 * SECOND).tag.value.f, 100.0);
+}
+
+// The filter's output is bounded again after the filter (D-412): with a
+// coefficient that rounds to exactly 1 (τ = 1 ns, dt = 2^54 ns), y' = -1
+// and the clamped x = 0.75 * 2^-52, x - y' rounds up to 1 + 2^-52, so the
+// output before the bound is 2^-52, one step above `max`. The tag is
+// `max`. The golden vectors cannot reach it: one second apart, dt / (τ +
+// dt) stays below 1 for every τ of at least 1 ns.
+TEST(SampleProcessing, TheFilterOutputIsBoundedAgainstRounding) {
+    const double max = 0.75 * std::ldexp(1.0, -52);
+    Point point(analog_rules(
+        AnalogRule{.filter_ns = 1, .clamp = true, .min = -1, .max = max}));
+    EXPECT_EQ(analog(point, -1, 0).tag.value.f, -1.0);
+    const ProcessedSample out =
+        analog(point, 1, std::int64_t{1} << 54);  // clamped to `max`
+    EXPECT_EQ(out.tag.value.f, max);
+    EXPECT_EQ(out.tag.quality, Quality::UNCERTAIN);
+}
+
+// A DEVICE_INVALID answer holds the last valid value (D-131): it neither
+// feeds the filter nor unseeds it, so the next step counts from the value
+// and time taken before it, 0 + 100 * 2 / 5.
+TEST(SampleProcessing, AHeldValueNeitherFeedsNorUnseedsTheFilter) {
+    Point point(analog_rules());
+    (void)analog(point, 0, SECOND);
+    const ProcessedSample held =
+        point.feed(RawSample{.outcome = Outcome::DEVICE_INVALID,
+                             .mark = {.quality = Quality::UNCERTAIN}},
+                   2 * SECOND);
+    EXPECT_EQ(held.tag.quality, Quality::UNCERTAIN);
+    EXPECT_TRUE(has(held.tag.flags, QualityFlag::STALE));
+    EXPECT_EQ(analog(point, 100, 3 * SECOND).tag.value.f, 40.0);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

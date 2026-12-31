@@ -965,6 +965,11 @@ ChannelEngine::End ChannelEngine::wait_answer(
     std::int64_t timeout_ns, std::size_t& have, std::size_t& frame_bytes,
     std::int64_t cap_ns) noexcept {
     const LineTiming& line = channel_->line;
+    // A gateway forwards the serial line's answer as it arrives, in pieces
+    // further apart than the margin: the rest of an answer on
+    // `rtu_over_tcp` has the request's time-out too (7.1; D-372).
+    const std::int64_t forwarded =
+        channel_->transport == TransportKind::RTU_OVER_TCP ? timeout_ns : 0;
     const std::int64_t first_deadline =
         std::min(first_byte_deadline_ns(line, clock_->monotonic_ns(),
                                         request_bytes, timeout_ns),
@@ -973,7 +978,8 @@ ChannelEngine::End ChannelEngine::wait_answer(
     // stage. A stale frame never moves the wait past it (P3), nor does
     // anything move it past `cap_ns` (8.7).
     const std::int64_t latest = std::min(
-        answer_deadline_ns(line, first_deadline, expected_max), cap_ns);
+        answer_deadline_ns(line, first_deadline, expected_max, forwarded),
+        cap_ns);
     std::int64_t deadline = first_deadline;
     bool started = false;  // bytes that may start this request's answer
     have = carry_;  // bytes a stream delivered after the last frame (Q12)
@@ -998,9 +1004,9 @@ ChannelEngine::End ChannelEngine::wait_answer(
             deadline = first_deadline;
         } else if (!started) {
             started = true;
-            deadline = std::min(
-                answer_deadline_ns(line, clock_->monotonic_ns(), expected_max),
-                latest);
+            deadline = std::min(answer_deadline_ns(line, clock_->monotonic_ns(),
+                                                   expected_max, forwarded),
+                                latest);
         }
         if (have >= rx_.size()) {
             return End::BROKEN;  // more than `max_frame_bytes` (7.1)
@@ -1126,9 +1132,13 @@ void ChannelEngine::answered(const Choice& choice,
         run.verdict_pending = false;
     }
     if (choice.kind == Choice::Kind::PROBE) {
-        // The device answered, busy or not: it is alive (7.4). A probe
-        // neither adds to the run of time-outs nor empties it, nor resets
-        // the reconnect back-off (7.3; the lead's ruling R10).
+        // The device answered, busy or not: it is alive (7.4). While no
+        // unit is eligible, when its time-out would add to the run, the
+        // answer empties the run and counts as the connection's valid
+        // answer (D-375); otherwise it does neither (R10).
+        if (failures_.probe_answer_seen()) {
+            probe_proves_connection();
+        }
         failures_.probe_ended(device, true, now, refuses_service(decoded));
         scheduler_.probe_done();
         // The device answered: none of its requests is failing (D-283).
@@ -1268,6 +1278,44 @@ void ChannelEngine::after_bad_frame(const Request& request, End end) noexcept {
     quiet_until_ns_ = later(now, quiet_time_ns(channel_->line));
 }
 
+void ChannelEngine::probe_proves_connection() noexcept {
+    // As a poll's answer does (7.3): the next close reconnects at once, and
+    // the back-off starts from `min` again.
+    answered_since_connect_ = true;
+    backoff_ns_ = channel_->connection.reconnect_min_ns;
+}
+
+void ChannelEngine::probe_failed(const Choice& choice, DeviceRun& run, End end,
+                                 std::int64_t now) noexcept {
+    const std::uint32_t device = choice.device;
+    bool lost = false;
+    if (end == End::UNREACHABLE) {
+        // A gateway's exception is a valid frame: with no unit eligible it
+        // empties the run, as its time-out would have added to it, and
+        // counts as the connection's valid answer (7.3; D-375). With a unit
+        // eligible it does neither (R10).
+        if (failures_.probe_answer_seen()) {
+            probe_proves_connection();
+        }
+        failures_.probe_ended(device, false, now);
+    } else if (end != End::TIMEOUT) {
+        failures_.probe_ended(device, false, now);
+    } else if (!choice.windowed) {
+        // No byte by its time-out: with no unit eligible, it adds to the
+        // run, which may lose the connection (7.3; D-375).
+        lost = failures_.probe_timed_out(device, now).lost;
+    }
+    // A probe cut short to a window and not answered in it is no failed
+    // probe: the device may only be slower than the window. The due time
+    // stands, and the floor probe with the whole time-out follows (review
+    // J1).
+    scheduler_.probe_done();
+    drop_chain(run);
+    if (lost && connected_) {
+        close_own(now, true, CloseReason::TIMEOUTS);
+    }
+}
+
 void ChannelEngine::failed(const Choice& choice, End end) noexcept {
     const std::uint32_t device = choice.device;
     DeviceRun& run = devices_[device];
@@ -1324,15 +1372,7 @@ void ChannelEngine::failed(const Choice& choice, End end) noexcept {
     run.attempts = 0;
     run.verdict_pending = false;
     if (probe) {
-        // A probe cut short to a window and not answered in it is no failed
-        // probe: the device may only be slower than the window. The due
-        // time stands, and the floor probe with the whole time-out follows
-        // (review J1).
-        if (!choice.windowed || end != End::TIMEOUT) {
-            failures_.probe_ended(device, false, now);
-        }
-        scheduler_.probe_done();
-        drop_chain(run);
+        probe_failed(choice, run, end, now);
         return;
     }
     // A failed part of a chain is part of the chain: the points that depend
@@ -1712,6 +1752,19 @@ void ChannelEngine::bound_text(std::uint32_t device) noexcept {
     }
 }
 
+void ChannelEngine::sample_kind(std::uint32_t device,
+                                const DeliveredSample& sample) noexcept {
+    DeviceRun& run = devices_[device];
+    ++run.diag.sample_kind;
+    ++run.diag.invalid;
+    if (!run.kind_noted) {
+        run.kind_noted = true;
+        note_event(device, DeviceEvent::SAMPLE_KIND,
+                   static_cast<std::uint8_t>(sample.sample.raw.kind),
+                   sample.point, {});
+    }
+}
+
 void ChannelEngine::process(std::uint32_t device,
                             std::span<const DeliveredSample> samples) noexcept {
     DeviceRun& run = devices_[device];
@@ -1742,6 +1795,9 @@ void ChannelEngine::process(std::uint32_t device,
         }
         if (processed_.counts.invalid) {
             ++run.diag.invalid;
+        }
+        if (processed_.counts.kind_mismatch) {
+            sample_kind(device, sample);
         }
         tags_->write_point(device, sample.point, processed_);
     }

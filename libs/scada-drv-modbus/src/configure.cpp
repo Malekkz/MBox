@@ -862,6 +862,8 @@ private:
         point.rules.raw_kind = RawKind::UNSIGNED;
         point.rules.raw_width =
             static_cast<std::uint8_t>(REGISTER_BITS * binding.count);
+        // At most 10^16 - 1 with 4 registers: an INT64 (CS 4.7; D-398).
+        point.rules.fits_int64 = true;
         return true;
     }
 

@@ -40,6 +40,7 @@ using tag::TagType;
 constexpr std::int64_t RECEIVE_NS = 1'800'000'000'000'000'000;
 constexpr std::int64_t MONO_NS = 5'000'000'000;
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr int HEX = 16;
 constexpr int DECIMAL = 10;
 
@@ -334,9 +335,40 @@ bool double_point_key(const std::string& value, PointRules& rules) {
     return true;
 }
 
+// An analog rule's `clamp=<min>:<max>` or `filter=<milliseconds>` (D-412).
+bool analog_key(const std::string& key, const std::vector<std::string>& parts,
+                PointRules& rules) {
+    if (key == "clamp" && parts.size() == 2) {
+        const auto min = decimal(parts[0]);
+        const auto max = decimal(parts[1]);
+        if (!min.has_value() || !max.has_value()) {
+            return false;
+        }
+        AnalogRule& rule =
+            rules.analog.emplace(rules.analog.value_or(AnalogRule{}));
+        rule.clamp = true;
+        rule.min = *min;
+        rule.max = *max;
+        return true;
+    }
+    if (key == "filter" && parts.size() == 1) {
+        const auto milliseconds = integer<std::int64_t>(parts[0]);
+        if (!milliseconds.has_value()) {
+            return false;
+        }
+        AnalogRule& rule =
+            rules.analog.emplace(rules.analog.value_or(AnalogRule{}));
+        rule.filter_ns = *milliseconds * NS_PER_MS;
+        return true;
+    }
+    return false;
+}
+
 // The keys whose result depends on earlier answers: `counter=<limit>:
 // wrap|saturate:accept|hold|reset`, `double_point=<raw>:<code>,...`,
-// `substitute=<0xhex>:<value>`, `keep_last=<0xhex>`, `max_age=<seconds>`.
+// `substitute=<0xhex>:<value>`, `keep_last=<0xhex>`, `max_age=<seconds>`,
+// and an analog rule's `clamp=<min>:<max>` and `filter=<milliseconds>`
+// (D-412).
 bool history_key(const std::string& key, const std::string& value,
                  PointRules& rules) {
     const std::vector<std::string> parts = split(value, ':');
@@ -375,23 +407,38 @@ bool history_key(const std::string& key, const std::string& value,
         rules.max_age_ns = *seconds * NS_PER_S;
         return true;
     }
-    return false;
+    return analog_key(key, parts, rules);
+}
+
+// The raw kind named `name` (`<kind>` of the vectors' grammar).
+std::optional<RawKind> raw_kind_named(const std::string& name) {
+    static const std::map<std::string, RawKind> KINDS{
+        {"signed", RawKind::SIGNED},
+        {"unsigned", RawKind::UNSIGNED},
+        {"float", RawKind::FLOAT},
+        {"bool", RawKind::BOOL},
+        {"time", RawKind::TIME}};
+    const auto found = KINDS.find(name);
+    return found == KINDS.end() ? std::nullopt : std::optional(found->second);
 }
 
 // One `key=value` of a `rules` line that is not a scale; false when it does
 // not parse.
 bool other_key(const std::string& key, const std::string& value,
-               PointRules& rules, bool& has_tag) {
+               PointRules& rules, bool& has_tag, bool& has_raw_type) {
     if (key == "tag") {
         const auto type = tag_type_named(value);
         has_tag = type.has_value();
         rules.tag_type = type.value_or(TagType::INT64);
-        // A `rules` line names no raw type; a BOOL tag reads a bool raw
-        // only (CF-504, validate_point_rules; #169).
-        if (rules.tag_type == TagType::BOOL) {
-            rules.raw_kind = RawKind::BOOL;
-        }
         return has_tag;
+    }
+    if (key == "raw_type") {
+        // The point's raw type: a sample of another kind is refused
+        // (DI 5.1; D-376).
+        const auto kind = raw_kind_named(value);
+        has_raw_type = kind.has_value();
+        rules.raw_kind = kind.value_or(RawKind::UNSIGNED);
+        return has_raw_type;
     }
     if (key == "marker") {
         const auto marker = marker_of(value);
@@ -431,6 +478,7 @@ bool other_key(const std::string& key, const std::string& value,
 std::optional<NamedRules> rules_of(const std::vector<std::string>& fields) {
     NamedRules out;
     bool has_tag = false;
+    bool has_raw_type = false;
     ScaleRule scale;
     bool has_scale = false;
     for (std::size_t index = 2; index < fields.size(); ++index) {
@@ -442,9 +490,9 @@ std::optional<NamedRules> rules_of(const std::vector<std::string>& fields) {
         const bool is_scale = key == "gain" || key == "offset" ||
                               key == "gain_i" || key == "offset_i" ||
                               key == "divide_by";
-        const bool parsed = is_scale
-                                ? scale_key(key, value, scale)
-                                : other_key(key, value, out.rules, has_tag);
+        const bool parsed =
+            is_scale ? scale_key(key, value, scale)
+                     : other_key(key, value, out.rules, has_tag, has_raw_type);
         if (!parsed) {
             return std::nullopt;
         }
@@ -453,7 +501,7 @@ std::optional<NamedRules> rules_of(const std::vector<std::string>& fields) {
     if (has_scale) {
         out.rules.scale = scale;
     }
-    if (!has_tag || !validate_point_rules(out.rules).ok()) {
+    if (!has_tag || !has_raw_type || !validate_point_rules(out.rules).ok()) {
         return std::nullopt;
     }
     return out;
@@ -591,16 +639,6 @@ void run_sample(const PointRules& rules, const std::vector<std::string>& fields,
     if (want_source.has_value()) {
         EXPECT_EQ(out.tag.source_time_ns, *want_source) << "line " << line;
     }
-}
-
-std::optional<RawKind> raw_kind_named(const std::string& name) {
-    static const std::map<std::string, RawKind> KINDS{
-        {"signed", RawKind::SIGNED},
-        {"unsigned", RawKind::UNSIGNED},
-        {"float", RawKind::FLOAT},
-        {"bool", RawKind::BOOL}};
-    const auto found = KINDS.find(name);
-    return found == KINDS.end() ? std::nullopt : std::optional(found->second);
 }
 
 void run_write(const PointRules& rules, const std::vector<std::string>& fields,

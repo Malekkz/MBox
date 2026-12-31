@@ -1,0 +1,8 @@
+# A field takes an integer raw type and ends within its bits (CS A.2; #136
+# c21.8, D-394): uint8 to bit 7 and int32 to bit 31 are accepted; int8 to
+# bit 8 (though it fills a register), uint32 to bit 32 and a field of a
+# float32 are CF-603 at stage 5, at the instance that the template's points
+# take. Invented.
+drivers/modbus/line1.yaml:3:13: CF-603
+drivers/modbus/line1.yaml:3:13: CF-603
+drivers/modbus/line1.yaml:3:13: CF-603

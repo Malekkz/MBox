@@ -1483,6 +1483,62 @@ TEST(MergedPoints, IntegerValueTypesOnFloatingRawTypes) {
                      "\"ps1.m1.p\": value_type uint64 cannot hold float64"}));
 }
 
+// CF-504 (A.2; #136 c21.9 P5, D-396): a device time is an int64 tag, so
+// `epoch` and `datetime` take no other value type.
+TEST(MergedPoints, ADeviceTimeIsAnInt64Tag) {
+    EXPECT_EQ(merged("  - { name: p, value_type: float64, address: { table: "
+                     "input, register: 10, type: epoch, width: 32, "
+                     "resolution: 1s } }\n"),
+              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-504: "
+                     "\"ps1.m1.p\": value_type float64 cannot hold epoch\n"
+                     "  from template templates/meter_a.yaml:4:28 (point p)"}));
+    EXPECT_EQ(merged("  - { name: p, value_type: uint64, address: { table: "
+                     "input, register: 10, type: datetime, fields: [year, "
+                     "month, day] } }\n"),
+              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-504: "
+                     "\"ps1.m1.p\": value_type uint64 cannot hold datetime\n"
+                     "  from template templates/meter_a.yaml:4:28 (point p)"}));
+    EXPECT_EQ(
+        merged("  - { name: p, value_type: int64, address: { table: "
+               "input, register: 10, type: epoch, width: 32, "
+               "resolution: 1s } }\n"),
+        Lines{"ps1.m1.p: {value_type: int64, address: {table: input, register: "
+              "10, type: epoch, width: 32, resolution: 1s}}"});
+}
+
+// CF-504 (4.7, 5.4; #136 c21.2, D-393): an enumeration or a double point
+// is an INT64 tag, so a written value_type other than int64 is refused,
+// naming which; also where merging brings the two keys together.
+TEST(MergedPoints, ACodeIsAnInt64Tag) {
+    EXPECT_EQ(merged("  - { name: p, enum: { 0: off, 1: on }, value_type: "
+                     "float64, address: { table: input, register: 10 } }\n"),
+              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-504: "
+                     "\"ps1.m1.p\": value_type float64 cannot hold an "
+                     "enumeration; use int64\n"
+                     "  from template templates/meter_a.yaml:4:53 (point p)"}));
+    EXPECT_EQ(merged("  - { name: p, kind: double_point, value_type: uint64, "
+                     "address: { on: { table: discrete, register: 1 }, off: "
+                     "{ table: discrete, register: 2 } } }\n"),
+              (Lines{"drivers/modbus/line1.yaml:7:11: error CF-504: "
+                     "\"ps1.m1.p\": value_type uint64 cannot hold a double "
+                     "point; use int64\n"
+                     "  from template templates/meter_a.yaml:4:48 (point p)"}));
+    EXPECT_EQ(merged("  - { name: p, address: { table: input, register: 10 } "
+                     "}\n",
+                     "    overrides: { p: { value_type: float64 } }\n",
+                     "  - { name: p, enum: { 0: off, 1: on } }\n"),
+              (Lines{"drivers/modbus/line1.yaml:10:35: error CF-504: "
+                     "\"ps1.m1.p\": value_type float64 cannot hold an "
+                     "enumeration; use int64"}));
+    EXPECT_EQ(
+        merged("  - { name: p, kind: double_point, value_type: int64, "
+               "address: { on: { table: discrete, register: 1 }, off: "
+               "{ table: discrete, register: 2 } } }\n"),
+        Lines{"ps1.m1.p: {kind: double_point, value_type: int64, address: {on: "
+              "{table: discrete, register: 1}, off: {table: discrete, "
+              "register: 2}}}"});
+}
+
 // CF-517 at stage 5: keys that merging brought together, and a value type
 // derived from an enumeration.
 TEST(MergedPoints, IntegerScalingWhereMergingBringsTheKeys) {

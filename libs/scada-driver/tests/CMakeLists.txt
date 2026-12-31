@@ -20,6 +20,14 @@ add_test(NAME scada-driver-conformance-index-check
 set_tests_properties(scada-driver-conformance-index-check PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# The scan runner's test-only seam (D-410): no source outside tests/ calls
+# start_helpers_for_tests.
+add_test(NAME scada-driver-test-only-seam
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
+set_tests_properties(scada-driver-test-only-seam PROPERTIES
+  LABELS unit TIMEOUT 60)
+
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_health_limit_test.cpp
@@ -29,6 +37,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_test.cpp
     failure_test.cpp
     hal_test.cpp
+    hand_over_order_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
     helper_mailbox_test.cpp
@@ -37,8 +46,11 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_worker_test.cpp
     scan_fail_safe_test.cpp
     scan_open_test.cpp
+    scan_slow_call_test.cpp
+    scan_move_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
+    scan_rebuild_test.cpp
     channel_end_test.cpp
     kept_lines_test.cpp
     running_config_test.cpp
@@ -329,7 +341,7 @@ if(NOT SCADA_SANITIZER)
     SOURCES
       scan_alloc_test.cpp
       test_hal.cpp
-    DEPENDS scada::driver)
+    DEPENDS scada::driver scada::test-support)
   target_include_directories(scada-driver-scan-alloc-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   target_link_options(scada-driver-scan-alloc-test PRIVATE

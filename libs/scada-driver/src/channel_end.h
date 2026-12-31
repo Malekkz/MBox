@@ -7,9 +7,13 @@
 // thread; may allocate.
 
 #include "scada/driver/compiled.h"
+#include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
+#include "scada/driver/sample_processing.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace scada::driver::detail {
@@ -21,6 +25,28 @@ namespace scada::driver::detail {
 // the drain has (TD 11.3), so that the `on_shutdown` writes fit after it.
 inline constexpr std::int64_t GENERATION_READ_BOUND_NS = 500'000'000;
 
+// The lines a channel of the new configuration takes over from the channel
+// of the same name in the old one (13.5's hand-over; D-404): `changes` has
+// one entry per point of the new channel, as the backend's
+// `classify_change` gave them, run when the new configuration was loaded.
+struct LineHandOver {
+    std::uint32_t old_channel = 0;
+    std::uint32_t new_channel = 0;
+    std::vector<LineChange> changes;
+};
+
+// One output's target carried across a hand-over (D-404): its tag's state
+// as shown, and the value last written OK to its line.
+struct OutputSeed {
+    // What the take-over shows: the state as it was; or the safe value as
+    // an OK write of it, which the limit (G6) wrote while the lines were
+    // held; or BAD with NOT_INIT, where that write's result is not known.
+    enum class Shown : std::uint8_t { AS_IT_WAS = 0, SAFE, NOT_KNOWN };
+    PointState state{};
+    std::optional<RawValue> written;
+    Shown shown = Shown::AS_IT_WAS;
+};
+
 struct ChannelEnd {
     // Every output writes its `on_shutdown` (a reload through the detach),
     // else only those in `gone`. A flag of its own, so that an empty list
@@ -30,6 +56,9 @@ struct ChannelEnd {
     // `on_shutdown: hold` is left at its level with no writer, which is
     // journalled and logged (the committee on #528, Q3).
     std::vector<OutputAt> gone;
+    // Local channels (D-404): the lines each channel served in both hands
+    // over; empty for a remote protocol and when every output ends.
+    std::vector<LineHandOver> handovers;
 };
 
 // Every output `config` serves: none of a disabled device or channel
@@ -42,6 +71,17 @@ struct ChannelEnd {
 // whose old line then has no writer (F1 of the SCADA ruling; D-355).
 [[nodiscard]] std::vector<OutputAt> gone_outputs(const CompiledConfig& old,
                                                  const CompiledConfig& now);
+
+// For local channels (13.5's hand-over; D-404), by the backend's
+// classification of each line instead of `gone_outputs`' names: the
+// outputs `old` serves whose line `now` does not keep. Those removed or
+// disabled, those whose line is REPLACE, and those no point of `now`
+// corresponds to (a line `now` reads, or none). `handovers` gets one entry
+// per channel served in both under the same name. May throw
+// std::bad_alloc.
+[[nodiscard]] std::vector<OutputAt> gone_lines(
+    const CompiledConfig& old, const CompiledConfig& now, const Hal& hal,
+    std::vector<LineHandOver>& handovers);
 
 }  // namespace scada::driver::detail
 

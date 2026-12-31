@@ -55,6 +55,7 @@ constexpr std::uint16_t CF_TOO_MANY_COMMAND_QUEUES = 1009;
 constexpr std::uint16_t CF_RETAIN_NOW_CHECK = 1010;
 constexpr std::uint16_t CF_TAG_SET = 1011;
 constexpr std::uint16_t CF_RESERVED_TASK = 1014;
+constexpr std::uint16_t CW_UNKNOWN_PROCESS = 1017;
 
 // 12.2: the processes always in the tag set, in the order of the table.
 constexpr std::array<std::string_view, 7> ALWAYS = {
@@ -622,7 +623,33 @@ private:
             }
             set_.processes.push_back(std::move(process));
         }
+        warn_unknown_processes(names);
         return {};
+    }
+
+    // CW-1017 (3, 10.10; #136 c61.5, D-392): a `data_plane.processes` entry
+    // for a process the tree does not have has no effect, so a misspelt
+    // name would silently keep the defaults.
+    void warn_unknown_processes(const std::set<std::string>& names) {
+        if (system_ == nullptr) {
+            return;
+        }
+        const Reader reader(*system_);
+        const std::optional<NodeId> data_plane =
+            reader.child(system_->root(), "data_plane");
+        const std::optional<NodeId> processes =
+            data_plane ? reader.child(*data_plane, "processes") : std::nullopt;
+        if (!processes || system_->kind(*processes) != NodeKind::MAP) {
+            return;
+        }
+        for (const Entry& entry : system_->entries(*processes)) {
+            const std::string name(system_->text(entry.key));
+            if (!names.contains(name)) {
+                reporter_.warning(*system_, entry.key, CW_UNKNOWN_PROCESS,
+                                  "data_plane.processes." + name +
+                                      " names no process of the tree");
+            }
+        }
     }
 
     // CF-1005 for the user of `process`; true if its uid is usable.

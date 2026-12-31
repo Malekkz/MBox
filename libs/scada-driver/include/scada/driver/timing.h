@@ -5,7 +5,9 @@
 // A request has timed out when no byte of its answer arrived by the end of
 // the request on the wire plus `timeout`; once the first byte is in, the
 // rest must arrive within the frame time of the longest answer the request
-// allows plus a margin. Pure functions of the line's character format.
+// allows plus a margin (on `rtu_over_tcp`, within the request's time-out
+// if that is longer, D-372). Pure functions of the line's character
+// format.
 
 #include "scada/common/realtime.h"
 
@@ -141,14 +143,17 @@ SCADA_RT [[nodiscard]] constexpr std::int64_t first_byte_deadline_ns(
 
 // The deadline of the whole answer once its first byte arrived at
 // `first_byte_ns`: the frame time of the longest answer the request allows
-// (`EncodeResult::expected_max`) plus the margin.
+// (`EncodeResult::expected_max`) plus the margin, or `forwarded_timeout_ns`
+// if that is longer. A channel whose gateway forwards a serial line's
+// answer as it arrives, in pieces (`rtu_over_tcp`), passes the request's
+// time-out there; every other channel passes 0 (7.1; D-372).
 SCADA_RT [[nodiscard]] constexpr std::int64_t answer_deadline_ns(
     const LineTiming& line, std::int64_t first_byte_ns,
-    std::size_t expected_max) noexcept {
-    return detail::saturating_add(
-        detail::saturating_add(first_byte_ns,
-                               frame_time_ns(line, expected_max)),
-        margin_ns(line));
+    std::size_t expected_max, std::int64_t forwarded_timeout_ns = 0) noexcept {
+    const std::int64_t rest = detail::saturating_add(
+        frame_time_ns(line, expected_max), margin_ns(line));
+    return detail::saturating_add(first_byte_ns,
+                                  std::max(rest, forwarded_timeout_ns));
 }
 
 }  // namespace scada::driver

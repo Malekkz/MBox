@@ -233,17 +233,91 @@ TEST_F(StopStepTest, ADisabledDeviceOfAnEnabledChannelIsSkipped) {
     config_.channels.at(0).devices.at(0).enabled = false;
     lines_high();
     const StopStepReport report = run(clock_);
-    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(report.channels, 1U);
+    EXPECT_EQ(report.opened, 0U);  // nothing to write (D-411)
     EXPECT_EQ(report.written + report.not_written + report.held, 0U);
     EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
     EXPECT_EQ(count_with(logged(), "lamp_cmd"), 0U);
 }
 
-// Every output is requested as hold whatever its `at_start`: the horn's
-// `at_start: safe` would drive it low at the open, and its on_shutdown is
-// hold, so the step must leave it high.
-TEST_F(StopStepTest, EveryOutputIsOpenedAsHoldWhateverItsAtStart) {
+// `on_shutdown: hold` is "not touched" (CS B.4; the committee's Q3 on
+// 107-g3, D-411): the horn's line, left an input by a reset, stays one. Its
+// neighbour is requested and written.
+TEST_F(StopStepTest, TheLineOfAHoldOutputIsNotRequested) {
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+}
+
+// Nor is that of an output the step may not write.
+TEST_F(StopStepTest, TheLineOfAnOutputNotCarriedOutIsNotRequested) {
+    lines_hal_.holds_outputs = true;
+    compile("");
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.held, 1U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].output);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].output);
+}
+
+// A channel whose outputs are all `on_shutdown: hold` is not opened, so one
+// whose open would be FAILED at every try, as of a channel refused on this
+// unit, costs none of the bound and is no failure (13.4; D-411).
+TEST_F(StopStepTest, AChannelWithNothingToWriteIsNotOpened) {
+    lamp_cmd().fail_safe.on_shutdown = FailSafeAction::HOLD;
+    lines_hal_.failing_open = true;
+    const std::int64_t began = clock_.monotonic_ns();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 1U);
+    EXPECT_EQ(lines_hal_.opens, 0U);
+    EXPECT_EQ(lines_hal_.closes, 0U);
+    EXPECT_EQ(waits_, 0);
+    EXPECT_EQ(clock_.monotonic_ns(), began);
+    EXPECT_FALSE(fails(report));
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines, "io-safe-channel"), 0U);
+    EXPECT_EQ(count_with(lines, "io-safe-not-carried-out"), 0U);
+    EXPECT_EQ(count_with(lines,
+                         "io-safe-done|WRITTEN=0|NOT_CARRIED_OUT=0|"
+                         "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=0"),
+              1U);
+}
+
+// Nor is one with inputs only, absent or not; the other channel is written
+// as without it.
+TEST_F(StopStepTest, AnInputsOnlyChannelIsNotOpened) {
+    HalCompiled inputs = compile_with(hal_, tree("", "c2"));
+    ASSERT_TRUE(inputs.status.ok()) << inputs.errors;
+    inputs.config.channels.at(0).devices.at(0).outputs.clear();
+    config_.channels.insert(config_.channels.begin(),
+                            std::move(inputs.config.channels.at(0)));
+    lines_high();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(report.channels, 2U);
+    EXPECT_EQ(report.opened, 1U);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_FALSE(fails(report));
+}
+
+// Nor is one a failure when the bound has passed.
+TEST_F(StopStepTest, NothingToWriteAfterTheBoundIsNoFailure) {
+    lamp_cmd().fail_safe.on_shutdown = FailSafeAction::HOLD;
+    const MovingClock slow(STOP_STEP_BOUND_NS * 2);
+    const StopStepReport report = run(slow);
+    EXPECT_EQ(report.not_begun, 0U);
+    EXPECT_FALSE(fails(report));
+}
+
+// No output's `at_start` is applied: the horn's `at_start: safe` would
+// drive it low at the open, and its on_shutdown is hold, so the step must
+// leave it high.
+TEST_F(StopStepTest, NoOutputsAtStartIsApplied) {
     ASSERT_EQ(
         config_.channels.at(0).devices.at(0).outputs.at(1).fail_safe.at_start,
         AtStart::SAFE);
@@ -395,6 +469,29 @@ TEST_F(StopStepTest, ABlockedWriteIsTriedAgainOnTheOpenChannel) {
     EXPECT_EQ(lines_hal_.closes, 1U);
     EXPECT_LT(lines_hal_.last_safe_call, lines_hal_.last_close_call);
     EXPECT_EQ(count_with(logged(), "io-safe-write-failed"), 0U);
+}
+
+// A try that fails before it touches a line (FAILED, no result set) is not
+// read as the OK of the try before (D-411): the horn, left by the first try,
+// is written by the third, and counted once.
+TEST_F(StopStepTest, AFailedTryNeverReadsAsTheLastTrysOk) {
+    std::string both = tree();
+    constexpr std::string_view HOLDS = "on_shutdown: hold";
+    both.replace(both.find(HOLDS), HOLDS.size(), "on_shutdown: safe");
+    config_ = compile_with(hal_, both).config;
+    lines_high();
+    lines_hal_.failed_at_write = 1;  // the first try: the horn not known
+    std::uint32_t tries = 1;
+    const StopStepReport report = run_stop_step(
+        hal_, config_, clock_, queue_.get(), [&](std::int64_t wait_ns) {
+            clock_.advance(wait_ns);
+            lines_hal_.failing_safe = ++tries == 2 ? 1U : 0U;
+        });
+    EXPECT_EQ(tries, 3U);
+    EXPECT_EQ(report.written, 2U);
+    EXPECT_EQ(report.not_written, 0U);
+    EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
 }
 
 // The tries end at the 5 s bound: one record per output, and the lines are

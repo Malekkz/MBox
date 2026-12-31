@@ -6,6 +6,7 @@
 // processes that attach are Attachments in the same process.
 
 #include "layout.h"
+#include "lock_holders.h"
 #include "region_file.h"
 #include "shared_memory.h"
 #include "temp_database.h"
@@ -124,8 +125,15 @@ protected:
         host_ = std::make_unique<GenerationHost>(std::move(host).value());
     }
 
-    // Stops the side of scada-tagd as a crash would: without a word.
-    void drop_host() { host_.reset(); }
+    // Stops the side of scada-tagd as a crash would: without a word. Its
+    // lock of the base directory must then be free at once, as for the
+    // next start of scada-tagd (#638); if not, the failure names who holds
+    // it.
+    void drop_host() {
+        host_.reset();
+        const std::string refused = base_lock_refused(base());
+        EXPECT_TRUE(refused.empty()) << refused;
+    }
 
     [[nodiscard]] GenerationHost& host() { return *host_; }
 
