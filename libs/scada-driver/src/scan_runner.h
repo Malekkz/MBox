@@ -650,7 +650,8 @@ private:
     // the helper started at its first use.
     [[nodiscard]] bool give_to_helper(std::size_t index,
                                       HalChannelState& state) noexcept override;
-    // give_to_helper, saying why no helper could be had (D-410).
+    // give_to_helper, saying why no helper could be had (D-410). Called
+    // without the runner's setup, it ends the process (#685).
     [[nodiscard]] HelperStart to_helper(std::size_t index,
                                         HalChannelState& state) noexcept;
     // Stops and joins every helper (D-305 step 4); each returns at its next

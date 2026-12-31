@@ -18,6 +18,7 @@
 #include "scada/common/clock.h"
 #include "scada/common/fd.h"
 #include "scada/common/log.h"
+#include "scada/common/panic.h"
 #include "scada/common/realtime.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
@@ -1507,8 +1508,11 @@ HelperStart ScanRunner::to_helper(std::size_t index,
                                   HalChannelState& state) noexcept {
     if (index >= helpers_.size() || scan_ == nullptr || clock_ == nullptr ||
         opener_ == nullptr) {
-        // No thread can be made without its setup.
-        return HelperStart::NO_THREAD;
+        // The opener is given this host only after assign set the scan,
+        // the clock and the opener, with a helper slot per channel, and
+        // release clears them with the opener: a broken invariant (#685,
+        // coding standard 7), not a thread that could not be created.
+        panic("a helper was asked for without the runner's setup");
     }
     std::unique_ptr<HelperThread>& helper = helpers_[index];
     if (helper == nullptr) {
@@ -1635,8 +1639,13 @@ void ScanRunner::finish_moves() noexcept {
             continue;
         }
         HalChannelState* const state = opener_->open_state(index);
-        const HelperStart started = state != nullptr ? to_helper(index, *state)
-                                                     : HelperStart::NO_THREAD;
+        if (state == nullptr) {
+            // Only an open channel's scan stores MOVING: a broken invariant
+            // (#685, coding standard 7), not a thread that could not be
+            // created.
+            panic("a moving channel has no open state");
+        }
+        const HelperStart started = to_helper(index, *state);
         if (started == HelperStart::STARTED) {
             slot.moved();
             std::array<char, HELPER_NAME_BYTES> name{};
