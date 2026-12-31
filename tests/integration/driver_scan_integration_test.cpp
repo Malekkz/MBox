@@ -723,10 +723,13 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
-    ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same",
-                              "--assume-realtime", "--slow-read-after", "2",
-                              "--slow-read-ms", "5", "--slow-read-count", "3",
-                              "--hold-moves", hold.string()}));
+    // Line 3 as the test sets it (`--input-file`), high to begin with.
+    const fs::path input = temp_dir() / "input";
+    std::ofstream(input) << "3 1\n";
+    ASSERT_TRUE(start_inputs(
+        {"--input-file", input.string(), "--reconfigure-same",
+         "--assume-realtime", "--slow-read-after", "2", "--slow-read-ms", "5",
+         "--slow-read-count", "3", "--hold-moves", hold.string()}));
     ASSERT_TRUE(reads("d1.button", 1));
     // MOVING: the requests stand still, so their tag, written only when it
     // changes, ages past the second at which counters are published.
@@ -755,7 +758,12 @@ TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
         EXPECT_LT(err.find(R"(MESSAGE_ID="io-channel-moved")"), err.find(MOVED))
             << err;
     }
-    EXPECT_TRUE(reads("d1.button", 1));
+    // Served by the new helper (SCADA on #687): the input changed after the
+    // reload reaches its tag both ways, not a value carried over.
+    std::ofstream(input) << "3 0\n";
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    std::ofstream(input) << "3 1\n";
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
     fs::remove(hold);
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
@@ -2220,6 +2228,88 @@ TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
         << driver().err();
     ASSERT_TRUE(sim({"delay", "c1", "read", "0"}));
     ASSERT_TRUE(stops());
+}
+
+// j0b. #687: a reload in place hands a channel on a helper over to the
+// rebuilt scan, whose opener places it on a helper again. That helper is
+// the new records' (their channel and mailbox), so the input followed after
+// the reload, both ways, reaches its tag through it. Before the fix it was
+// built from the old records and destroyed at the swap while it held the
+// handed state.
+TEST_F(IoProcess, AChannelOnAHelperFollowsItsInputAfterALocalReload) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    yaml.insert(yaml.find(backend) + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    constexpr std::string_view ON_HELPER = R"(CHANNEL="c1" PLACEMENT="helper")";
+    ASSERT_TRUE(logs(driver(), ON_HELPER)) << driver().err();
+    // A slower reconnect: a reload in place (D-404), the channel handed over.
+    std::string slower(yaml);
+    constexpr std::string_view KEY = "max: 2s";
+    slower.replace(slower.find(KEY), KEY.size(), "max: 3s");
+    add_active(2, ID_B, slower);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    EXPECT_TRUE(driver().wait_for_error(
+        [&](std::string_view err) { return count_of(err, ON_HELPER) >= 2; },
+        WAIT_LIMIT))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(stops());
+}
+
+// j0c. #687, SCADA's test 3: a reload in place that reorders the handed
+// channel's points (the same lines, new indexes) while the channel is on a
+// helper. Each tag shows its own line's value, never its neighbour's:
+// `button` follows line 3 and `other` line 4, both ways.
+TEST_F(IoProcess, AReorderedChannelOnAHelperShowsEachLineOnItsOwnTag) {
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "0"}));
+    std::string yaml(SIM_INPUTS);
+    const std::string backend = "backend: simulator";
+    yaml.insert(yaml.find(backend) + backend.size(), ", scan: helper");
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 1));
+    ASSERT_TRUE(reads("d1.other", 0));
+    // `other` first, then `button`: the same points and lines, reindexed.
+    const std::string button =
+        "          - { name: button, value_type: int64, address: { line: 3, "
+        "direction: input } }\n";
+    std::string reordered(yaml);
+    const std::size_t found = reordered.find(button);
+    ASSERT_NE(found, std::string::npos);
+    reordered.erase(found, button.size());
+    reordered.append(button);
+    add_active(2, ID_B, reordered);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-fallback")"))
+        << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "0"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "1"}));
+    EXPECT_TRUE(reads("d1.button", 0)) << driver().err();
+    EXPECT_TRUE(reads("d1.other", 1)) << driver().err();
+    ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
+    ASSERT_TRUE(sim({"set", "c1", "4", "0"}));
+    EXPECT_TRUE(reads("d1.button", 1)) << driver().err();
+    EXPECT_TRUE(reads("d1.other", 0)) << driver().err();
+    EXPECT_TRUE(stops());
 }
 
 // j1. Started under SCHED_BATCH (it needs no privilege, and stands for a
@@ -4696,6 +4786,17 @@ TEST_F(IoOutputCommands, ACrashBeforeTheApplyUsesTheVersionThatRan) {
                                                  "safe 1 scada-io-safe"}));
 }
 
+// The number that follows the first `word` in `text`; 0 without one.
+std::int64_t number_after(const std::string& text, std::string_view word) {
+    const std::size_t found = text.find(word);
+    if (found == std::string::npos) {
+        return 0;
+    }
+    std::istringstream rest(text.substr(found + word.size()));
+    std::int64_t number = 0;
+    return rest >> number ? number : 0;
+}
+
 // Conformance test 37's process rows (8.13.2 to 8.13.4) on scada-io, with a
 // process `control` that is killed. No audit consumer runs in any of them:
 // the journal goes to the log, best-effort (8.13.5).
@@ -4840,6 +4941,68 @@ TEST_F(IoControlLost, AReloadCarriesAnAppliedRowAndWritesNothing) {
     EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_EQ(records_with(driver().err(), R"(TO="applied")"), 1U)
         << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// A live reload neither ends the grace nor starts it again (DI 8.13.2, rule
+// 3; D-404, #688): no control was ever up and no request was made, so the
+// output keeps its level across the reload and goes safe once the grace has
+// passed since the attach, which came after `before`. `after` is 0 s, so a
+// grace lost at the reload would write the safe value in its first cycle. The
+// reload comes once 3 s of the grace have gone, so at most 7 s are left; one
+// started again would end 10 s after the reload, less the load's share. The
+// bound lies between the two.
+TEST_F(IoControlLost, AReloadKeepsTheRestOfTheGrace) {
+    constexpr std::chrono::seconds GRACE{10};
+    constexpr std::chrono::seconds GONE{3};
+    attach_grace = "10s";
+    const std::int64_t before = scada::monotonic_ns();
+    start_outputs(lost_goes_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    const std::int64_t serving = scada::monotonic_ns();
+    ASSERT_TRUE(until([&serving, &GONE] {
+        return scada::monotonic_ns() - serving >
+               std::chrono::nanoseconds(GONE).count();
+    }));
+    ASSERT_EQ(taken(), std::vector<std::string>{});
+    const std::int64_t asked = scada::monotonic_ns();
+    add_active(2, ID_B, lost_goes_safe(", failsafe_retry: 6s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(logs(driver(), R"(EVENT="first_write")")) << driver().err();
+    const std::string& err = driver().err();
+    const std::size_t written = err.find(R"(EVENT="first_write")");
+    ASSERT_NE(written, std::string::npos) << err;
+    const std::int64_t wrote = number_after(err.substr(written), "MONO_NS=\"");
+    EXPECT_GE(wrote - before, std::chrono::nanoseconds(GRACE).count()) << err;
+    EXPECT_LT(wrote - asked, std::chrono::nanoseconds(GRACE - GONE).count() +
+                                 std::chrono::nanoseconds(GONE).count() / 2)
+        << err;
+    EXPECT_LT(err.find(R"(MESSAGE_ID="driver-reload-applied")"), written)
+        << err;
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken(), std::vector<std::string>{"safe 1 scada-io"});
+    EXPECT_TRUE(stops());
+}
+
+// A grace that ended before the reload stays ended (SCADA on #688): control
+// was seen up, so its death after the reload is lost at once, far within the
+// 600 s that a grace started again would give.
+TEST_F(IoControlLost, AReloadAfterTheGraceEndedStartsNoNewOne) {
+    attach_grace = "600s";
+    start_in_auto();
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, lost_goes_safe(", failsafe_retry: 6s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    EXPECT_TRUE(reads("other_cmd.failsafe", NONE));
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken_after_first(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_TRUE(stops());
 }
 
@@ -5125,17 +5288,6 @@ TEST_F(IoStopStep, NoLineIsHandedOverUntilTheNewVersionIsRecorded) {
     EXPECT_TRUE(stops());
 }
 
-// The number that follows the first `word` in `text`; 0 without one.
-std::int64_t number_after(const std::string& text, std::string_view word) {
-    const std::size_t found = text.find(word);
-    if (found == std::string::npos) {
-        return 0;
-    }
-    std::istringstream rest(text.substr(found + word.size()));
-    std::int64_t number = 0;
-    return rest >> number ? number : 0;
-}
-
 // The same with scada-io-held, whose loads the test holds back or starves.
 class IoOutputHeldChange : public IoOutputChange {
 protected:
@@ -5276,6 +5428,42 @@ TEST_F(IoOutputHeldChange, TheGraceRunsFromTheAttach) {
     EXPECT_LT(number_after(err.substr(written), "MONO_NS=\"") - released,
               std::chrono::nanoseconds(GRACE).count())
         << err;
+    EXPECT_TRUE(stops());
+}
+
+// The grace counts from the attach with the value of the configuration in
+// force (DI 8.13.2, rule 3; #688). The first load is held for longer than the
+// 4 s that the reload then sets, the one key it changes: that grace has
+// passed, so the output goes safe in the reloaded scan's first cycles, not
+// when another 4 s are over.
+TEST_F(IoOutputHeldChange, AReloadToAShorterGraceThatHasPassedEndsIt) {
+    constexpr std::chrono::seconds NEW_GRACE{4};
+    const std::string yaml = output_with(
+        "on_shutdown: safe",
+        "on_shutdown: safe, on_control_loss: { action: safe, after: 0s }");
+    attach_grace = "600s";
+    std::ofstream(hold()) << "held\n";
+    prepare_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", 1));  // AUTO
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-loading")"));
+    const std::int64_t loading = scada::monotonic_ns();
+    ASSERT_TRUE(until([&loading, &NEW_GRACE] {
+        return scada::monotonic_ns() - loading >
+               std::chrono::nanoseconds(NEW_GRACE).count();
+    }));
+    fs::remove(hold());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    ASSERT_EQ(taken(), std::vector<std::string>{});
+    attach_grace = "4s";
+    add_active(2, ID_B, yaml);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));
+    ASSERT_TRUE(reads_now("d1.button"));  // the write's cycle is over
+    EXPECT_EQ(taken(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_TRUE(stops());
 }
 

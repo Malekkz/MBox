@@ -27,10 +27,12 @@
 #include <fstream>
 #include <ios>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -60,6 +62,7 @@ constexpr std::string_view USAGE =
     "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
     "           [--fail-local-record PATH] [--hold-local-rebuilt PATH]\n"
     "           [--fail-local-rebuild PATH] [--hold-moves PATH]\n"
+    "           [--input-file PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
     "           [--wrong-kind-point INDEX]\n"
@@ -89,6 +92,8 @@ constexpr std::string_view USAGE =
     "runs; a stop never waits for them. --fail-local-rebuild makes the\n"
     "scan's rebuild fail while the file PATH exists. --hold-moves keeps a\n"
     "channel the scan set MOVING so, unmoved, while the file PATH exists.\n"
+    "--input-file makes test line LINE read LEVEL while the file PATH holds\n"
+    "\"LINE LEVEL\", looked at every few milliseconds.\n"
     "--fail-local-record makes the running record of such a reload fail\n"
     "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
@@ -261,7 +266,8 @@ private:
               {"--hold-local-rebuilt", &options_.hold_local_rebuilt},
               {"--fail-local-rebuild", &options_.fail_local_rebuild},
               {"--fail-local-record", &options_.fail_local_record},
-              {"--hold-moves", &options_.hold_moves}}) {
+              {"--hold-moves", &options_.hold_moves},
+              {"--input-file", &options_.input_file}}) {
             if (arg == flag) {
                 return text(*path);
             }
@@ -556,6 +562,11 @@ SCADA_RT void ScriptedHal::hold_open_for(std::int64_t hold_ns) const noexcept {
 SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
                                             HalChannelState& state,
                                             SampleSink& out) const noexcept {
+    if (const std::int32_t line = forced_line_.load(std::memory_order_acquire);
+        line >= 0 && static_cast<std::size_t>(line) < lines_->lines.size()) {
+        std::next(lines_->lines.begin(), line)->level =
+            forced_level_.load(std::memory_order_relaxed);
+    }
     if (hold_reads_after_ > 0 &&
         held_reads_.fetch_add(1, std::memory_order_relaxed) >=
             hold_reads_after_) {
@@ -716,6 +727,24 @@ int scan_test_run(int argc, char** argv) {
     }
     std::optional<ScriptedHal> hal;
     hal.emplace(lines, *options);
+    // `--input-file`: the file looked at every few milliseconds, its line
+    // and level given to the HAL; stopped before the HAL is destroyed.
+    std::jthread input_watch;
+    if (!options->input_file.empty()) {
+        input_watch = std::jthread(
+            [path = options->input_file, &hal](const std::stop_token& stop) {
+                constexpr auto LOOK = std::chrono::milliseconds(5);
+                while (!stop.stop_requested()) {
+                    std::ifstream file(path);
+                    std::int32_t line = -1;
+                    int level = 0;
+                    if (file >> line >> level) {
+                        hal->force_input(line, level != 0);
+                    }
+                    std::this_thread::sleep_for(LOOK);
+                }
+            });
+    }
     std::optional<Driver> process;
     process.emplace(*hal, clock, options->settings, &logger.value());
     const RunEnd end = process->run();
@@ -743,6 +772,7 @@ int scan_test_run(int argc, char** argv) {
     // destroyed (step 6), then the Driver detaches (step 7). A Driver that
     // still called the HAL here would use a HAL already gone, which the
     // sanitizer builds report.
+    input_watch = {};  // stopped and joined
     hal.reset();
     process.reset();
     return exit_status(end);
