@@ -373,12 +373,15 @@ public:
         return index < channels_.size() ? &channels_[index].local : nullptr;
     }
 
-    // Any thread: the writer's stop signal (8.13.2 "Shutdown") and its own
-    // measure of the generation limit passed (CS 13.5, G6). Each is applied
-    // at the start of the next cycle, on the scan thread, so the table
-    // keeps one thread (D-253).
-    void request_fail_safe_shutdown() noexcept {
-        shutdown_requested_.store(true, std::memory_order_release);
+    // Main thread, one caller at a time: the writer's stop signal (8.13.2
+    // "Shutdown"). Applied at the start of the next cycle, on the scan thread,
+    // so the table keeps one thread (D-253). Taking it ends every output:
+    // an end given up before it no longer narrows what the stop waits for
+    // and journals (#702, D-419). The request's number, for `stop_done`.
+    std::uint64_t request_fail_safe_shutdown() noexcept {
+        const std::uint64_t number = next_request();
+        shutdown_requested_.store(number, std::memory_order_release);
+        return number;
     }
     // The scan thread, before its first cycle: 13.1's slow-call rule is
     // armed (SCHED_FIFO applied, or assumed by a test; D-410). Unarmed,
@@ -389,15 +392,29 @@ public:
     [[nodiscard]] std::int64_t take_slow_max_ns(std::size_t index) noexcept;
     // Main thread: `slowest` taken and not logged, kept for the next take.
     void keep_slow_max_ns(std::size_t index, std::int64_t slowest) noexcept;
-    void request_generation_limit() noexcept {
-        generation_requested_.store(true, std::memory_order_release);
+    // Main thread: the writer's own measure of the generation limit passed
+    // (CS 13.5, G6), applied as the stop signal is. Its number.
+    std::uint64_t request_generation_limit() noexcept {
+        const std::uint64_t number = next_request();
+        generation_requested_.store(number, std::memory_order_release);
+        return number;
     }
     // The main thread, once, when the channels end while the process goes
     // on (a reload or a generation change; D-353): from the next cycle on
     // every order is ended ABORTED NOT_STARTED, as at the stop, and each row
     // of an output that ends writes its `on_shutdown` in one attempt
-    // (FailSafeTable::end). `stop_settled` then waits for those rows only.
-    void request_channel_end(const ChannelEnd& end) noexcept;
+    // (FailSafeTable::end). `stop_done` then waits for those rows only.
+    // Its number.
+    std::uint64_t request_channel_end(const ChannelEnd& end) noexcept;
+    // Main thread, at a stop while such an end runs (d2d-2): the end is given
+    // up, so that the stop's own request decides what is waited for. The
+    // scan thread drops the end's narrowing (`ending_`, each row's `ending`)
+    // when it takes this (#702, D-419). Its number.
+    std::uint64_t cancel_channel_end() noexcept {
+        const std::uint64_t number = next_request();
+        end_cancelled_.store(number, std::memory_order_release);
+        return number;
+    }
     // The output at `place`, null when the scan does not serve it.
     [[nodiscard]] const CompiledOutput* output_at(
         const OutputAt& place) const noexcept;
@@ -466,15 +483,25 @@ public:
 
     // The orderly stop (13.4; D-254). From the cycle that applies the stop
     // request on, every order is ended ABORTED NOT_STARTED with nothing
-    // sent (the SCADA review of the 287-d plan, A-2). `stop_settled` is
-    // true after a stop cycle in which every fail-safe row of an opened
-    // channel had left PENDING and no state handed over was waiting to be
-    // taken over; a channel never opened is not waited for. Any thread.
-    [[nodiscard]] bool stop_settled() const noexcept {
-        return stop_settled_.load(std::memory_order_acquire);
+    // sent (the SCADA review of the 287-d plan, A-2). Each cycle publishes,
+    // after its fail-safe work and in one word, the highest request number
+    // it has taken and whether it is settled: stopping, every fail-safe row
+    // of an opened channel out of PENDING and no state handed over waiting
+    // to be taken over; a channel never opened is not waited for (#702,
+    // D-419). Any thread.
+    struct StopProgress {
+        std::uint64_t taken = 0;
+        bool settled = false;
+    };
+    [[nodiscard]] StopProgress stop_progress() const noexcept {
+        const std::uint64_t word = stop_word_.load(std::memory_order_acquire);
+        return {.taken = word >> 1U, .settled = (word & 1U) != 0};
     }
-    [[nodiscard]] std::uint64_t stop_cycles() const noexcept {
-        return stop_cycles_.load(std::memory_order_relaxed);
+    // Request `number` was taken by a cycle that then published settled: a
+    // cycle that took only earlier requests never answers for it.
+    [[nodiscard]] bool stop_done(std::uint64_t number) const noexcept {
+        const StopProgress progress = stop_progress();
+        return progress.taken >= number && progress.settled;
     }
     // The output of fail-safe row `row`; null for an unknown row.
     [[nodiscard]] const CompiledOutput* fail_safe_output(
@@ -800,7 +827,10 @@ private:
                                 std::uint32_t point_index) noexcept;
     SCADA_RT void fail_unopened(Channel& channel, OpenStatus status) noexcept;
     SCADA_RT void take_fail_safe_requests(std::int64_t now) noexcept;
+    SCADA_RT void take_shutdown(std::int64_t now) noexcept;
+    SCADA_RT void take_end(std::int64_t now) noexcept;
     SCADA_RT void publish_stop() noexcept;
+    [[nodiscard]] SCADA_RT bool stop_rows_settled() const noexcept;
     SCADA_RT bool fail_safe_cycle(Channel& channel, std::int64_t now) noexcept;
     // True when a GONE ended the channel and that posted an outcome.
     SCADA_RT bool send_safe_writes(Channel& channel, std::int64_t now) noexcept;
@@ -899,8 +929,12 @@ private:
     std::atomic<std::uint64_t> wake_errors_{0};
     // The stop (D-254): set by the scan thread when it takes the request.
     bool stopping_ = false;
-    std::atomic<bool> stop_settled_{false};
-    std::atomic<std::uint64_t> stop_cycles_{0};
+    bool shut_down_ = false;  // the stop signal taken: every output ends
+    // (taken << 1) | settled, as `stop_progress` reads it: one word, so that
+    // a settled never comes from another cycle than its taken (D-419).
+    std::atomic<std::uint64_t> stop_word_{0};
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::uint64_t taken_ = 0;  // scan thread: the highest request taken
     // The fail-safe table and its rows (D-272): where each row is, the
     // state last written to its `<output>.failsafe` (8 for none yet, so the
     // first cycle writes every row) and the state published to any thread.
@@ -920,12 +954,19 @@ private:
     // outputs in turn from its `first_uncertain`; sized once in create().
     std::vector<std::atomic<std::uint64_t>> uncertain_;
     std::atomic<std::uint64_t> failures_{0};
-    std::atomic<bool> shutdown_requested_{false};
-    std::atomic<bool> generation_requested_{false};
-    // The rows of `request_channel_end`, written before its flag; and
-    // whether the scan thread has taken it.
+    // Each request kind: the number of the one not yet taken, 0 for none.
+    // The numbers come from `next_request_`, in the order asked (D-419).
+    [[nodiscard]] std::uint64_t next_request() noexcept {
+        return next_request_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    std::atomic<std::uint64_t> next_request_{0};
+    std::atomic<std::uint64_t> shutdown_requested_{0};
+    std::atomic<std::uint64_t> generation_requested_{0};
+    std::atomic<std::uint64_t> end_cancelled_{0};
+    // The rows of `request_channel_end`, written before its number; and
+    // the number until the scan thread takes it.
     std::vector<std::uint8_t> end_rows_;
-    std::atomic<bool> end_requested_{false};
+    std::atomic<std::uint64_t> end_requested_{0};
     bool ending_ = false;
 };
 

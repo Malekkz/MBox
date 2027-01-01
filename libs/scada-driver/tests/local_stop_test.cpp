@@ -46,6 +46,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -282,8 +283,8 @@ protected:
         return lines_.snapshot();
     }
 
-    // An end of no output run until it settled, its stop cycles counted:
-    // what a reload's end leaves behind when a stop gives it up (d2d-2).
+    // An end of no output run until it settled: what a reload's end leaves
+    // behind when a stop gives it up (d2d-2).
     void ended_with_cycles(detail::EndFailureLimit& failures) {
         // The stop keeps a pointer to its end: one that outlives it.
         static const detail::ChannelEnd NOTHING{};
@@ -293,8 +294,33 @@ protected:
         for (int cycle = 0; cycle < END_CYCLES; ++cycle) {
             engine_->scan();
         }
-        ASSERT_GE(engine_->stop_cycles(), 2U);
-        ASSERT_TRUE(engine_->stop_settled());  // nothing to wait for
+        ASSERT_TRUE(stop_->step(clock_.monotonic_ns()));  // nothing to wait for
+    }
+
+    // One cycle, with `post` run inside it: after the cycle took its
+    // requests, before it publishes (#702).
+    void cycle_posting(const std::function<void()>& post) {
+        bool posted = false;
+        lines_hal_.before_read = [&] {
+            if (!std::exchange(posted, true)) {
+                post();
+            }
+        };
+        engine_->scan();
+        lines_hal_.before_read = nullptr;
+        ASSERT_TRUE(posted);
+    }
+    // A second stop on the engine, begun from inside the next cycle.
+    void begin_inside_the_next_cycle(LocalStop& stop) {
+        cycle_posting(
+            [&] { stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS); });
+    }
+    // `stop` finished, its journal records kept.
+    static LocalStopReport finish_keeping(
+        LocalStop& stop, std::vector<FailSafeRecord>& records) {
+        return stop.finish([&records](const FailSafeRecord& record) {
+            records.push_back(record);
+        });
     }
     // The stop to its end: step() at `now` until done, then finish().
     LocalStopReport run_stop(std::vector<FailSafeRecord>* records = nullptr) {
@@ -451,12 +477,11 @@ TEST_F(LocalStopTest, AnEndDoesNotWaitForAPendingRowNotNamed) {
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
 }
 
-// A stop begun on an engine whose earlier end already counted stop cycles
-// (d2d-2: a reload's end given up for the stop; C++ on PR 683): settled only
-// by a cycle that took the stop's own request, so not at once, and not by
-// the next cycle, which may have taken the requests before the stop asked;
-// two more. The lamp's `on_shutdown` (safe) is written once.
-TEST_F(LocalStopTest, AStopAfterAnEndIsSettledOnlyTwoCyclesLater) {
+// A stop begun on an engine whose earlier end settled (d2d-2: a reload's
+// end given up for the stop; C++ on PR 683): settled only by the cycle that
+// takes the stop's own request (#702, D-419). The lamp's `on_shutdown`
+// (safe) is written once.
+TEST_F(LocalStopTest, AStopAfterAnEndIsSettledByTheCycleThatTakesIt) {
     build();
     open_and_run();
     detail::EndFailureLimit failures;
@@ -466,11 +491,135 @@ TEST_F(LocalStopTest, AStopAfterAnEndIsSettledOnlyTwoCyclesLater) {
     stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS);
     EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
     engine_->scan();
-    EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
-    engine_->scan();
     EXPECT_TRUE(stop.step(clock_.monotonic_ns()));
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
     EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);  // hold
+}
+
+constexpr std::uint32_t LAMP_ROW = 0;  // lamp_cmd, d1's first output
+constexpr std::uint32_t HORN_ROW = 1;
+
+// The records of row `row` with event `event`.
+std::size_t count_records(const std::vector<FailSafeRecord>& records,
+                          std::uint32_t row, detail::FailSafeEvent event) {
+    return static_cast<std::size_t>(
+        std::ranges::count_if(records, [&](const FailSafeRecord& record) {
+            return record.row == row && record.event == event;
+        }));
+}
+
+// Row `row` went APPLIED under the stop's condition.
+bool applied_at_shutdown(const std::vector<FailSafeRecord>& records,
+                         std::uint32_t row) {
+    return std::ranges::any_of(records, [row](const FailSafeRecord& record) {
+        return record.row == row &&
+               record.event == detail::FailSafeEvent::STATE &&
+               record.to == FailSafeState::APPLIED &&
+               record.condition == detail::FailSafeCondition::SHUTDOWN;
+    });
+}
+
+// #702 (D-419): a stop posted while the cycle that took an earlier end still
+// runs, as when a stop comes within one scan cycle of a reload's end. That
+// cycle took the end's request and not the stop's: the stop is not done
+// after it. The next cycle takes the stop, writes the lamp's `on_shutdown`
+// (safe) and journals it; only then is the stop done.
+TEST_F(LocalStopTest, AStopPostedInTheCycleThatTookAnEndWaitsForItsOwnRequest) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
+    LocalStop stop(*engine_, *opener_, clock_);
+    begin_inside_the_next_cycle(stop);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+    EXPECT_TRUE(stop.step(clock_.monotonic_ns()));
+    std::vector<FailSafeRecord> records;
+    EXPECT_EQ(finish_keeping(stop, records).not_applied, 0U);
+    EXPECT_TRUE(applied_at_shutdown(records, LAMP_ROW));
+}
+
+// An end given up by its own request before the stop (ScanRunner's
+// abandon_end; D-419): the end no longer narrows anything, and the stop,
+// settled by its own request, writes the lamp once.
+TEST_F(LocalStopTest, AnEndGivenUpNoLongerNarrowsTheStop) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
+    engine_->scan();
+    ASSERT_TRUE(engine_->fail_safe_ending(LAMP_ROW));
+    const std::uint64_t given_up = engine_->cancel_channel_end();
+    engine_->scan();
+    EXPECT_GE(engine_->stop_progress().taken, given_up);
+    EXPECT_FALSE(engine_->fail_safe_ending(LAMP_ROW));
+    EXPECT_FALSE(engine_->fail_safe_ending(HORN_ROW));
+}
+
+// The stop signal taken after an end ends every row: the end's narrowing,
+// both the engine's and each row's, is dropped in the cycle that takes it,
+// even with no give-up before it (D-419).
+TEST_F(LocalStopTest, TheStopTakenDropsWhatAnEarlierEndNarrowed) {
+    build();
+    open_and_run();
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, EVERY, failures);
+    engine_->scan();
+    ASSERT_TRUE(engine_->fail_safe_ending(LAMP_ROW));
+    LocalStop stop(*engine_, *opener_, clock_);
+    stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    engine_->scan();
+    EXPECT_FALSE(engine_->fail_safe_ending(LAMP_ROW));
+    EXPECT_FALSE(engine_->fail_safe_ending(HORN_ROW));
+}
+
+// A row the stop cannot write after an end of nothing (its device is not
+// usable, so its write is held back; D-253) is waited for until the bound
+// and journalled NOT_APPLIED: the end left behind hides no row (D-419).
+TEST_F(LocalStopTest, ARowNotWrittenAfterAnEndIsJournalledNotApplied) {
+    build();
+    open_and_run();
+    lines_hal_.failing_reads = 1000;
+    engine_->scan();
+    ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    detail::EndFailureLimit failures;
+    stop_->begin_end(clock_.monotonic_ns(), 10 * SECOND_NS, NONE, failures);
+    engine_->scan();
+    LocalStop stop(*engine_, *opener_, clock_);
+    stop.begin(clock_.monotonic_ns(), 10 * SECOND_NS);
+    engine_->scan();
+    EXPECT_FALSE(stop.step(clock_.monotonic_ns()));
+    clock_.advance(detail::LOCAL_STOP_BOUND_NS);
+    engine_->scan();
+    EXPECT_TRUE(stop.step(clock_.monotonic_ns()));
+    std::vector<FailSafeRecord> records;
+    const LocalStopReport report = finish_keeping(stop, records);
+    EXPECT_TRUE(report.timed_out);
+    EXPECT_EQ(report.not_applied, 1U);
+    EXPECT_EQ(
+        count_records(records, LAMP_ROW, detail::FailSafeEvent::NOT_APPLIED),
+        1U);
+}
+
+// The generation limit's request is numbered as the stop's (D-419): posted
+// inside a cycle, it is taken by the next one, which drives every row safe,
+// the horn's `hold` included.
+TEST_F(LocalStopTest, TheGenerationLimitIsTakenByTheCycleAfterItsRequest) {
+    build();
+    open_and_run();
+    std::uint64_t limit = 0;
+    cycle_posting([&] { limit = engine_->request_generation_limit(); });
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_LT(engine_->stop_progress().taken, limit);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 0U);
+    engine_->scan();
+    EXPECT_GE(engine_->stop_progress().taken, limit);
+    EXPECT_FALSE(engine_->stop_progress().settled);  // no stop asked
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
 }
 
 // Of the outputs that are gone, the lamp is written and the horn, which
@@ -866,6 +1015,10 @@ protected:
 
     [[nodiscard]] TestLines& hal_lines() { return lines_hal_; }
     [[nodiscard]] detail::ScanRunner& runner() { return runner_; }
+    [[nodiscard]] detail::ScanEngine& engine() { return *scan().engine(); }
+    [[nodiscard]] std::int64_t clock_now() const {
+        return clock_.monotonic_ns();
+    }
 
 private:
     void make_log() {
@@ -920,6 +1073,21 @@ TEST_F(ScanRunnerEnd, TheJournalIsPostedBeforeTheLinesAreReleased) {
     EXPECT_EQ(count_with(at_close, "TO=applied"), 1U);
     EXPECT_EQ(count_with(at_close, "EVENT=uncontrolled"), 1U);
     EXPECT_EQ(at_close, logged());
+}
+
+// A reload's end given up for a stop (d2d-2): the runner gives it up in the
+// engine too, by a request of its own that the scan takes (#702, D-419),
+// so that the end no longer narrows what the stop waits for and journals.
+TEST_F(ScanRunnerEnd, AnEndGivenUpIsGivenUpInTheEngine) {
+    static const detail::ChannelEnd NOTHING{};
+    static detail::EndFailureLimit failures;
+    ASSERT_TRUE(runner().begin_end(clock_now(), SECOND_NS, NOTHING, failures));
+    EXPECT_TRUE(eventually([&] { return runner().step_end(clock_now()); }));
+    const std::uint64_t end = engine().stop_progress().taken;
+    ASSERT_GT(end, 0U);
+    runner().abandon_end();
+    EXPECT_TRUE(
+        eventually([&] { return engine().stop_progress().taken > end; }));
 }
 
 // A scan runner whose tree() channel runs on a helper (D-359), with a gate

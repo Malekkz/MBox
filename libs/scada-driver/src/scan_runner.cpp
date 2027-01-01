@@ -1395,6 +1395,11 @@ bool ScanRunner::step_end(std::int64_t now) noexcept {
 void ScanRunner::abandon_end() noexcept {
     if (ending_.has_value()) {
         drain_journal(true);
+        // The engine gives up the end too: its request, or what the scan
+        // already took of it, no longer narrows the stop (#702, D-419).
+        if (scan_ != nullptr && scan_->engine() != nullptr) {
+            (void)scan_->engine()->cancel_channel_end();
+        }
         ending_.reset();
     }
 }
@@ -1420,7 +1425,8 @@ std::size_t ScanRunner::finish_reload_end() noexcept {
 
 void ScanRunner::generation_limit() noexcept {
     if (scan_ != nullptr && scan_->engine() != nullptr) {
-        scan_->engine()->request_generation_limit();
+        // Nothing waits for it: each row goes safe at the next cycle.
+        (void)scan_->engine()->request_generation_limit();
     }
 }
 
