@@ -1,10 +1,12 @@
-# The limits table (#311, D-297) in script mode, with a test-only entry,
-# since phase 2 installs no service that has one.
-# 1. scada_unit_limits takes priorities 1 to 99 and positive byte counts,
-#    one entry per service with at least one limit, and refuses the rest;
-#    unit-limits.json refuses an entry for a service that is not installed.
-# 1b. scada_unit_journal_lines pins journald's rate limit for a driver unit
-#    only (D-314).
+# The limits table (#311, D-297, D-414) in script mode, with a test-only
+# entry beside the real ones (scada_unit_limits_table).
+# 1. scada_unit_limits takes priorities 1 to 99 and positive byte and
+#    descriptor counts, one entry per service with at least one limit, made
+#    before its unit is rendered, and refuses the rest; unit-limits.json
+#    refuses an entry for a service that is not installed. The lines come
+#    in one order whatever the order of the keywords.
+# 1b. scada_unit_journal_lines pins journald's rate limit for a driver unit,
+#    sets scada-io's own, and none for any other unit (D-314, D-414).
 # 2. The unit of scada-hello rendered from the common template with an entry
 #    (RTPRIO 98, MEMLOCK 1 MiB) is the staged unit plus exactly the two
 #    Limit lines, and systemd-analyze verify takes it.
@@ -53,7 +55,40 @@ expect_entry("an unset variable for the priority" FALSE
   "unset(UNSET_PRIORITY)\nscada_unit_limits(scada-x RTPRIO \${UNSET_PRIORITY} MEMLOCK 1)")
 expect_entry("the priority twice" FALSE "scada_unit_limits(scada-x RTPRIO 5 RTPRIO 7)")
 expect_entry("the memory twice" FALSE "scada_unit_limits(scada-x MEMLOCK 1 MEMLOCK 2)")
-expect_entry("unknown keyword" FALSE "scada_unit_limits(scada-x RTPRIO 98 NOFILE 1024)")
+expect_entry("unknown keyword" FALSE "scada_unit_limits(scada-x RTPRIO 98 TASKS 1024)")
+expect_entry("descriptors only" TRUE "scada_unit_limits(scada-x NOFILE 65536)")
+expect_entry("all three" TRUE "scada_unit_limits(scada-x NOFILE 1 RTPRIO 2 MEMLOCK 3)")
+expect_entry("descriptors of 15 digits" TRUE "scada_unit_limits(scada-x NOFILE 999999999999999)")
+expect_entry("descriptors 0" FALSE "scada_unit_limits(scada-x NOFILE 0)")
+expect_entry("descriptors 065536" FALSE "scada_unit_limits(scada-x NOFILE 065536)")
+expect_entry("descriptors as a range" FALSE "scada_unit_limits(scada-x NOFILE 1024:65536)")
+expect_entry("descriptors infinity" FALSE "scada_unit_limits(scada-x NOFILE infinity)")
+expect_entry("descriptors of 16 digits" FALSE "scada_unit_limits(scada-x NOFILE 1000000000000000)")
+expect_entry("descriptors with no value" FALSE "scada_unit_limits(scada-x RTPRIO 5 NOFILE)")
+expect_entry("descriptors twice" FALSE "scada_unit_limits(scada-x NOFILE 1 NOFILE 2)")
+expect_entry("an entry after its unit is rendered" FALSE
+  "set_property(GLOBAL APPEND PROPERTY SCADA_SERVICE_UNITS scada-x.service)\nscada_unit_limits(scada-x NOFILE 1)")
+expect_entry("the real table" TRUE "scada_unit_limits_table()")
+
+# The lines of an entry with all three limits, given in every order of
+# their keywords, are the same: RTPRIO, MEMLOCK, NOFILE.
+foreach(order IN ITEMS "RTPRIO 2 MEMLOCK 3 NOFILE 1" "NOFILE 1 MEMLOCK 3 RTPRIO 2"
+                       "MEMLOCK 3 NOFILE 1 RTPRIO 2")
+  set(script "${COPY}-order.cmake")
+  file(WRITE "${script}"
+    "cmake_policy(VERSION 3.21)\n"
+    "include(\"${MODULE_DIR}/ScadaUnitLimits.cmake\")\n"
+    "scada_unit_limits(scada-x ${order})\n"
+    "scada_unit_limits_lines(scada-x lines)\n"
+    "string(REPLACE \"\\n\" \"|\" lines \"\${lines}\")\n"
+    "message(\"lines:\${lines}\")\n")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -P "${script}"
+    RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE output)
+  file(REMOVE "${script}")
+  if(NOT output MATCHES "lines:LimitRTPRIO=2\\|LimitMEMLOCK=3\\|LimitNOFILE=1")
+    message(SEND_ERROR "the lines of '${order}' are not RTPRIO, MEMLOCK, NOFILE:\n${output}")
+  endif()
+endforeach()
 expect_entry("not a service name" FALSE "scada_unit_limits(io RTPRIO 98)")
 expect_entry("unit-limits.json of the installed service" TRUE
   "scada_unit_limits(scada-x RTPRIO 98)\nscada_unit_limits_json(\"scada-w;scada-x\" json)")
@@ -67,7 +102,7 @@ expect_entry("two entries" FALSE
 foreach(pair IN ITEMS "scada-drv-modbus|TRUE" "scada-drv-x2|TRUE"
                       "scada-drv-Iec_104|TRUE" "scada-drv-a.b|TRUE"
                       "scada-tagd|FALSE" "scada-hello|FALSE" "scada-drv-|FALSE"
-                      "scada-drvx|FALSE" "scada-io|FALSE")
+                      "scada-drvx|FALSE" "scada-io-safe|FALSE")
   string(REPLACE "|" ";" pair "${pair}")
   list(GET pair 0 name)
   list(GET pair 1 pinned)
@@ -81,6 +116,10 @@ foreach(pair IN ITEMS "scada-drv-modbus|TRUE" "scada-drv-x2|TRUE"
     message(SEND_ERROR "${name}: journald's lines are '${journal}', not '${expected}'")
   endif()
 endforeach()
+scada_unit_journal_lines(scada-io journal)
+if(NOT journal STREQUAL "LogRateLimitIntervalSec=30s\nLogRateLimitBurst=${SCADA_IO_LOG_RATE_LIMIT_BURST}")
+  message(SEND_ERROR "scada-io: journald's lines are '${journal}' (D-414)")
+endif()
 
 # 2. The rendered unit.
 set(service scada-hello)
@@ -139,6 +178,9 @@ function(check_tree label expect_pass)
       "-DTMPFILESDIR=${TMPFILESDIR}" "-DPRESETDIR=${PRESETDIR}"
       "-DSERIAL_GROUP=${SERIAL_GROUP}"
       "-DUNITS=${UNITS}" "-DONESHOT_UNITS=${ONESHOT_UNITS}"
+      "-DIO_MEMLOCK=${IO_MEMLOCK}" "-DNOFILE_FLOOR=${NOFILE_FLOOR}"
+      "-DIO_LOG_INTERVAL=${IO_LOG_INTERVAL}" "-DIO_LOG_BURST=${IO_LOG_BURST}"
+      "-DSYSCTL=${SYSCTL}" "-DSYSCTLDIR=${SYSCTLDIR}"
       -P "${CMAKE_CURRENT_LIST_DIR}/check_layout.cmake"
     RESULT_VARIABLE result
     OUTPUT_VARIABLE output
@@ -162,9 +204,15 @@ check_tree("the priority as a string in the file" FALSE)
 string(JSON other REMOVE "${json}" units ${service} memlock_bytes)
 file(WRITE "${limits}" "${other}")
 check_tree("no memory limit in the file" FALSE)
-string(JSON other SET "${json}" units ${service} nofile 1024)
+string(JSON other SET "${json}" units ${service} tasks 1024)
 file(WRITE "${limits}" "${other}")
 check_tree("an unknown key in the file" FALSE)
+string(JSON other SET "${json}" units ${service} nofile 1024)
+file(WRITE "${limits}" "${other}")
+check_tree("a descriptor limit in the file that the unit does not set" FALSE)
+string(JSON other SET "${json}" units scada-io nofile 1024)
+file(WRITE "${limits}" "${other}")
+check_tree("scada-io's descriptor limit below the floor in the file" FALSE)
 string(JSON other SET "${json}" units scada-other "{}")
 file(WRITE "${limits}" "${other}")
 check_tree("a service without a unit in the file" FALSE)

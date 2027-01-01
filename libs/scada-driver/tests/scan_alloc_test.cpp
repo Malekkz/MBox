@@ -1081,7 +1081,9 @@ void fail_safe_cycle(detail::FailSafeTable& table,
         .device_usable = cycle % 97 != 0};
     for (std::uint32_t row = 0; row < table.rows(); ++row) {
         if (cycle % 211 == row) {
-            table.order_accepted(row, now);
+            table.order_accepted(
+                row, now,
+                cycle % 2 == 0 ? SCADA_SOURCE_AUTO : SCADA_SOURCE_OPERATOR);
         }
         table.evaluate(row, now, input);
         detail::FailSafeWrite write{};

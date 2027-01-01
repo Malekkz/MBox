@@ -396,6 +396,8 @@ private:
         bool reopen_due = false;
         // Moved by 13.1's slow-call rule (D-410): placed on a helper.
         bool moved = false;
+        // `io-outputs-bus-may-stall` logged: once, not at each reopen.
+        bool bus_warned = false;
     };
     // The placement of a state just opened (13.1, 13.5; D-359): true if it
     // was handed over, to the scan thread or the channel's helper; false
@@ -406,6 +408,10 @@ private:
     // The record of a placement, or of an open failed by one.
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;
+    // A channel with outputs, placed on the scan thread: the WARNING of 11.3
+    // where its chip is not known to be on the platform bus (D-411).
+    void warn_bus_may_stall(std::size_t index,
+                            const HalPlacement& placed) noexcept;
     // `placed`'s WHY: `moved` for a moved channel (D-410), else its reason.
     [[nodiscard]] std::string_view why(
         std::size_t index, const HalPlacement& placed) const noexcept;

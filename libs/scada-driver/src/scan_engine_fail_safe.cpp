@@ -244,7 +244,7 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
         const Order& order = channel.pending[index];
         const std::uint32_t row = row_of(channel, order.device, order.output);
         if (row != NO_FAIL_SAFE_ROW) {
-            table_->order_accepted(row, now);
+            table_->order_accepted(row, now, order.request.source);
         }
     }
     evaluate_rows(channel, now);

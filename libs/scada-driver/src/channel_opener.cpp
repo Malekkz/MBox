@@ -439,7 +439,31 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
                              take_over, may_move && !outputs,
                              may_move && outputs);
     log_placement(index, placed, {});
+    if (outputs && !placed.helper) {
+        warn_bus_may_stall(index, placed);
+    }
     return true;
+}
+
+void ChannelOpener::warn_bus_may_stall(std::size_t index,
+                                       const HalPlacement& placed) noexcept {
+    Entry& entry = entries_[index];
+    if (placed.bus == PlacementBus::NONE ||
+        placed.bus == PlacementBus::PLATFORM || entry.bus_warned) {
+        return;
+    }
+    entry.bus_warned = true;  // not again at each reopen
+    if (log_ == nullptr) {
+        return;
+    }
+    (void)log_->push(
+        LogLevel::WARNING, clock_->realtime_ns(),
+        "a channel with outputs is called on the scan thread, and its chip "
+        "is not memory-mapped: a hung bus stalls the scan, the process then "
+        "exits and every local output goes to its on_shutdown",
+        {{"MESSAGE_ID", "io-outputs-bus-may-stall"},
+         {"CHANNEL", channels_[index].name},
+         {"BUS", bus_name(placed.bus)}});
 }
 
 void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
