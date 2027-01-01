@@ -115,6 +115,8 @@ set(rejected_cases
   "io-private-devices|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes"
   "io-private-devices-with-allow|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes<newline>DeviceAllow=char-gpiochip rw<newline>DeviceAllow=char-iio rw"
   "io-protect-kernel-tunables|${unitdir}/scada-io.service|APPEND|ProtectKernelTunables=yes"
+  "io-private-devices-capital|${unitdir}/scada-io.service|APPEND|PrivateDevices=Yes"
+  "io-device-allow-emptied|${unitdir}/scada-io.service|APPEND|DeviceAllow=char-gpiochip rw<newline>DeviceAllow=char-iio rw<newline>DeviceAllow="
   "io-device-allow-serial-only|${unitdir}/scada-io.service.d/environment.conf|APPEND|DeviceAllow=char-ttyS rw"
   "io-device-allow-without-iio|${unitdir}/scada-io.service|APPEND|DeviceAllow=char-gpiochip rw"
   "io-device-policy-closed|${unitdir}/scada-io.service|APPEND|DevicePolicy=closed"

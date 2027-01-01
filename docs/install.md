@@ -262,6 +262,10 @@ layout test refuses a unit that breaks one of these rules (D-415):
   DeviceAllow=char-iio rw
   ```
 
+  Keep the `DeviceAllow=` lines in one drop-in. An empty `DeviceAllow=`
+  line empties the list before it. systemd reads these values in any case:
+  `PrivateDevices=Yes` is refused like `yes`.
+
 #### Required for a real-time unit: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if
