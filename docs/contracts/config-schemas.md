@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.63 |
+| Contract version | 0.64 |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -3935,11 +3935,12 @@ order of section 1.4. The tests run on x86-64 and ARM64.
     a file with an output gives CW-668 from 3,500 points and CF-667 above
     18,000, and one without outputs neither (0.41); a chip label or line
     name of 32 bytes or more gives CF-669, one of 31 bytes none, counted in
-    bytes (0.45); an output whose target is a line of a `gpio` channel, or
-    of a simulator channel with `scan: helper`, gives CF-671 in the check
+    bytes (0.45); an output whose target is a line of a `gpio` or
+    simulator channel with `scan: helper` gives CF-671 in the check
     mode, and the same tree at `scada-io`'s start
     runs that channel as not run beside a simulator channel that runs
-    (0.57); an analog input's `filter` and `clamp` give no code (0.60;
+    (0.57, 0.64); an output on a `gpio` channel with `auto` or
+    `every_cycle` is accepted by both, the second with CW-673 (0.64); an analog input's `filter` and `clamp` give no code (0.60;
     CF-670 of 0.58 is withdrawn); `invert: true` on
     an input or an output line gives CF-672, `active_low` and `invert:
     false` none (0.59); a line, chip or
@@ -4261,6 +4262,7 @@ the reference finds it.
 | 0.61 | 2026-12-31 | Ruled by the committee under the product owner's delegation (#136 batch 2, D-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-384; driver interface contract 0.71). A.6: CF-650 also covers, at the plan, the points of a `side_effect` or `exclusive` range that one request cannot read and a value whose companions read two `side_effect` ranges, which the Modbus driver gave as CF-641. **Migration:** no tree changes from accepted to refused or back; such a tree's code at stage 7 is CF-650, not CF-641. **Action:** a tool or test that matched CF-641 for such a tree matches CF-650. |
 | 0.62 | 2026-12-31 | Ruled by the committee on 107-e2's plan (#107, slice 107-e2a, D-414). CW-1015's file, `unit-limits.json`, gains `nofile`, the descriptors a unit allows (`LimitNOFILE`), beside `rtprio` and `memlock_bytes`: `scada-io`'s and every driver's unit set it. **Migration:** format 1 stays: the key is added, and a reader takes an absent key as a limit the unit does not set, so a file without `nofile` reads as before. No tree, key, default, code or `config_hash` changes. |
 | 0.63 | 2026-12-26 | Ruled by the committee (SCADA) on the plan of #612 (D-380), with driver interface contract 0.73. 3: `control_attach_grace` says that the grace of an output also ends at the first AUTO request accepted for it. **Migration:** no key, range, default, file format or `config_hash` changes; the behaviour is the driver interface contract's (8.13.2). |
+| 0.64 | 2026-12-31 | #107 107-g3d-2 (D-411; the committee's rulings on the 107-g3d plan, under the owner's delegation), with driver interface contract 0.74. **Review by a person: fail-safe output behaviour, shutdown and restart behaviour, command handling.** `scada-io` serves outputs on `gpio`. B.5: **CF-671** no longer covers an output on a `gpio` channel but with `scan: helper` or in a build without the `gpio` backend, whose reason is `the gpio backend is not in this build`; the reason `a gpio channel serves no outputs yet` goes. New **CW-673**, an output of a `gpio` channel with an explicit `every_cycle`. B.1: outputs are served on the scan thread only, so `scan: auto` needs a chip on the platform bus. B.2: a line is driven push-pull. Test 20 names them. No key, default, tag or `config_hash` changes. **Migration:** a tree refused before with CF-671 may be accepted now. A tree that was active before an upgrade with a `gpio` output, whose channel was not run, starts to drive its lines at `scada-io`'s first start, each by its `at_start`, with no new commit. **Before the upgrade**, check `at_start`, `safe_state`, `on_shutdown` and `active_low` of every `gpio` output of the active tree against the wiring, and correct or remove each that is not meant to be driven |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
@@ -4451,7 +4453,7 @@ at stage 3 (#136 c24.11, D-388).
 | `backend` | `simulator`, `gpio`, `iio` | required | Reference 6.5. Vendor backends are added as further values |
 | `chip` | text | required for `gpio` | The GPIO chip by its label, as the kernel reports it, never by `gpiochipN` (the number can change between boots), nor by a `/dev/` path (CF-666, 0.26.1); at most 31 bytes, the kernel's field less its NUL (CF-669, 0.45) |
 | `device` | text | required for `iio` | The IIO device by its name, never by `iio:deviceN` |
-| `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2 |
+| `scan` | `auto`, `every_cycle`, `helper` | `auto` | `every_cycle`: read and written by the scan thread in every cycle; only for lines whose calls do not sleep (a memory-mapped controller). `helper`: read and written by a helper thread that hands samples to the scan and takes its writes, safe-state writes included, one helper cycle later (driver interface contract); for GPIO expanders on I2C or SPI, whose calls sleep or take milliseconds. `auto`: `scada-io` chooses at run time from the bus the chip sits on: `every_cycle` only when the chip and every ancestor device are on the platform bus (memory-mapped); `helper` when any ancestor is on another bus (I2C, SPI, USB, a multi-function device on such a bus). An IIO channel is always read through the helper in phase 2. An output is served on the scan thread only (0.64; D-411): not with `helper` (CF-671), and with `auto` only where the chip is on the platform bus, which `scada-io` finds at its open; elsewhere the channel is refused there and logged `io-outputs-not-served` (driver interface contract 13.1). With an explicit `every_cycle` each output of a `gpio` channel is CW-673 |
 
 The kernel does not report whether a chip's calls sleep, so validation cannot
 know it and does not depend on the hardware present: an explicit `scan:
@@ -4509,6 +4511,10 @@ so that the stored safe state is the level on the wire. `invert` beside
 `active_low` would be a second inversion, and the two would cancel each
 other unseen. `invert: false`, the default, changes nothing and is
 accepted.
+
+**Drive** (0.64). An output line is driven push-pull: high and low are both
+driven. There is no key for an open-drain or open-source line. `bias` is the
+line's own key above.
 
 **One line, one point.** No two points use one line (CF-662), so an input
 cannot read back an output's own line. An output whose state must be
@@ -4650,8 +4656,9 @@ keys, besides `type`, which is required (0.26, #107):
 | CW-668 | 3,500 points or more in an `io` file with an output: on a loaded unit the read may take longer than that. Provisional as CF-667's limit (0.41) | `{n} points: on a loaded unit a coordinated restart may not read them in time, and every output then takes its on_shutdown` |
 | CF-669 | A `gpio` chip label (B.1) or line name (B.2) of 32 bytes or more: the kernel's field holds 31 and the NUL, so the name can never match, and the channel's open fails (D-345). Counted in bytes (0.45) | `channel {name}: {chip\|line} {value} is longer than 31 bytes` |
 | CF-670 | Withdrawn (0.60, D-412): an analog input's `filter` other than `0ms`, or its `clamp` (B.2), was refused while neither was applied (0.58, D-405). The number is not used again | none |
-| CF-671 | An output (section 7) whose target is a line of a `gpio` channel, of an `iio` one, or of a simulator channel with `scan: helper` (driver interface contract 13.1; D-355): no build serves those outputs yet, so the line would have no writer and no stop step. Given by the check mode (stage 7) only, at the output's target line; `scada-io`'s own compile runs such a channel of a tree that was active before as not run (driver interface contract 11.3; D-305) (0.57) | `channel {name}: output {output}: {reason}`, the reason `a gpio channel serves no outputs yet`, `an iio channel serves no outputs yet` or `outputs on a helper channel are not served by this build (D-355)` |
+| CF-671 | An output (section 7) whose target is a line of a channel with `scan: helper` (`gpio` or `simulator`), of an `iio` channel, or of a `gpio` channel where the build has no `gpio` backend (driver interface contract 13.1; D-355, D-411): this build does not serve it, so the line would have no writer and no stop step. Given by the check mode (stage 7) only, at the output's target line; `scada-io`'s own compile goes by the same rule and runs such a channel of a tree that was active before as not run (driver interface contract 11.3; D-305) (0.57, 0.64). One case the check cannot know: `scan: auto` on a chip off the platform bus, refused at the open (B.1) | `channel {name}: output {output}: {reason}`, the reason `outputs on a helper channel are not served by this build (D-355)`, `an iio channel serves no outputs yet` or `the gpio backend is not in this build` with its cause |
 | CF-672 | `invert: true` on a point of an `io` channel, input or output, or on one of its `bits` (4.7, 5.4, B.2): a line's inversion is `active_low` (0.59, #664) | `{point}: invert is not used on scada-io lines; use active_low` |
+| CW-673 | An output whose target is a line of a `gpio` channel with an explicit `scan: every_cycle` (B.1; 0.64, D-411), at the target line. The file does not say where the chip sits, so the text is conditional; `scada-io` warns at run time, `io-outputs-bus-may-stall`, when the chip is off the platform bus (driver interface contract 11.3) | `channel {name}: output {output}: on an I2C, SPI or USB chip a hung bus stalls the scan: scada-io exits and every local output goes to its on_shutdown; use scan: auto unless the chip is memory-mapped` |
 
 CF-660 and CF-661 were removed in 0.3 and CW-661 in 0.4; none is used
 again. 663 to 672 are new numbers. Every code of this table is given by the `io` `configure` at
