@@ -553,10 +553,10 @@ endif()
 # they and the tests below run each test case once (#676, D-413): the
 # executable as one test took 293 to 296 s of its 300 in CI. D-270 sets
 # each part's limit by its rule: 2.4 times its longest CI time, rounded up
-# to 30 s, at least 120 s. No limit is set above the rule's value without
-# a reason recorded in D-413. A new suite lands in `.others`; the suites
-# compiled only in some builds (Counted, Traced, Timed) are there too, so
-# that no part is empty.
+# to 30 s, at least 120 s, from its times in the run of #697 (D-413). No
+# limit is set above the rule's value without a reason recorded there. A
+# new suite lands in `.others`; the suites compiled only in some builds
+# (Counted, Traced, Timed) are there too, so that no part is empty.
 # `.scan-counters` and `.io-counters` hold the tests that wait for the
 # system tags' 10 s counters (D-389). `.io-control` and `.io-held` came out
 # of `.io-process`, `.io-outputs` and `.others` when main's new tests took
@@ -568,16 +568,16 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
-    scan "ScanProcess" 210
+    scan "ScanProcess" 150
     scan-counters "ScanCounters" 120
     scan-commands "ScanCommandsProcess:ScanOutputChange" 120
-    io-process "IoProcess:IoDisabledProcess" 180
+    io-process "IoProcess:IoDisabledProcess" 120
     io-control "IoControlLost" 180
     io-counters "IoCounters" 150
-    io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 180
+    io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 150
     io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 150
   EXCLUDE ${scan_own_tests}
-  TIMEOUT 240)
+  TIMEOUT 210)
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
