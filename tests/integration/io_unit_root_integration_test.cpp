@@ -256,8 +256,9 @@ std::string test_drop_in(const DropIn& paths, std::string_view extra) {
          << NOBODY << " --runtime-dir " << runtime << "\n"
          << "ExecStopPost=\n"
             "ExecStopPost="
-         << paths.safe << " --store " << paths.store << " --runtime-dir "
-         << runtime << "\n"
+         << paths.safe << " --store " << paths.store << " --base-dir "
+         << paths.base << " --retain-dir " << paths.retain << " --tagd-uid "
+         << NOBODY << " --runtime-dir " << runtime << "\n"
          << extra;
     return text.str();
 }
@@ -326,6 +327,14 @@ TEST(IoUnitDropIn, RunsAsNobodyInTheRunsOwnDirectories) {
     EXPECT_TRUE(has(text, "RuntimeDirectory=scada-io-e2c-1\n")) << text;
     // Both the process and the stop step on the run's own directory.
     EXPECT_EQ(count_of(text, "--runtime-dir /run/scada-io-e2c-1\n"), 2U)
+        << text;
+    // Both on the test's tag database: the stop step looks at the current
+    // generation when nothing was served (the pipeline's fourth run found
+    // it on the platform's default, refused with SCADA_E_PERMISSION).
+    EXPECT_EQ(count_of(text,
+                       " --base-dir /dev/shm/t/base --retain-dir "
+                       "/dev/shm/t/retain --tagd-uid 65534 "),
+              2U)
         << text;
     EXPECT_FALSE(has(text, "/run/scada-io ")) << text;
     EXPECT_FALSE(has(text, "/var/lib/scada")) << text;
