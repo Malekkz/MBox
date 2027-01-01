@@ -803,3 +803,32 @@ take their `on_shutdown` action, then `at_start` and the grace of
 `control_attach_grace` in the new generation, as at any start. On a serial
 line the old driver holds the port until it stops, so the outputs on that
 line have no writer in the new generation until then.
+
+### After an upgrade: two causes to look for
+
+`scada-conf-observe.service` checks the active tree against the new build
+at the first start after an upgrade. Two outcomes are easy to miss:
+
+- **A local output with write limits is refused** (configuration schemas
+  0.22, decision D-275). A writable point of an `io` channel (`rw` or `wo`)
+  may not have `write_limits`, given or from a `defaults` map, or
+  `storage: nvm`: the stop step writes it after `scada-io` has ended, with
+  no write budget to respect. A tree written before 0.22 that has one is
+  refused with CF-623 when it is looked at. `scada-conf-observe` then exits
+  4 and logs `4cb197dc273d4ce4ac1d28088cc2eb1d`
+  (`services/scada-conf/README.md`), and `active` stays as it is. To fix
+  it, remove the point's `write_limits` and give it `storage: volatile`,
+  then stage, validate and commit the tree (`scadactl config stage`,
+  `config validate`, `config commit`).
+- **The generated tags are not compared when the validator cannot be looked
+  at** (decision D-271). After an upgrade that changed the tags the
+  validator generates, `scada-conf-observe` validates the active tree again
+  and commits the new tags. If it cannot look at the installed validation
+  program, it logs the WARNING `the validator cannot be looked at: the
+  generated tags are not compared` and commits nothing, and drivers whose
+  tags changed stay down. Find the record, fix the cause (the program is
+  missing or unreadable), and start `scada-conf-observe.service` again:
+
+  ```
+  journalctl -u scada-conf-observe.service -p warning
+  ```
