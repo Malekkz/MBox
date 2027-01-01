@@ -546,6 +546,13 @@ private:
 };
 
 // a. Each input line reaches its tag, GOOD: the high line 1, the low one 0.
+// The tests of ScanProcess that must see the system tags' counters written
+// while the process runs, every 10 s (DI 11.1, D-389), or their tag stand
+// still past that period: a suite of their own, so that `.scan` is no
+// longer than on main and its part has room for their waits (D-270;
+// the lead, #697).
+class ScanCounters : public ScanProcess {};
+
 TEST_F(ScanProcess, EachInputLineReachesItsTag) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     EXPECT_TRUE(reads("d1.button", 1));
@@ -728,7 +735,7 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 // it as moved, `io-channel-moved` THREAD `none` once, and the rebuilt scan's
 // opener puts it on a helper, WHY `moved`, which starts. Its state was
 // handed over once: one open, one close at the stop, no call after it.
-TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
+TEST_F(ScanCounters, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
     // Line 3 as the test sets it (`--input-file`), high to begin with.
@@ -803,7 +810,7 @@ TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
 // is counted in the device's `invalid`, and the main thread logs
 // `io-sample-kind` once for the device, however many scans follow; the
 // other input is read as usual.
-TEST_F(ScanProcess, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
+TEST_F(ScanCounters, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
     // Point 0 of c1: d1's `button`, read as a bool.
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--wrong-kind-point", "0"}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-sample-kind")"));
@@ -1074,7 +1081,7 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 // place (D-404), never the detach. The HAL reconfigures its channel (each
 // line SAME), so it counts one open, closed by the stop; the input reads
 // GOOD through the reload, and the rebuilt scan runs at the new period.
-TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
+TEST_F(ScanCounters, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same"}));
     ASSERT_TRUE(reads("d1.button", 1));
     std::size_t blips = 0;

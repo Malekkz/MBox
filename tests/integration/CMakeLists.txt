@@ -549,7 +549,7 @@ endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
 endif()
-# Six CTest tests of a few suites each and `.shares`, which checks that
+# Seven CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
 # executable as one test took 293 to 296 s of its 300 in CI. Each part's
 # limit is D-270's rule (2.4 times its longest CI time, rounded up to
@@ -560,8 +560,10 @@ endif()
 # when the system tags' counters went to 10 s (D-389): tests that must see
 # a counter written while the process runs wait for it, and `.scan` and
 # `.io-process` reached 96.7 and 101.6 s in CI, past D-270's rule for their
-# limits. Their limits are unchanged; `.io-counters` holds IoProcess's
-# tests that wait for the counters, as the suite IoCounters.
+# limits. Their limits are unchanged; `.io-counters` and `.scan-counters`
+# hold IoProcess's and ScanProcess's tests that wait for the counters, as
+# the suites IoCounters and ScanCounters, so that `.scan` and `.io-process`
+# are no longer than on main (the lead; main's own overruns are #697).
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
@@ -569,6 +571,7 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
   ENVIRONMENT ${scan_env}
   SHARES
     scan "ScanProcess" 210
+    scan-counters "ScanCounters" 120
     scan-commands "ScanCommandsProcess:ScanOutputChange" 120
     io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
     io-counters "IoCounters" 150
