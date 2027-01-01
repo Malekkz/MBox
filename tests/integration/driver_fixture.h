@@ -674,7 +674,8 @@ protected:
     // scada-tagd runs as `uid` through `command` (scada-test-as-user, the
     // uid and group, then scada-tagd), and the driver and the observer take
     // `uid` as scada-tagd's: a root test whose tag set names the users
-    // (the 300-device test, #108). Only start_tagd_on uses it.
+    // (the 300-device test, #108). start_tagd_on starts it so; a tag set
+    // the fixture writes names `uid` as scada-tagd's (#107 107-e2c).
     void run_tagd_as(uid_t uid, std::vector<std::string> command) {
         tagd_as_ = TagdUser{.uid = uid, .command = std::move(command)};
     }
@@ -703,8 +704,17 @@ protected:
     void start_tagd(const std::vector<ChannelTags>& channels,
                     const std::vector<std::string>& extra_tags = {}) {
         write_tag_set(channels, extra_tags);
+        if (tagd_as_.has_value()) {
+            // Readable by a scada-tagd that runs as another user.
+            std::filesystem::permissions(tag_set_path(),
+                                         std::filesystem::perms::others_read,
+                                         std::filesystem::perm_options::add);
+        }
         std::optional<RunningTagd> started =
-            scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
+            tagd_as_.has_value()
+                ? scada::test::tagd::ready_tagd_with(
+                      tagd_as_->command, tag_set_path(), base_.string())
+                : scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
         if (!started.has_value()) {
             FAIL() << "scada-tagd did not start";
         }
@@ -1282,8 +1292,8 @@ private:
                       std::to_string(HEARTBEAT_TIMEOUT.count())
                 : std::string();
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-             << R"({"name": "tagd", "uid": )" << uid << tagd_timeout << "}, "
-             << R"({"name": ")" << process_name << R"(", "uid": )"
+             << R"({"name": "tagd", "uid": )" << tagd_uid() << tagd_timeout
+             << "}, " << R"({"name": ")" << process_name << R"(", "uid": )"
              << (driver_user_.has_value() ? std::to_string(driver_user_->uid)
                                           : uid)
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
