@@ -82,25 +82,13 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
             const std::uint32_t row =
                 row_of(channel, order.device, order.output);
             if (row != NO_FAIL_SAFE_ROW) {
-                table_->order_accepted(row, now);
+                table_->order_accepted(row, now, order.request.source);
             }
         }
     }
     // The rows are evaluated every cycle, an exchange in flight or not:
     // their conditions are measured in time (8.13).
-    const bool usable = channel.state != nullptr && channel.hal_ok;
-    for (const std::uint32_t row : channel.rows) {
-        const FailSafePlace& place = places_[row];
-        FailSafeRead read{};
-        channel.served.host->fail_safe_read(place.device, place.output, now,
-                                            read);
-        table_->evaluate(
-            row, now,
-            FailSafeInput{.mode = read.mode,
-                          .control = read.control,
-                          .device_usable = usable,
-                          .heartbeat_timeout_ns = read.heartbeat_timeout_ns});
-    }
+    evaluate_rows(channel, now);
     if (idle) {
         post_request(channel, now);
     }
@@ -144,20 +132,31 @@ SCADA_RT bool ScanEngine::apply_result(Channel& channel,
     if (!channel.safe_writes.empty()) {
         take_results(result.safe_results, channel.safe_writes.size(),
                      channel.safe_results);
-        apply_safe(channel,
-                   result.safe.made ? result.safe.status : HalStatus::FAILED,
-                   channel.posted_ns, now, result.safe.duration_ns);
+        const HalStatus status =
+            result.safe.made ? result.safe.status : HalStatus::FAILED;
+        apply_safe(channel, status, channel.posted_ns, now,
+                   result.safe.duration_ns);
+        // As on the scan thread: after the rows took their results, the
+        // channel ends; the helper made no call after this one (D-406).
+        if (ends_gone(channel, status)) {
+            posted |= end_gone(channel, channel.reads.size());
+        }
     }
     if (!channel.batch.empty() || !channel.dropped.empty()) {
         take_results(result.write_results, channel.writes.size(),
                      channel.results);
-        posted |= apply_writes(
-            channel,
-            result.write.made || channel.writes.empty() ? result.write.status
-                                                        : HalStatus::FAILED,
-            channel.posted_ns, now, result.write.duration_ns);
+        // A set_safe_state that answered GONE ended the channel: no write
+        // call was made, and its orders are answered as not written.
+        HalStatus status = HalStatus::GONE;
+        if (channel.state != nullptr) {
+            status = result.write.made || channel.writes.empty()
+                         ? result.write.status
+                         : HalStatus::FAILED;
+        }
+        posted |= apply_writes(channel, status, channel.posted_ns, now,
+                               result.write.duration_ns);
     }
-    if (result.read.made) {
+    if (result.read.made && channel.state != nullptr) {
         posted |= apply_read(
             channel, result.read.status,
             std::span<const DeliveredSample>(result.samples)

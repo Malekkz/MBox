@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -99,6 +100,83 @@ TEST(ModbusRules, ARegisterAfterTheBase) {
                         "  - { name: ps1.m1, template: meter_a, unit_id: 1, "
                         "address_base: 0 }\n"),
               Lines{});
+}
+
+// The CF-603 lines of `lines`, without the template note that follows
+// each.
+Lines address_errors(const Lines& lines) {
+    Lines found;
+    for (const std::string& line : lines) {
+        if (line.find("CF-603") != std::string::npos) {
+            found.push_back(
+                line.substr(line.find('"'), line.find('\n') - line.find('"')));
+        }
+    }
+    return found;
+}
+
+// #136 c21.8 (D-394): a field ends within its raw type's bits, `hi` of
+// width - 1 at most, int8 and uint8 at 7 though they fill a register; and
+// a field takes an integer raw type only. Each type has a point at `hi` =
+// width - 1 (accepted) and one at `hi` = width (CF-603).
+// The schema's last bit of a field (0 to 63); past it is CF-204.
+constexpr unsigned SCHEMA_LAST_BIT = 63;
+
+// Points of `field: [0, high]` on one raw type each, in registers four
+// apart, and the CF-603 reasons expected of them.
+struct FieldPoints {
+    std::string body{POINTS};
+    Lines expected;
+    unsigned next_register = 1;
+};
+
+// One more point of `points`, refused for `reason` unless it is empty.
+void add_field_point(FieldPoints& points, std::string_view type, unsigned high,
+                     std::string_view more, std::string_view reason) {
+    const std::string name = std::string(type) + "_" + std::to_string(high);
+    points.body += "  - { name: " + name +
+                   ", address: { table: holding, register: " +
+                   std::to_string(points.next_register) +
+                   ", type: " + std::string(type) + ", field: [0, " +
+                   std::to_string(high) + "]" + std::string(more) + " } }\n";
+    points.next_register += 4;
+    if (!reason.empty()) {
+        points.expected.push_back("\"ps1.m1." + name +
+                                  "\": " + std::string(reason));
+    }
+}
+
+TEST(ModbusRules, AFieldEndsWithinItsRawTypesBits) {
+    struct Width {
+        std::string_view type;
+        unsigned bits;
+        std::string_view more;  // the byte an 8-bit type needs
+    };
+    FieldPoints points;
+    for (const Width& width :
+         {Width{"int8", 8, ", byte: low"}, Width{"uint8", 8, ", byte: high"},
+          Width{"int16", 16, ""}, Width{"uint16", 16, ""},
+          Width{"int32", 32, ""}, Width{"uint32", 32, ""},
+          Width{"int64", 64, ""}, Width{"uint64", 64, ""}}) {
+        add_field_point(points, width.type, width.bits - 1, width.more, {});
+        if (width.bits <= SCHEMA_LAST_BIT) {
+            add_field_point(points, width.type, width.bits, width.more,
+                            "field [0, " + std::to_string(width.bits) +
+                                "] is wider than " + std::string(width.type));
+        }
+    }
+    for (const std::string_view type : {"float32", "float64", "bool"}) {
+        add_field_point(
+            points, type, 3, {},
+            "a field takes an integer raw type, not " + std::string(type));
+    }
+    const Lines all = errors_of(points.body + "bit_order: lsb0\n");
+    Lines found = address_errors(all);
+    // No other error stands in the tree.
+    EXPECT_EQ(found.size(), all.size()) << all.front();
+    std::ranges::sort(found);
+    std::ranges::sort(points.expected);
+    EXPECT_EQ(found, points.expected);
 }
 
 // A coil or a discrete input holds one bit; a field must fit its raw type.

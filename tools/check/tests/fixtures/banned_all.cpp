@@ -3,6 +3,7 @@
 #include "banned_using.h"
 
 #include <alloca.h>
+#include <sys/select.h>
 
 #include <csetjmp>
 #include <cstdarg>
@@ -99,6 +100,14 @@ std::string whole(std::istream& stream) {
     return text + std::move(allowed).str();
 }
 
+// select and fd_set (D-414): the units allow 65,536 descriptors, more than
+// an fd_set holds.
+int wait_readable(int descriptor) {
+    fd_set readable;  // expect: scada-banned
+    FD_ZERO(&readable);  // expect: scada-banned
+    FD_SET(descriptor, &readable);  // expect: scada-banned
+    return ::select(descriptor + 1, &readable, nullptr, nullptr, nullptr);  // expect: scada-banned
+}
 // A function pointer to a banned function is a use of it.
 using Copy = char* (*)(char*, const char*);
 const Copy COPY = &std::strcpy;  // expect: scada-banned

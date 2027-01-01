@@ -639,12 +639,21 @@ TEST_F(DriverProcess, ARefusedConnectionIsCommFail) {
 // #364 (D-278): a device that answers every read, as a whole, that it
 // cannot serve its values now (2.2, 5.2 row 4, annex A's exception 04) has
 // its point written BAD without COMM_FAIL, and counted in `invalid`; the
-// answer keeps it RUNNING. Before the fix nothing was written: the point
-// stayed NOT_INIT, and a point read before would have kept its GOOD value.
+// answer keeps it RUNNING. Before the fix nothing was written, and a point
+// read before kept its GOOD value. The point is read first (#628): a point
+// never read keeps NOT_INIT on every write (D-131), as the start's 9.1
+// write left it, so only a value read before shows the write. The wait is
+// for the stored write alone: BAD with the value read, 5, kept, without
+// NOT_INIT (so it was read), COMM_FAIL or OWNER_DOWN (a read of an owner
+// not yet up, which once let this test pass on a race). Before the device
+// turns, the point is GOOD, so no wait on the turn's timing is needed. The
+// whole answer's mark is BAD, so the point is BAD with the mapping's flags
+// (5.2 row 4), none here.
 TEST_F(DriverProcess, AWholeAnswerDeviceInvalidIsBadWithoutCommFail) {
     start_tagd({{.name = "line1", .tags = {"d1.v"}}});
-    auto sim =
-        start_sim({"--set", "1", "0", "0", "5", "--device-invalid", "1"});
+    // Ten reads answered as usual, every later one DEVICE_INVALID.
+    auto sim = start_sim(
+        {"--set", "1", "0", "0", "5", "--device-invalid-after", "1", "10"});
     if (!sim.has_value()) {
         FAIL() << "no simulator";
     }
@@ -656,8 +665,10 @@ TEST_F(DriverProcess, AWholeAnswerDeviceInvalidIsBadWithoutCommFail) {
     observe();
     EXPECT_TRUE(eventually(handle("d1.v"), [](const scada_value& value) {
         return value.quality == SCADA_QUALITY_BAD &&
+               std::bit_cast<std::int64_t>(value.value) == 5 &&
                (value.quality_flags &
-                (SCADA_FLAG_COMM_FAIL | SCADA_FLAG_NOT_INIT)) == 0;
+                (SCADA_FLAG_COMM_FAIL | SCADA_FLAG_NOT_INIT |
+                 SCADA_FLAG_OWNER_DOWN)) == 0;
     })) << driver->err();
     EXPECT_TRUE(
         eventually(handle("sys.dev.d1.invalid"), [](const scada_value& value) {

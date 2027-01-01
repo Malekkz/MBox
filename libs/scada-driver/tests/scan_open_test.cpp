@@ -24,6 +24,7 @@
 #include "scada/driver/diagnostics.h"
 #include "scada/driver/failure.h"
 #include "scada/driver/hal.h"
+#include "scada/driver/raw_value.h"
 #include "scada/driver/reload.h"
 #include "scada/driver/sample_processing.h"
 #include "scada/driver/tag_value.h"
@@ -55,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -72,6 +74,7 @@ using detail::Order;
 using detail::OrderLink;
 using detail::ScanChannel;
 using detail::ScanEngine;
+using detail::TakeOver;
 using test::compile_with;
 using test::ControlHost;
 using test::HalCompiled;
@@ -125,7 +128,10 @@ class LinesSink final : public LogSink {
 public:
     explicit LinesSink(Lines& lines) : lines_(&lines) {}
     [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        std::string line(record.message);
+        // The level first, as "L3|" for an ERROR (log.h's numbers).
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
         for (const LogField& field : record.fields) {
             line.append("|").append(field.key).append("=").append(field.value);
         }
@@ -270,6 +276,25 @@ protected:
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+
+    // The lamp's target after a HANDED take-over whose seed is `shown`
+    // (D-404); its line written nothing.
+    RecordingTags::Written handed_with(detail::OutputSeed::Shown shown) {
+        build();
+        std::unique_ptr<HalChannelState> state;
+        EXPECT_EQ(
+            hal_.open_channel(config_.channels[0], OpenKind::START, state),
+            HalStatus::OK);
+        detail::OutputSeed seed;
+        seed.state.value = bool_value(true);  // the value before the limit
+        seed.state.quality = tag::Quality::UNCERTAIN;
+        seed.shown = shown;
+        opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+        EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+        engine_->scan();
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+        return tags_.point(0, LAMP);
+    }
 };
 
 // --- The main thread's retries ---------------------------------------------
@@ -324,6 +349,38 @@ TEST_F(ScanOpenTest,
     EXPECT_EQ(count_with(logged, "MESSAGE_ID=io-channel-open"), 2U);
     EXPECT_EQ(count_with(logged, "STATE=absent"), 1U);
     EXPECT_EQ(count_with(logged, "STATE=open|WAS=absent"), 1U);
+}
+
+// A channel its configuration asks what the unit cannot serve (REFUSED,
+// #675): retried at the maximum, as ABSENT, with one ERROR naming the
+// remedy and none at the retries; opened once the cause is gone. Its points
+// read as a FAILED open's: BAD COMM_FAIL.
+TEST_F(ScanOpenTest, ARefusedOpenIsRetriedAtTheMaximumAndLoggedOnce) {
+    const std::int64_t max_ns = config_.channels[0].connection.reconnect_max_ns;
+    lines_hal_.refused = true;
+    std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now), now + max_ns);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::REFUSED);
+    build();
+    engine_->scan();
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(opener_->poll(now + max_ns - 1), now + max_ns);  // not due
+    now += max_ns;
+    EXPECT_EQ(opener_->poll(now), now + max_ns);  // not the minimum
+    EXPECT_EQ(lines_hal_.opens, 2U);
+    lines_hal_.refused = false;  // the unit was fixed
+    now += max_ns;
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    const std::vector<std::string> logged = lines();
+    EXPECT_EQ(count_with(logged, "MESSAGE_ID=io-channel-open"), 2U);
+    EXPECT_EQ(count_with(logged,
+                         "L3|local channel refused by its configuration on "
+                         "this unit"),
+              1U);
+    EXPECT_EQ(count_with(logged, "then commit or restart scada-io"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=refused|WAS=not_tried"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=open|WAS=refused"), 1U);
 }
 
 // 12: a disabled channel is never connected. The opener asks for no retry
@@ -957,6 +1014,91 @@ std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
                       }));
 }
 
+// The records of row `row` and `event`.
+std::size_t count_of(const std::vector<detail::FailSafeRecord>& records,
+                     std::uint32_t row, detail::FailSafeEvent event) {
+    return static_cast<std::size_t>(
+        std::count_if(records.begin(), records.end(),
+                      [row, event](const detail::FailSafeRecord& record) {
+                          return record.row == row && record.event == event;
+                      }));
+}
+
+// `records` has one REOPEN record of row `row`, `from` to `after`.
+::testing::AssertionResult one_reopen(
+    const std::vector<detail::FailSafeRecord>& records, std::uint32_t row,
+    FailSafeState from, FailSafeState after) {
+    if (const std::size_t found =
+            count_of(records, row, detail::FailSafeEvent::REOPEN);
+        found != 1) {
+        return ::testing::AssertionFailure() << found << " reopen records";
+    }
+    const auto record =
+        std::find_if(records.begin(), records.end(),
+                     [row](const detail::FailSafeRecord& each) {
+                         return each.row == row &&
+                                each.event == detail::FailSafeEvent::REOPEN;
+                     });
+    if (record->from != from || record->to != after) {
+        return ::testing::AssertionFailure()
+               << "from " << static_cast<int>(record->from) << " to "
+               << static_cast<int>(record->to);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// Forwards to the test's RecordingTags and, each time device 0 is written
+// RUNNING, calls `at_running`: a test sees what was settled when a
+// requester could first see the device RUNNING. Single-threaded.
+class RunningWatch final : public TagSink {
+public:
+    explicit RunningWatch(RecordingTags& tags) : tags_(&tags) {}
+    SCADA_RT void write_point(std::uint32_t device, std::uint32_t point,
+                              const ProcessedSample& sample) noexcept override {
+        tags_->write_point(device, point, sample);
+    }
+    SCADA_RT void device_state(std::uint32_t device,
+                               DeviceStatus state) noexcept override {
+        tags_->device_state(device, state);
+        if (device == 0 && state == DeviceStatus::RUNNING && at_running_) {
+            at_running_();
+        }
+    }
+    SCADA_RT void fail_safe_state(std::uint32_t device, std::uint32_t output,
+                                  std::int64_t state) noexcept override {
+        tags_->fail_safe_state(device, output, state);
+    }
+    SCADA_RT void delivery_begins() noexcept override {
+        tags_->delivery_begins();
+    }
+    SCADA_RT void delivery_ends() noexcept override { tags_->delivery_ends(); }
+    SCADA_RT void sample_begins(std::uint32_t device, std::uint32_t point,
+                                std::size_t text_bytes) noexcept override {
+        tags_->sample_begins(device, point, text_bytes);
+    }
+    void channel_link(ChannelLink link) noexcept override {
+        tags_->channel_link(link);
+    }
+
+    // The hook called at each RUNNING of device 0.
+    void on_running(std::function<void()> hook) {
+        at_running_ = std::move(hook);
+    }
+
+private:
+    RecordingTags* tags_;
+    std::function<void()> at_running_;
+};
+
+// What a test reads at RUNNING: the lamp's target, its row and its count.
+struct AtRunning {
+    tag::Quality quality = tag::Quality::BAD;
+    std::uint16_t flags = 0;
+    std::int64_t value = -1;
+    FailSafeState row = FailSafeState::NONE;
+    std::uint64_t reopens = 0;
+};
+
 // d1 with the button, the lamp, and a horn on line 6, both outputs safe at
 // a control loss; the largest back-off at 1 s.
 class ScanGoneOutputTest : public ScanOpenTest {
@@ -965,6 +1107,8 @@ protected:
     static constexpr std::uint32_t HORN_LINE = 6;
     static constexpr std::uint32_t LAMP_ROW = 0;  // the outputs' order
     static constexpr std::uint32_t HORN_ROW = 1;
+    static constexpr std::uint32_t REFUSE_ALL = 1000;
+    static constexpr int MAX_CYCLES = 20;
 
     void SetUp() override {
         ScanOpenTest::SetUp();
@@ -1018,6 +1162,23 @@ protected:
                !tags_.has_flag(0, point, tag::QualityFlag::COMM_FAIL);
     }
 
+    // Control lost, every safe write refused until the lamp's row is
+    // FAILED.
+    void fail_rows() {
+        host_.set(true, ControlRead::UP);
+        engine_->scan();
+        host_.set(true, ControlRead::DOWN);
+        lines_hal_.refusing_writes = REFUSE_ALL;
+        for (int cycle = 0; cycle < MAX_CYCLES && !lamp_failed(); ++cycle) {
+            clock_.advance(detail::FAILSAFE_MAX_INTERVAL_NS);
+            engine_->scan();
+        }
+        lines_hal_.refusing_writes = 0;
+    }
+    [[nodiscard]] bool lamp_failed() const {
+        return engine_->fail_safe_state(LAMP_ROW) == FailSafeState::FAILED;
+    }
+
     [[nodiscard]] Order horn_order() {
         Order made = lamp_order();
         made.point = HORN;
@@ -1029,16 +1190,53 @@ protected:
         return config_.channels[0].connection.reconnect_max_ns;
     }
 
+    // Control lost before the channel is open: both rows PENDING, nothing
+    // written, as when the engine of a new generation starts (D-355).
+    void pending_before_the_open() {
+        build(tags_);
+        host_.set(true, ControlRead::UP);
+        engine_->scan();
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine_->scan();
+        ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
+        (void)journal(*engine_);
+    }
+
+    // The first open, a REOPEN as the opener was told or found, taken over:
+    // the lamp's row APPLIED by the open, with its `reopen` record, and
+    // nothing written (D-351).
+    void the_reopen_is_the_rows_write() {
+        lines_hal_.lines[LAMP_LINE].level = true;  // found high
+        ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
+        EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+        EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::REOPEN);
+        EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // at its safe value
+        the_take_over_is_the_rows_write();
+    }
+
+    // The scan's take-over of that open: the row APPLIED with its `reopen`
+    // record, the lamp not written again.
+    void the_take_over_is_the_rows_write() {
+        engine_->scan();
+        EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+        EXPECT_TRUE(one_reopen(journal(*engine_), LAMP_ROW,
+                               FailSafeState::PENDING, FailSafeState::APPLIED));
+        EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+        EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    }
+
     // The main thread takes the gone state back and, at the maximum
-    // back-off, opens it again; the lines came back high, as a device's
-    // default may be.
+    // back-off, opens it again.
     void reopen() {
         std::int64_t now = clock_.monotonic_ns();
         ASSERT_EQ(opener_->poll(now), now + max_ns());
         now += max_ns();
-        ASSERT_EQ(opener_->poll(now), NEVER_NS);
+        // The lines came back high, as a device's default may be; the
+        // open then requests them as its kind says.
         lines_hal_.lines[LAMP_LINE].level = true;
         lines_hal_.lines[HORN_LINE].level = true;
+        ASSERT_EQ(opener_->poll(now), NEVER_NS);
     }
 };
 
@@ -1291,11 +1489,12 @@ TEST_F(ScanGoneOutputTest, TheOutputsTagsAreAbsentWhileGone) {
     EXPECT_TRUE(absent(LAMP));
 }
 
-// The committee's rule 1: each APPLIED row goes back to PENDING with one
-// LEVEL_UNKNOWN record; nothing is sent while gone; at the reopen the
-// write goes at once, in the cycle that takes the state over, and is
-// APPLIED again.
-TEST_F(ScanGoneOutputTest, AnAppliedRowIsPendingAgainAndSentAtTheReopen) {
+// The committee's rule 1, then its point 2: each APPLIED row goes back to
+// PENDING with one LEVEL_UNKNOWN record and nothing is sent while gone;
+// the reopen requests both outputs at their safe value, which is the rows'
+// write: APPLIED again with one REOPEN record each, and no second write.
+TEST_F(ScanGoneOutputTest,
+       AnAppliedRowIsPendingWhileGoneAndAppliedByTheReopen) {
     open(tags_);
     applied();
     (void)journal(*engine_);
@@ -1316,17 +1515,298 @@ TEST_F(ScanGoneOutputTest, AnAppliedRowIsPendingAgainAndSentAtTheReopen) {
     engine_->scan();
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
     reopen();
-    engine_->scan();
-    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 2U);
-    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // the open's safe level
     EXPECT_FALSE(lines_hal_.lines[HORN_LINE].level);
+    engine_->scan();
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
     EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
     EXPECT_EQ(engine_->fail_safe_state(HORN_ROW), FailSafeState::APPLIED);
-    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::FIRST_WRITE),
-              2U);
+    const std::vector<detail::FailSafeRecord> back = journal(*engine_);
+    EXPECT_EQ(back.size(), 2U);
+    EXPECT_EQ(count_of(back, detail::FailSafeEvent::REOPEN), 2U);
 }
 
-// A row that never wrote is left alone: NONE claims nothing.
+// The retries of a first open are START: only an open after a GONE is a
+// REOPEN (13.5; D-351), and after one that succeeded the next GONE's
+// reopens are REOPEN again.
+TEST_F(ScanGoneOutputTest, OnlyTheOpensAfterAGoneAreReopens) {
+    lines_hal_.failing_opens = 1;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    now += config_.channels[0].connection.reconnect_min_ns;
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    build();
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    reopen();
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    reopen();
+    EXPECT_EQ(lines_hal_.reopens, 2U);
+    EXPECT_EQ(lines_hal_.opens, 4U);
+}
+
+// D-355's LEVEL (the open after a generation change) whose open fails: the
+// device may have gone and come back meanwhile, so the retry is a reopen,
+// which never uses LEVEL (D-351, the SCADA check on PR 596): the lamp,
+// whose level written last was on, is requested at its safe value, off.
+TEST_F(ScanGoneOutputTest, AFailedOpenAtTheLevelWrittenLastIsRetriedAsAReopen) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    lines_hal_.absent = false;
+    lines_hal_.lines[LAMP_LINE].level = true;  // back, at its old level
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+}
+
+// A channel with no output at LEVEL whose first open fails is opened at
+// START when it comes: only after a GONE or a failed LEVEL open is it a
+// reopen.
+TEST_F(ScanGoneOutputTest, AFailedFirstOpenWithoutALevelIsRetriedAtStart) {
+    lines_hal_.absent = true;
+    std::int64_t now = clock_.monotonic_ns();
+    (void)opener_->poll(now);
+    lines_hal_.absent = false;
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_EQ(lines_hal_.reopens, 0U);
+}
+
+// The scan's take-over follows the open's kind as the opener handed it
+// over, not the scan's own GONE (the SCADA review of PR 596): a failed
+// open at LEVEL retried as a REOPEN applies the safe row and journals it.
+TEST_F(ScanGoneOutputTest, ARetryAfterAFailedLevelOpenIsTakenOverAsAReopen) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    lines_hal_.absent = false;
+    pending_before_the_open();
+    the_reopen_is_the_rows_write();
+}
+
+// The same for a channel whose device went GONE while its lines were held
+// across a generation change, marked by the main thread (D-351, D-355).
+TEST_F(ScanGoneOutputTest, AChannelMarkedAReopenIsTakenOverAsOne) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::SAFE;  // as KeptLines hands it over
+    opener_->reopen_next(0);
+    pending_before_the_open();
+    the_reopen_is_the_rows_write();
+}
+
+// A first open that is a START is taken over as one: no `reopen` record,
+// the row still PENDING and written by the scan.
+TEST_F(ScanGoneOutputTest, AStartIsNotTakenOverAsAReopen) {
+    pending_before_the_open();
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::START);
+    engine_->scan();
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(count_of(records, detail::FailSafeEvent::REOPEN), 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+}
+
+// The first open holds an output whose `at_start` is hold; the reopen
+// requests it at its safe value all the same (the committee on #525,
+// D-351), and its target shows that write.
+TEST_F(ScanGoneOutputTest, TheFirstOpenHoldsAndTheReopenIsSafe) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::START);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_EQ(lines_hal_.reopens, 1U);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);
+    (void)journal(*engine_);
+    engine_->scan();
+    // In normal control, and each output's level set by the open: one
+    // record each says why it moved (#640, D-399).
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(records.size(), 2U);
+    EXPECT_TRUE(one_reopen(records, LAMP_ROW, FailSafeState::NONE,
+                           FailSafeState::NONE));
+    EXPECT_TRUE(one_reopen(records, HORN_ROW, FailSafeState::NONE,
+                           FailSafeState::NONE));
+    const RecordingTags::Written& lamp = tags_.point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(lamp.value, 0);
+    // No condition holds: the rows claim nothing.
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::NONE);
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+}
+
+// A FAILED row starts afresh at a reopen that succeeds (the committee on
+// #525, Q3): PENDING, journalled, its refusals reset; the open at the safe
+// value is then its write, APPLIED. A reopen that fails leaves it FAILED.
+TEST_F(ScanGoneOutputTest, AFailedRowStartsAfreshAtASuccessfulReopen) {
+    open(tags_);
+    fail_rows();
+    ASSERT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    (void)journal(*engine_);
+    // A reopen that fails: still FAILED.
+    std::int64_t now = clock_.monotonic_ns();
+    ASSERT_EQ(opener_->poll(now), now + max_ns());
+    lines_hal_.failing_opens = 1;
+    now += max_ns();
+    (void)opener_->poll(now);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    engine_->scan();
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::FAILED);
+    // One that succeeds: a reopen too.
+    now += max_ns();
+    ASSERT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(lines_hal_.reopens, 2U);
+    engine_->scan();
+    EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::APPLIED);
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    // failed->pending, then pending->applied
+    EXPECT_EQ(count_of(records, LAMP_ROW, detail::FailSafeEvent::STATE), 1U);
+    EXPECT_EQ(count_of(records, LAMP_ROW, detail::FailSafeEvent::REOPEN), 1U);
+}
+
+// The order of the take-over (the C++ review of PR 596): the reopen's
+// outputs are settled before the device is published RUNNING, so that a
+// requester that sees RUNNING finds the safe target shown and its row
+// APPLIED.
+TEST_F(ScanGoneOutputTest, TheOutputsAreSettledBeforeTheDeviceIsRunning) {
+    RunningWatch watch(tags_);
+    AtRunning seen{};
+    watch.on_running([this, &seen] {
+        if (engine_ == nullptr) {
+            return;
+        }
+        seen = AtRunning{.quality = tags_.point(0, LAMP).quality,
+                         .flags = tags_.point(0, LAMP).flags,
+                         .value = tags_.point(0, LAMP).value,
+                         .row = engine_->fail_safe_state(LAMP_ROW)};
+    });
+    open(watch);
+    applied();
+    lines_hal_.gone.store(true);
+    clock_.advance(1);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    seen = AtRunning{};
+    engine_->scan();
+    EXPECT_EQ(seen.quality, tag::Quality::UNCERTAIN);
+    EXPECT_NE(seen.flags & static_cast<std::uint16_t>(SCADA_FLAG_LOCAL_TIME),
+              0);
+    EXPECT_EQ(seen.value, 0);  // safe_state: off
+    EXPECT_EQ(seen.row, FailSafeState::APPLIED);
+}
+
+// The channel's end is taken before the reopen handed over just before it
+// (ScanEngine::scan's order), so the rows end first: the open still set
+// their lines and has its records, and the end's one write still goes
+// (#640, D-399).
+TEST_F(ScanGoneOutputTest, AReopenTakenOverAfterTheEndHasItsRecords) {
+    open(tags_);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    (void)journal(*engine_);
+    reopen();
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
+    engine_->request_channel_end(every);
+    engine_->scan();
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    for (const std::uint32_t row : {LAMP_ROW, HORN_ROW}) {
+        EXPECT_TRUE(one_reopen(records, row, FailSafeState::PENDING,
+                               FailSafeState::PENDING));
+        EXPECT_EQ(engine_->fail_safe_state(row), FailSafeState::APPLIED);
+    }
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
+    EXPECT_EQ(lines_hal_.lines[HORN_LINE].safe_writes, 1U);
+}
+
+// d1 with the button and OUTPUTS outputs, safe at a control loss.
+class ScanManyOutputsTest : public ScanGoneOutputTest {
+protected:
+    static constexpr std::uint32_t OUTPUTS = 50;
+    static constexpr std::uint32_t FIRST_LINE = 10;
+
+    [[nodiscard]] std::string source() const override {
+        std::string points =
+            "          - { name: button, address: { line: 3, direction: input "
+            "} }\n";
+        std::string outputs = "outputs:\n";
+        for (std::uint32_t index = 0; index < OUTPUTS; ++index) {
+            const std::string name = "o" + std::to_string(index);
+            points.append("          - { name: ")
+                .append(name)
+                .append(", access: rw, storage: volatile, address: { line: ")
+                .append(std::to_string(FIRST_LINE + index))
+                .append(", direction: output, at_start: hold } }\n");
+            outputs.append("  - { name: ")
+                .append(name)
+                .append("_cmd, area: a, safe_state: off, kind: single, ")
+                .append("target: d1.")
+                .append(name)
+                .append(", no_feedback: true, on_shutdown: safe, ")
+                .append("on_control_loss: { action: safe, after: 0s }, ")
+                .append("on_generation_change: hold }\n");
+        }
+        return test::one_device(points) + outputs;
+    }
+};
+
+// The most a cycle can journal: every output reopened, and its control lost
+// in the same cycle, which makes four records a row. None is lost, though
+// they pass the ring's least capacity (#640, D-399).
+TEST_F(ScanManyOutputsTest, AReopenOfManyOutputsLosesNoRecord) {
+    static_assert(OUTPUTS * detail::FAIL_SAFE_RECORDS_PER_ROW >
+                  detail::FAIL_SAFE_JOURNAL_CAPACITY);
+    open(tags_);
+    host_.set(true, ControlRead::UP);
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    (void)journal(*engine_);
+    reopen();
+    host_.set(true, ControlRead::DOWN);
+    engine_->scan();
+    EXPECT_EQ(engine_->safe_unjournalled(), 0U);
+    const std::vector<detail::FailSafeRecord> records = journal(*engine_);
+    EXPECT_EQ(records.size(), OUTPUTS * detail::FAIL_SAFE_RECORDS_PER_ROW);
+    for (std::uint32_t row = 0; row < OUTPUTS; ++row) {
+        EXPECT_TRUE(
+            one_reopen(records, row, FailSafeState::NONE, FailSafeState::NONE))
+            << "row " << row;
+        EXPECT_EQ(engine_->fail_safe_state(row), FailSafeState::APPLIED);
+    }
+}
+
+// A row that never wrote is left alone at the end: NONE claims nothing.
 TEST_F(ScanGoneOutputTest, ARowWithNoConditionIsLeftAlone) {
     open(tags_);
     (void)journal(*engine_);
@@ -1364,7 +1844,7 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    const detail::ChannelEnd every{.every = true, .gone = {}};
+    const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
     engine_->request_channel_end(every);
     engine_->scan();
     ASSERT_GT(engine_->stop_cycles(), 0U);
@@ -1372,6 +1852,282 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
     EXPECT_EQ(engine_->fail_safe_failures(), 0U);
     EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);
+}
+
+// d1 with the button and the lamp, whose `safe_state` is hold: it has no
+// safe value, so a reopen requests it as it is.
+class ScanReopenHoldTest : public ScanGoneOutputTest {
+protected:
+    // A backend that cannot read a line back: no level is found.
+    // ScanFoundLevelTest has the levels found (D-411).
+    void SetUp() override {
+        lines_hal_.finds_no_level = true;
+        ScanGoneOutputTest::SetUp();
+    }
+    [[nodiscard]] std::string source() const override {
+        return test::one_device(
+                   "          - { name: button, address: { line: 3, "
+                   "direction: input } }\n"
+                   "          - { name: lamp, access: rw, storage: volatile, "
+                   "address: { line: 5, direction: output, at_start: hold } "
+                   "}\n") +
+               "outputs:\n"
+               "  - { name: lamp_cmd, area: a, safe_state: hold, kind: single, "
+               "target: d1.lamp, no_feedback: true, on_shutdown: hold, "
+               "on_control_loss: { action: hold, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+};
+
+// An output with no safe value is reopened as it is (the committee on #525,
+// Q2 and rule 2; the SCADA review of PR 596): its level is not known, and
+// after a device reset likely the chip's power-on default, so its target
+// shows no old level: BAD with NOT_INIT, not the "on" it had. Its reopen is
+// counted, no earlier order is written again, and the next OK write
+// settles the target as any write does (UNCERTAIN with LOCAL_TIME: a local
+// output is never read back, 13.2).
+TEST_F(ScanReopenHoldTest, AHeldOutputIsNotInitUntilItsNextOkWrite) {
+    open(tags_);
+    Order lamp_on = lamp_order();
+    ASSERT_TRUE(link_.admit(lamp_on));
+    engine_->scan();
+    ASSERT_EQ(tags_.point(0, LAMP).value, 1);
+    const std::uint32_t writes = lines_hal_.lines[LAMP_LINE].writes;
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    lines_hal_.lines[LAMP_LINE].level = false;  // a reset chip's default
+    engine_->scan();
+    engine_->scan();
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, writes);  // no replay
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_NE(tags_.point(0, LAMP).value, 1);  // not the old "on"
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    EXPECT_EQ(engine_->output_name(0, 0), "lamp_cmd");
+    Order again = lamp_order();
+    ASSERT_TRUE(link_.admit(again));
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_FALSE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(tags_.point(0, LAMP).value, 1);
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+}
+
+// The same order for a held output: at RUNNING its target already reads
+// BAD NOT_INIT and its reopen is counted (the C++ review of PR 596).
+TEST_F(ScanReopenHoldTest, AHeldOutputIsSettledBeforeTheDeviceIsRunning) {
+    RunningWatch watch(tags_);
+    AtRunning seen{};
+    watch.on_running([this, &seen] {
+        if (engine_ == nullptr) {
+            return;
+        }
+        seen = AtRunning{.quality = tags_.point(0, LAMP).quality,
+                         .flags = tags_.point(0, LAMP).flags,
+                         .reopens = engine_->uncertain_reopens(0, 0)};
+    });
+    open(watch);
+    Order lamp_on = lamp_order();
+    ASSERT_TRUE(link_.admit(lamp_on));
+    engine_->scan();
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    seen = AtRunning{};
+    engine_->scan();
+    EXPECT_EQ(seen.quality, tag::Quality::BAD);
+    EXPECT_NE(seen.flags & static_cast<std::uint16_t>(SCADA_FLAG_NOT_INIT), 0);
+    EXPECT_EQ(seen.reopens, 1U);
+}
+
+// D-355's LEVEL (the open after a generation change, at the level this
+// process wrote last) is for START only: a REOPEN after a GONE requests an
+// output with no safe value as it is, never at its old level, since the
+// device that came back replays nothing (D-351).
+TEST_F(ScanReopenHoldTest, AReopenNeverUsesTheLevelLastWritten) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(false);
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // START: at LEVEL
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();  // the line came back high
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);  // as it was, not LEVEL
+    engine_->scan();
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+}
+
+// An output with no safe value opened by a REOPEN that is not after the
+// scan's own GONE (the SCADA review of PR 596): a failed open at LEVEL
+// retried, or a channel marked by the main thread. Either way its target
+// reads NOT_INIT and its reopen is counted for io-output-level-uncertain.
+TEST_F(ScanReopenHoldTest, ARetryAfterAFailedLevelOpenIsNotInitAndCounted) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    lines_hal_.absent = true;
+    (void)opener_->poll(clock_.monotonic_ns());
+    lines_hal_.absent = false;
+    lines_hal_.lines[LAMP_LINE].level = false;
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns() + max_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].level);  // not LEVEL
+    build(tags_);
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+}
+
+TEST_F(ScanReopenHoldTest, AChannelMarkedAReopenIsNotInitAndCounted) {
+    opener_->reopen_next(0);
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(lines_hal_.last_open_kind, OpenKind::REOPEN);
+    build(tags_);
+    engine_->scan();
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    // Its level was not set by the open: no `reopen` record (D-399).
+    EXPECT_EQ(count_of(journal(*engine_), detail::FailSafeEvent::REOPEN), 0U);
+}
+
+// A START of the same output is no reopen: nothing counted.
+TEST_F(ScanReopenHoldTest, AStartIsNotCounted) {
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    build(tags_);
+    engine_->scan();
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+}
+
+// The same output where the backend reads the line back: its level found at
+// the open is shown, UNCERTAIN with LOCAL_TIME, as after an OK write (the
+// committee's Q2 on 107-g3; D-411).
+class ScanFoundLevelTest : public ScanReopenHoldTest {
+protected:
+    void SetUp() override {
+        ScanReopenHoldTest::SetUp();
+        lines_hal_.finds_no_level = false;
+    }
+    [[nodiscard]] bool shows(std::int64_t value) const {
+        const RecordingTags::Written lamp = tags_.point(0, LAMP);
+        return lamp.value == value && lamp.quality == tag::Quality::UNCERTAIN &&
+               lamp.flags == static_cast<std::uint16_t>(SCADA_FLAG_LOCAL_TIME);
+    }
+    static constexpr OutputAt LAMP_CMD{.channel = 0, .device = 0, .output = 0};
+};
+
+// At a START too, with no reopen counted, so no WARNING. It is not a level
+// this process wrote.
+TEST_F(ScanFoundLevelTest, AStartShowsTheLevelFound) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    open(tags_);
+    EXPECT_TRUE(shows(1));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+    EXPECT_FALSE(engine_->last_written(LAMP_CMD).has_value());
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
+TEST_F(ScanFoundLevelTest, AReopenShowsTheLevelFoundAndIsCounted) {
+    open(tags_);
+    ASSERT_TRUE(shows(0));
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();  // the line comes back high
+    engine_->scan();
+    EXPECT_TRUE(shows(1));  // not the level shown before
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 1U);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::HIGH);
+    EXPECT_EQ(opener_->found_level(0, 1), LineLevel::NOT_KNOWN);
+    EXPECT_FALSE(engine_->last_written(LAMP_CMD).has_value());
+}
+
+// An output that the open gave a level has none found: its target is left
+// as before any write.
+TEST_F(ScanFoundLevelTest, AnOutputOpenedAtALevelShowsNoneFound) {
+    CompiledOutput& lamp = config_.channels.at(0).devices.at(0).outputs.at(0);
+    lamp.fail_safe.at_start = AtStart::LEVEL;
+    lamp.fail_safe.start_level = raw_bool(true);
+    open(tags_);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::NOT_KNOWN);
+    EXPECT_EQ(tags_.point(0, LAMP).writes, 0);
+}
+
+// Two devices, an output on each: the main thread's level of an output, by
+// its place over the devices, is its own line's.
+class ScanFoundSecondDeviceTest : public ScanFoundLevelTest {
+protected:
+    [[nodiscard]] std::string source() const override {
+        const std::string first = ScanFoundLevelTest::source();
+        const std::size_t outputs = first.find("outputs:\n");
+        return first.substr(0, outputs) +
+               "      - name: d2\n"
+               "        unit_id: 2\n"
+               "        points:\n"
+               "          - { name: horn, access: rw, storage: volatile, "
+               "address: { line: 6, direction: output, at_start: hold } }\n" +
+               first.substr(outputs) +
+               "  - { name: horn_cmd, area: a, safe_state: hold, kind: single, "
+               "target: d2.horn, no_feedback: true, on_shutdown: hold, "
+               "on_control_loss: { action: hold, after: 0s }, "
+               "on_generation_change: hold }\n";
+    }
+};
+
+TEST_F(ScanFoundSecondDeviceTest, TheLevelOfAnOutputIsItsOwnLines) {
+    lines_hal_.lines[HORN_LINE].level = true;
+    ASSERT_EQ(opener_->poll(clock_.monotonic_ns()), NEVER_NS);
+    EXPECT_EQ(opener_->found_level(0, 0), LineLevel::LOW);
+    EXPECT_EQ(opener_->found_level(0, 1), LineLevel::HIGH);
+    EXPECT_EQ(opener_->found_level(0, 2), LineLevel::NOT_KNOWN);
+    EXPECT_EQ(opener_->found_level(1, 0), LineLevel::NOT_KNOWN);
+}
+
+// An output new at a hand-over has no seed: the level found is shown.
+TEST_F(ScanFoundLevelTest, AHandedChannelShowsTheLevelOfANewOutput) {
+    lines_hal_.lines[LAMP_LINE].level = true;
+    build(tags_);
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+    engine_->scan();
+    EXPECT_TRUE(shows(1));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+}
+
+// An output its backend holds (W1) was never driven by this process: at a
+// reopen its target reads BAD NOT_INIT, as any output reopened as it is,
+// but its reopen is not counted and logs nothing (D-351).
+class ScanReopenBackendHeldTest : public ScanReopenHoldTest {
+protected:
+    void SetUp() override {
+        lines_hal_.holds_outputs = true;
+        ScanReopenHoldTest::SetUp();
+    }
+};
+
+TEST_F(ScanReopenBackendHeldTest, ItsTargetIsNotInitAndItsReopenNotCounted) {
+    open(tags_);
+    lines_hal_.gone.store(true);
+    engine_->scan();
+    ASSERT_EQ(engine_->counts(0).gone, 1U);
+    reopen();
+    engine_->scan();
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(engine_->uncertain_reopens(0, 0), 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
 }
 
 // The end and the reopen under ThreadSanitizer, many times: the scan
@@ -1758,7 +2514,8 @@ TestLines::Line open_with(std::string_view at_start, bool level,
     lines.lines[LAMP_LINE].output = false;
     lines.lines[LAMP_LINE].level = level;
     std::unique_ptr<HalChannelState> state;
-    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0), state),
+    EXPECT_EQ(hal.open_channel(compiled.config.channels.at(0), OpenKind::START,
+                               state),
               HalStatus::OK);
     return lines.lines[LAMP_LINE];
 }
@@ -1790,4 +2547,95 @@ TEST(ScanAtStart, AHeldOutputIsGivenNoLevel) {
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
 }  // namespace
+// A state handed over from the previous generation (D-404): no open, and
+// the HANDED take-over writes nothing and journals nothing. The lamp's
+// target keeps its value, quality and flags exactly (SCADA's ruling on
+// 107-d2c): BAD with COMM_FAIL, as after a write of unknown result, is not
+// made better (nor UNCERTAIN) by the hand-over.
+TEST_F(ScanOpenTest, AHandedOverTargetKeepsItsQualityAndFlagsExactly) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    const std::uint32_t opens = lines_hal_.opens;
+    detail::OutputSeed seed;
+    seed.state.value = bool_value(true);
+    seed.state.quality = tag::Quality::BAD;
+    seed.state.flags = SCADA_FLAG_COMM_FAIL;
+    constexpr std::int64_t SOURCE_TIME_NS = 1'234;
+    seed.state.source_time_ns = SOURCE_TIME_NS;
+    opener_->seed(OutputAt{.channel = 0, .device = 0, .output = 0}, seed);
+    EXPECT_EQ(opener_->adopt_handed(0, std::move(state)), nullptr);
+    EXPECT_EQ(opener_->slot(0).take_over(), TakeOver::HANDED);
+    EXPECT_EQ(lines_hal_.opens, opens);  // no open_channel for HANDED
+    engine_->scan();
+    const RecordingTags::Written lamp = tags_.point(0, LAMP);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::COMM_FAIL));
+    EXPECT_FALSE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].writes, 0U);
+    EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 0U);
+    EXPECT_TRUE(journal(*engine_).empty());
+}
+
+// The C++ review of PR 663 (M7): a seed G6 set to the safe value is shown
+// as an OK write of it, UNCERTAIN with LOCAL_TIME; the lamp's is off.
+TEST_F(ScanOpenTest, AHandedOverTargetShowsTheLimitsSafeValue) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::SAFE);
+    EXPECT_EQ(lamp.quality, tag::Quality::UNCERTAIN);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::LOCAL_TIME));
+    EXPECT_EQ(lamp.value, 0);
+}
+
+// M9: a seed whose limit write's result was not known is shown BAD with
+// NOT_INIT, never the value before.
+TEST_F(ScanOpenTest, AHandedOverTargetOfAnUnknownLimitWriteIsNotInit) {
+    const RecordingTags::Written lamp =
+        handed_with(detail::OutputSeed::Shown::NOT_KNOWN);
+    EXPECT_EQ(lamp.quality, tag::Quality::BAD);
+    EXPECT_TRUE(tags_.has_flag(0, LAMP, tag::QualityFlag::NOT_INIT));
+}
+
+// The C++ review of PR 663 (nit): a state the opener cannot take is given
+// back for its close, never dropped.
+TEST_F(ScanOpenTest, AHandedStateOutOfRangeIsGivenBack) {
+    build();
+    std::unique_ptr<HalChannelState> state;
+    ASSERT_EQ(hal_.open_channel(config_.channels[0], OpenKind::START, state),
+              HalStatus::OK);
+    HalChannelState* const raw = state.get();
+    std::unique_ptr<HalChannelState> back =
+        opener_->adopt_handed(config_.channels.size(), std::move(state));
+    EXPECT_EQ(back.get(), raw);
+    ASSERT_NE(back, nullptr);
+    hal_.close_channel(config_.channels[0], *back);
+}
+
+// M12: the seed of an output of a channel's second device goes to that
+// output's own point, counted past the first device's points.
+TEST(ChannelOpenerSeed, AnOutputOfTheSecondDeviceGetsItsOwnSeed) {
+    CompiledChannel channel;
+    channel.devices.resize(2);
+    channel.devices[0].points.resize(2);
+    channel.devices[1].points.resize(2);
+    channel.devices[0].outputs.resize(1);
+    channel.devices[0].outputs[0].point = 1;
+    channel.devices[1].outputs.resize(1);
+    channel.devices[1].outputs[0].point = 1;
+    const std::array<CompiledChannel, 1> channels{std::move(channel)};
+    TestLines lines;
+    const TestHal hal(lines);
+    const StepClock clock;
+    ChannelOpener opener(hal, channels, clock);
+    opener.seed(OutputAt{.channel = 0, .device = 1, .output = 0},
+                detail::OutputSeed{});
+    const std::span<std::optional<detail::OutputSeed>> seeds =
+        opener.slot(0).seeds();
+    ASSERT_EQ(seeds.size(), 4U);
+    for (std::size_t point = 0; point < seeds.size(); ++point) {
+        EXPECT_EQ(seeds[point].has_value(), point == 3) << point;
+    }
+}
+
 }  // namespace scada::driver

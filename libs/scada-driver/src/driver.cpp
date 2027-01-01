@@ -42,6 +42,7 @@
 #include "scada/tag/scada_tag.h"
 #include "scada/tag/testing.h"
 #include "scada/tag/types.h"
+#include "scan_engine.h"
 #include "scan_runner.h"
 #include "siphash.h"
 #include "stall_watch.h"
@@ -256,12 +257,16 @@ std::span<const WriteStep> steps_of(const WriteList& list) noexcept {
 // The whole wait of one request to a device of the channel whose frames
 // are at most `frame` bytes, with `timeout_ns` for its first answer byte
 // (7.1): the request on the wire, the time-out, the answer on the wire and
-// the margin. Saturates.
+// the margin, or on `rtu_over_tcp` the time-out again if that is longer
+// (D-372). Saturates.
 std::int64_t request_wait_ns(const CompiledChannel& channel, std::size_t frame,
                              std::int64_t timeout_ns) noexcept {
+    const std::int64_t forwarded =
+        channel.transport == TransportKind::RTU_OVER_TCP ? timeout_ns : 0;
     return answer_deadline_ns(
         channel.line,
-        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame);
+        first_byte_deadline_ns(channel.line, 0, frame, timeout_ns), frame,
+        forwarded);
 }
 
 }  // namespace
@@ -484,6 +489,8 @@ int exit_status(RunEnd end) noexcept {
             return EXIT_OK;
         case RunEnd::STALLED:
             return EXIT_STALL;
+        case RunEnd::LIMIT_SHORT:
+            return EXIT_LIMIT;
         case RunEnd::FAILED:
             break;
     }
@@ -540,7 +547,11 @@ public:
           // `assign_local` then gives the file's.
           scan_(std::make_unique<detail::ScanRunner>(
               hal, settings_.scan_period_ns.value_or(DEFAULT_SCAN_PERIOD_NS))),
-          runner_(scan_.get()) {}
+          runner_(scan_.get()) {
+        // Before any scan thread is made (D-410): set by a test's command
+        // line only.
+        scan_->assume_realtime_for_tests(settings_.assume_realtime_for_tests);
+    }
 
     ~Impl() {
         // The command thread first (DI 10): bounded, it closes its queues
@@ -675,6 +686,11 @@ private:
                                        Status& failure) noexcept;
     std::optional<RunEnd> retry_step(std::int64_t now,
                                      Status& failure) noexcept;
+    // A load past its checks, admitted by the HAL (DI 0.75), then refused
+    // or run (`run_loaded`).
+    std::optional<RunEnd> admit_and_run(std::int64_t now,
+                                        detail::LoadResult result,
+                                        Status& failure) noexcept;
     // A checked load, started and run (`start_loaded`, then `run_loop`).
     std::optional<RunEnd> run_loaded(std::int64_t now,
                                      detail::LoadResult result,
@@ -849,7 +865,18 @@ private:
     // loaded aside, planned, built aside, handed to the command thread and
     // the workers, acknowledged, then the old side freed.
     struct LiveReload {
-        enum class Step : std::uint8_t { LOADING, HOLDING, HANDING, RELEASING };
+        // The LOCAL steps (d2d-2; D-404), between HOLDING and HANDING for
+        // local channels: the ends, the pause and the lines kept, the
+        // record, the rebuild in place.
+        enum class Step : std::uint8_t {
+            LOADING,
+            HOLDING,
+            LOCAL_ENDING,
+            LOCAL_JOINING,
+            LOCAL_REBUILDING,
+            HANDING,
+            RELEASING
+        };
         Step step = Step::LOADING;
         std::uint64_t epoch = 0;
         std::int64_t started_ns = 0;
@@ -877,6 +904,18 @@ private:
         // worker's acknowledgement, logged once.
         bool deferred = false;
         bool handed = false;
+        // Local channels (D-404): what ends at step 1, the lines handed
+        // over, and what the rebuilt engine takes over.
+        detail::ChannelEnd local_end;
+        std::unique_ptr<detail::KeptLines> kept;
+        std::vector<detail::EngineCarry> carry;
+        bool paused_logged = false;
+        bool rebuilt_logged = false;
+        // The record failed after the ends (C++'s condition 6): the scan is
+        // rebuilt on the running configuration, and the channels of the
+        // outputs that ended (`reopens`) open again as reopens.
+        bool rolling_back = false;
+        std::vector<std::size_t> reopens;
     };
     void begin_reload(confstore::VersionNumber active,
                       const std::string& config_id, Trigger trigger) noexcept;
@@ -940,6 +979,12 @@ private:
     // After a start: the recovery's record, and the held file let go.
     void reload_settled() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
+    // The HAL's admission of a loaded version (DI 0.75), `running` being
+    // the configuration served or null; OK when there is no HAL or nothing
+    // was loaded.
+    [[nodiscard]] Status admit_loaded(
+        const CompiledConfig* running,
+        const detail::LoadResult& result) const noexcept;
     void refuse_reload(std::string_view reason) noexcept;
     // A reload of `active` (`config_id`) that failed for a reason that
     // passes (D-292): not a refusal. The running configuration stays,
@@ -959,6 +1004,62 @@ private:
                            detail::TargetRef target);
     [[nodiscard]] Status build_command_reload() noexcept;
     void offer_workers(std::int64_t now) noexcept;
+    // The reload of local channels in place (d2d-2; D-404, C++'s six
+    // conditions). At the load: what ends (step 0), what each channel takes
+    // over, and the lines planned to stay. Then, once the command thread
+    // holds: the ends; the pause; the record, the lines kept and the rest
+    // closed; the rebuild on the new configuration; the hand-over of the
+    // lines kept, before the rebuilt scan opens. Each sub-step polled, with
+    // its bound: past it, `reload_stalled`.
+    [[nodiscard]] Status prepare_local_reload() noexcept;
+    void begin_local_reload(std::int64_t now) noexcept;
+    [[nodiscard]] std::optional<RunEnd> reload_local(std::int64_t now) noexcept;
+    // reload_local's parts: whether a test holds it at `place`; a sub-step's
+    // INFO record, once; the ends (true once paused, or held); the rebuild
+    // (true once it ran, with `ended` set, or failed).
+    [[nodiscard]] bool held_at(DriverSettings::LocalHold place) const noexcept;
+    void log_local_step(bool& logged, std::string_view message,
+                        std::string_view message_id) noexcept;
+    [[nodiscard]] bool local_ending(std::int64_t now,
+                                    const ChannelThread* scan) noexcept;
+    [[nodiscard]] bool local_rebuilding(std::int64_t now, ChannelThread* scan,
+                                        std::optional<RunEnd>& ended) noexcept;
+    [[nodiscard]] std::optional<RunEnd> local_paused(std::int64_t now) noexcept;
+    // In a rebuild, between its prepared opener and its start: the lines
+    // kept handed over to `target`'s channels, and the channels `reopened`
+    // (a rollback's) opened as reopens.
+    void hand_kept_over(const CompiledConfig& target,
+                        std::span<const std::size_t> reopened) noexcept;
+    [[nodiscard]] std::optional<RunEnd> local_rebuilt(
+        std::int64_t now) noexcept;
+    // Whether a reload of local channels is past its ends and before its
+    // rebuilt scan took the lines over: the scan opens nothing and its
+    // watch does not count (C++'s condition 5).
+    [[nodiscard]] bool local_reloading() const noexcept;
+    // At a stop (`finish`), before its end: a local reload still ending its
+    // outputs that go is abandoned, the old engine running on, and the
+    // stop's end writes every output's `on_shutdown`, those already ended
+    // included, under the old record. One past its pause is driven to its
+    // rebuilt engine, by its own bounds, and adopted without the command
+    // thread: the record already names it, and the stop's end runs on it.
+    // The thread that did not get there in time, or null.
+    [[nodiscard]] ChannelThread* settle_local_reload(
+        std::int64_t until) noexcept;
+    // C++'s condition 6: the record of the new version failed once its
+    // outputs that go had ended. The command thread's side is withdrawn,
+    // and the scan is rebuilt on the running configuration: each channel
+    // with no output ended is handed back as it was, each with one is
+    // closed and opens again as a reopen (SCADA: safe, else as found,
+    // UNCERTAIN, journalled), logged at ERROR; then the reload passes.
+    [[nodiscard]] std::optional<RunEnd> roll_back_local(
+        std::int64_t now) noexcept;
+    // The rebuild of a local reload, on `target`, once the lines that stay
+    // are in `reload_->kept`: the rest closed, the lines handed over to
+    // `target`, the scan rebuilt with `carry`.
+    [[nodiscard]] std::optional<RunEnd> rebuild_local(
+        std::int64_t now, CompiledConfig& target,
+        std::span<detail::OrderLink* const> links, std::uint64_t epoch,
+        std::vector<detail::EngineCarry> carry) noexcept;
     void finish_reload(std::int64_t now) noexcept;
     // A reload of local I/O whose expanded file has the running file's
     // identity (`conf::expanded_identity`: the same text but for the outer
@@ -1036,14 +1137,15 @@ private:
     // Gives each channel of the loaded configuration to its owner's writer.
     [[nodiscard]] Status assign_channels() noexcept;
     // `assign_channels` for local I/O (107-c1b1): every channel to the scan
-    // thread, the writer of its owner, after refusing an output until
-    // 107-c2b (D-305).
+    // thread, the writer of its owner, after reporting each output that a
+    // channel not run leaves without a writer (D-305).
     [[nodiscard]] Status assign_local() noexcept;
     // `assign_channels` for protocol channels: each to its owner's writer.
     [[nodiscard]] Status assign_protocol() noexcept;
-    // Refuses a configuration with a local output until 107-c2b (D-305),
-    // naming the first; logs and fails the start.
-    [[nodiscard]] Status refuse_local_outputs() noexcept;
+    // Logs, at ERROR, each channel not run that has an output, naming its
+    // first: that output has no writer and no stop step (D-305). The start
+    // goes on; every other channel runs.
+    void report_unserved_outputs() noexcept;
     // The one owner every local channel writes, if any channel writes one;
     // fails the start for the main thread's owner or a second owner.
     [[nodiscard]] Status scan_owner_of(
@@ -1115,6 +1217,18 @@ private:
     // For the scan thread: each output's `<output>.failsafe`, which it
     // writes, and what control lost is read from (8.13.2; D-353). May throw
     // std::bad_alloc.
+    // The handles of every channel of `config` for the scan (its owner's
+    // tags), each with its order link from `links` (by channel; none past
+    // its end) and orders of `epoch`. May throw std::bad_alloc.
+    [[nodiscard]] Status scan_begins(const CompiledConfig& config,
+                                     std::optional<std::uint16_t> owner,
+                                     std::span<detail::OrderLink* const> links,
+                                     std::uint64_t epoch,
+                                     std::vector<detail::ScanBegin>& out);
+    // `control_attach_grace` of `config` as the scan's fail-safe table takes
+    // it, counted from the making of the scan's first engine.
+    [[nodiscard]] std::int64_t scan_grace_ns(
+        const CompiledConfig& config) const noexcept;
     [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
                                          std::optional<std::uint16_t> owner,
                                          detail::ScanBegin& out);
@@ -1305,6 +1419,9 @@ private:
     std::int64_t applied_ns_ = 0;
     // When the process attached to the generation, by `clock_`.
     std::int64_t attached_ns_ = 0;
+    // What of `control_attach_grace` the load had used when the scan's first
+    // engine was given it; a rebuild keeps that engine's attach (D-404).
+    std::int64_t grace_used_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
     // The connections the workers kept at the last stop of a generation
@@ -1345,6 +1462,10 @@ private:
     // shared by every channel's log (D-322); none for local I/O.
     detail::SpaceNames space_names_;
     const Hal* hal_ = nullptr;
+    // The fallbacks of a hand-over taken in this process (D-404; 11.3).
+    std::uint64_t handover_failures_ = 0;
+    // A stop settles a local reload (`settle_local_reload`): no test hold.
+    bool settling_ = false;
     // The next of DriverSettings::scan_retimes to ask for (tests only).
     std::size_t next_retime_ = 0;
     TransportFactory transports_;
@@ -1367,6 +1488,9 @@ private:
     // (the memory bound), and the recovery onto the held file (D-223).
     bool fallback_memory_ = false;
     bool recovering_ = false;
+    // A configuration has been served since the process started: a later
+    // admission refused is a refused version, not a refused start.
+    bool served_once_ = false;
     // A load that keeps failing for a reason that passes (D-320), and an
     // episode kept through the recovery of 11B, which applies the running
     // configuration, not the one failing.
@@ -2158,9 +2282,7 @@ Status Driver::Impl::begin_workers() noexcept {
 }
 
 Status Driver::Impl::assign_local() noexcept {
-    if (Status refused = refuse_local_outputs(); !refused.ok()) {
-        return refused;
-    }
+    report_unserved_outputs();
     if (config_->channels.empty()) {
         return {};
     }
@@ -2213,34 +2335,32 @@ Status Driver::Impl::assign_local() noexcept {
     return make_links();
 }
 
-Status Driver::Impl::refuse_local_outputs() noexcept {
+void Driver::Impl::report_unserved_outputs() noexcept {
     // Outputs are served on the simulator only, on the scan thread. A channel
-    // its backend does not run (`gpio`, `iio`, a helper's) has no writer and no
-    // stop step for its lines, so a configuration with an output there is
-    // refused, before any channel is given or opened (D-305, D-355; #525).
+    // its backend does not run (`gpio`, `iio`, a helper's) is not opened, so
+    // an output there has no writer and no stop step: its lines are left to
+    // the hardware. That is said once per channel at each start, at ERROR,
+    // and the start goes on with that channel not run, as a disabled one,
+    // and every other channel running (D-305, amended by the committee's
+    // ruling on 107-e2 Q5; D-355; #525). Stage 7 refuses each such output
+    // (CF-671), so only a tree active before an upgrade reaches here.
     for (const CompiledChannel& channel : config_->channels) {
         if (channel.not_run.empty()) {
             continue;
         }
         for (const CompiledDevice& device : channel.devices) {
             if (!device.outputs.empty()) {
-                const std::string& name = device.outputs.front().name;
                 log(LogLevel::ERROR,
-                    "an output of this channel is not served yet",
+                    "an output of this channel is not served: its lines are "
+                    "not driven",
                     {{"MESSAGE_ID", "io-outputs-not-served"},
-                     {"OUTPUT", name},
+                     {"OUTPUT", device.outputs.front().name},
                      {"CHANNEL", channel.name},
                      {"REASON", channel.not_run}});
-                return fail_start({StatusCode::FAILED_PRECONDITION,
-                                   "outputs of this channel are not served "
-                                   "yet"},
-                                  "output " + name +
-                                      ": its channel serves no outputs yet; "
-                                      "the configuration is refused");
+                break;
             }
         }
     }
-    return {};
 }
 
 Status Driver::Impl::scan_owner_of(
@@ -2354,29 +2474,15 @@ Status Driver::Impl::begin_local() noexcept {
     }
     std::vector<detail::ScanBegin> begins;
     try {
-        begins.reserve(config_->channels.size());
-        std::size_t index = 0;
-        for (const CompiledChannel& channel : config_->channels) {
-            detail::ScanBegin each;
-            Status resolved = resolve(channel, scan->owner(), each.points);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            resolved = resolve_system(channel, scan->owner(), each.system);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            resolved = resolve_outputs(channel, scan->owner(), each);
-            if (!resolved.ok()) {
-                return resolved;
-            }
-            if (index < links_.size()) {  // none without sources
-                each.link = links_[index].get();
-                each.generation = order_generation_;
-                each.config_epoch = config_epoch_;
-            }
-            ++index;
-            begins.push_back(std::move(each));
+        std::vector<detail::OrderLink*> links;
+        links.reserve(links_.size());
+        for (const std::unique_ptr<detail::OrderLink>& link : links_) {
+            links.push_back(link.get());
+        }
+        const Status resolved =
+            scan_begins(*config_, scan->owner(), links, config_epoch_, begins);
+        if (!resolved.ok()) {
+            return resolved;
         }
     } catch (const std::bad_alloc&) {
         return fail_start({StatusCode::RESOURCE_EXHAUSTED, "out of memory"},
@@ -2384,10 +2490,47 @@ Status Driver::Impl::begin_local() noexcept {
     }
     // The grace runs from the attach (8.13.2, rule 3): the load since then
     // is a part of it.
-    const std::int64_t attached_for = clock_->monotonic_ns() - attached_ns_;
-    scan->begin(std::move(begins),
-                std::max<std::int64_t>(
-                    config_->control_attach_grace_ns - attached_for, 0));
+    grace_used_ns_ = clock_->monotonic_ns() - attached_ns_;
+    scan->begin(std::move(begins), scan_grace_ns(*config_));
+    return {};
+}
+
+std::int64_t Driver::Impl::scan_grace_ns(
+    const CompiledConfig& config) const noexcept {
+    return std::max<std::int64_t>(
+        config.control_attach_grace_ns - grace_used_ns_, 0);
+}
+
+Status Driver::Impl::scan_begins(const CompiledConfig& config,
+                                 std::optional<std::uint16_t> owner,
+                                 std::span<detail::OrderLink* const> links,
+                                 std::uint64_t epoch,
+                                 std::vector<detail::ScanBegin>& out) {
+    out.clear();
+    out.reserve(config.channels.size());
+    std::size_t index = 0;
+    for (const CompiledChannel& channel : config.channels) {
+        detail::ScanBegin each;
+        Status resolved = resolve(channel, owner, each.points);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        resolved = resolve_system(channel, owner, each.system);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        resolved = resolve_outputs(channel, owner, each);
+        if (!resolved.ok()) {
+            return resolved;
+        }
+        if (index < links.size()) {  // none without sources
+            each.link = links[index];
+            each.generation = order_generation_;
+            each.config_epoch = epoch;
+        }
+        ++index;
+        out.push_back(std::move(each));
+    }
     return {};
 }
 
@@ -2471,14 +2614,7 @@ bool Driver::Impl::serves_local_outputs() const noexcept {
     if (!scan_ || config_ == nullptr) {
         return false;
     }
-    return std::ranges::any_of(
-        config_->channels, [](const CompiledChannel& channel) {
-            return channel.enabled && channel.not_run.empty() &&
-                   std::ranges::any_of(
-                       channel.devices, [](const CompiledDevice& device) {
-                           return device.enabled && !device.outputs.empty();
-                       });
-        });
+    return std::ranges::any_of(config_->channels, serves_outputs);
 }
 
 ChannelThread* Driver::Impl::await_local_end(std::int64_t until) noexcept {
@@ -2791,6 +2927,13 @@ void Driver::Impl::apply_scan_retimes() noexcept {
 }
 
 ChannelThread* Driver::Impl::stalled(std::int64_t now) noexcept {
+    if (local_reloading()) {
+        // No scan runs between the pause and the rebuild's first cycle
+        // (C++'s condition 5): its progress is measured from the rebuild,
+        // and the reload's own bounds hold meanwhile.
+        watch_.start(workers_.size(), now);
+        return nullptr;
+    }
     watched_.clear();  // keeps its capacity: one entry per worker
     for (const ChannelThread* worker : workers_) {
         watched_.push_back(detail::Watched{.progress = worker->progress(),
@@ -2926,6 +3069,14 @@ RunEnd Driver::Impl::finish(RunEnd end) noexcept {
     const bool began = !command_ || command_->begin_stop();
     withdraw_command_reload();
     const std::int64_t until = add(scada::monotonic_ns(), stop_budget_ns_);
+    // A reload of local channels in progress is settled first, so that the
+    // stop's end below runs on an engine that cycles and writes every
+    // output's `on_shutdown` (the lead: a pause never skips a fail-safe
+    // path).
+    if (ChannelThread* const stuck = settle_local_reload(until);
+        stuck != nullptr) {
+        return overrun(*stuck, end);
+    }
     if (serves_local_outputs()) {
         // D-305: the command thread is joined first, so that no order is
         // admitted any more; then the scan writes each output's
@@ -3188,7 +3339,7 @@ detail::ChannelEnd Driver::Impl::unread_end(std::string_view reason,
         {{"MESSAGE_ID", "io-generation-unread"},
          {"REASON", reason},
          {"DETAIL", detail}});
-    detail::ChannelEnd end{.every = true, .gone = {}};
+    detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
     try {
         end.gone = detail::served_outputs(*config_);
     } catch (const std::bad_alloc&) {
@@ -3200,11 +3351,23 @@ detail::ChannelEnd Driver::Impl::unread_end(std::string_view reason,
 detail::ChannelEnd Driver::Impl::new_version_end(
     const NewRead& read, std::int64_t retiring_ns) noexcept {
     if (read.same) {
-        return {};
+        detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
+        if (hal_ == nullptr) {
+            return end;
+        }
+        // The same file: each channel hands its lines over to itself, as
+        // the backend classifies them (D-404), which ends no output.
+        try {
+            end.gone =
+                detail::gone_lines(*config_, *config_, *hal_, end.handovers);
+        } catch (const std::bad_alloc&) {
+            return unread_end("unreadable", "out of memory");
+        }
+        return end;
     }
     if (read.none) {
         // The process has no channel in the new version (13.7).
-        detail::ChannelEnd end{.every = true, .gone = {}};
+        detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
         try {
             end.gone = detail::served_outputs(*config_);
         } catch (const std::bad_alloc&) {
@@ -3241,9 +3404,29 @@ detail::ChannelEnd Driver::Impl::new_version_end(
         result->loaded.config == nullptr) {
         return unread_end("unreadable", result->loaded.reason);
     }
+    if (hal_ != nullptr) {
+        // The HAL's admission, before D-404's step 0: a version the process
+        // cannot run cannot be used, and every output takes its on_shutdown
+        // (13.5's rule for a file that cannot be used; DI 0.75).
+        if (const Status admitted =
+                hal_->admit(config_, *result->loaded.config);
+            !admitted.ok()) {
+            return unread_end("refused", admitted.message());
+        }
+    }
     try {
-        return {.every = false,
-                .gone = detail::gone_outputs(*config_, *result->loaded.config)};
+        detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
+        if (hal_ != nullptr) {
+            // Classified now, before any output ends (D-404's step 0): an
+            // output whose line is REPLACE, or that no line of the new
+            // channel keeps, ends with the gone ones under the old record,
+            // so that no crash leaves its line undriven by the stop step.
+            end.gone = detail::gone_lines(*config_, *result->loaded.config,
+                                          *hal_, end.handovers);
+        } else {
+            end.gone = detail::gone_outputs(*config_, *result->loaded.config);
+        }
+        return end;
     } catch (const std::bad_alloc&) {
         return unread_end("unreadable", "out of memory");
     }
@@ -3262,6 +3445,7 @@ bool Driver::Impl::plan_kept() noexcept {
         auto planned =
             std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
         planned->plan(*config_, staying);
+        planned->correspond(std::move(local_end_.handovers));
         planned_lines_ = std::move(planned);
         return true;
     } catch (const std::bad_alloc&) {
@@ -3288,11 +3472,33 @@ void Driver::Impl::poll_local(std::int64_t now) noexcept {
     // No line opens before the stop step can know whose it is.
     const bool recorded = running_recorded(now);
     if (recorded && kept_lines_) {
-        // Back to back with the open below (13.5).
+        // After the running record (D-354; D-404's step 5), back to back
+        // with the open below (13.5): each channel held is handed over,
+        // or takes the fallback and opens as a reopen.
+        kept_lines_->reconfigure(*config_, handover_failures_);
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
+        // The seeds before the states (hazard 5 of D-404): the scan reads
+        // them once it sees a state handed over.
+        for (const detail::KeptLines::SeedAt& seeded :
+             kept_lines_->take_seeds()) {
+            scan_->seed(seeded.place, seeded.seed);
+        }
+        for (detail::KeptLines::Handed& handed : kept_lines_->take_handed()) {
+            std::unique_ptr<HalChannelState> left =
+                scan_->adopt_handed(handed.index, std::move(handed.state));
+            if (left != nullptr && handed.index < config_->channels.size()) {
+                // Not taken: its lines are released, never leaked (13.5).
+                hal_->close_channel(config_->channels[handed.index], *left);
+            }
+        }
         kept_lines_->close();
         kept_lines_.reset();
     }
-    (void)scan_->poll(now, recorded);
+    // Tests only: a move held, so that a reload finds it MOVING (d2d-2).
+    const bool moves = !settings_.move_hold || !settings_.move_hold();
+    (void)scan_->poll(now, recorded && !local_reloading(), moves);
     log_end_failures();
     apply_scan_retimes();
 }
@@ -3310,7 +3516,7 @@ void Driver::Impl::log_end_failures() noexcept {
 }
 
 detail::ChannelEnd Driver::Impl::local_end() const noexcept {
-    detail::ChannelEnd end{.every = true, .gone = {}};
+    detail::ChannelEnd end{.every = true, .gone = {}, .handovers = {}};
     if (!fallback_.has_value() || fallback_->loaded.config == nullptr) {
         return end;
     }
@@ -4156,6 +4362,14 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     if (!status.ok()) {
         return status;
     }
+    if (kept_lines_ && scan_) {
+        // Before the first open (poll_local): a channel whose device went
+        // away while its lines were held is opened as a REOPEN, so that the
+        // scan takes it over as one (D-351).
+        for (const std::size_t index : kept_lines_->reopens()) {
+            scan_->reopen_next(index);
+        }
+    }
     running_id_ = config_->config_id;
     running_hash_ = config_->config_hash;
     // `config_id` and `config_state` 1 once every channel has its writer,
@@ -4203,6 +4417,10 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     fallback_applied();
     reload_settled();
     waiting_for(RUNNING_STATUS, LogLevel::INFO, "driver-ready");
+    served_once_ = true;
+    if (settings_.served) {
+        settings_.served();
+    }
     return {};
 }
 
@@ -4431,6 +4649,32 @@ void Driver::Impl::refuse_reload(std::string_view reason) noexcept {
     reload_.reset();  // last: `config_id` may be the reload's own
 }
 
+Status Driver::Impl::admit_loaded(
+    const CompiledConfig* running,
+    const detail::LoadResult& result) const noexcept {
+    if (hal_ == nullptr || result.loaded.outcome != LoadOutcome::LOADED ||
+        result.loaded.config == nullptr) {
+        return {};
+    }
+    return hal_->admit(running, *result.loaded.config);
+}
+
+namespace {
+
+// `loaded` refused for `why`, its configuration dropped; without memory for
+// the reason, the refusal's own.
+void refused_by(Loaded& loaded, const Status& why) noexcept {
+    loaded.outcome = LoadOutcome::REFUSED;
+    loaded.config.reset();
+    try {
+        loaded.reason = std::string(why.message());
+    } catch (const std::bad_alloc&) {
+        loaded.reason.clear();
+    }
+}
+
+}  // namespace
+
 void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     if (active_number() != reload_->active) {
         // A newer active came during the load (B2): this one is dropped,
@@ -4455,11 +4699,21 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         refuse_reload(reason);
         return;
     }
+    // The HAL's admission, before the plan and the build (DI 0.75): the
+    // running configuration stays.
+    if (const Status admitted = admit_loaded(config_, result); !admitted.ok()) {
+        refuse_reload(admitted.message());
+        return;
+    }
     reload_->loaded_ns = scada::monotonic_ns();
     reload_->config = std::move(result.loaded.config);
     reload_->file_bytes = result.loaded.file_bytes;
     reload_->config_id = result.loaded.config_id;
     reload_->context = std::move(result.context);
+    // An identical file, or one whose period alone changed, is a re-time:
+    // no channel ends, nothing is written, orders in flight carry over (DI
+    // 12's row of the scan period; 13.1; D-324). Every other change of
+    // local I/O is handed over by a rebuild in place (D-404).
     if (identical_local_reload()) {
         const std::int64_t now = scada::monotonic_ns();
         // The record first, then the new version (13.4): after a crash
@@ -4497,6 +4751,13 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         pass_or_refuse_reload(built);
         return;
     }
+    if (scan_) {
+        const Status local = prepare_local_reload();
+        if (!local.ok()) {
+            pass_or_refuse_reload(local);
+            return;
+        }
+    }
     const std::int64_t now = scada::monotonic_ns();
     reload_->built_ns = now;
     if (command_ && reload_->command) {
@@ -4514,18 +4775,427 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         reload_->deadline_ns = add(now, COMMAND_RELOAD_LIMIT_NS);
         return;
     }
+    if (scan_) {
+        begin_local_reload(now);
+        return;
+    }
     offer_workers(now);
+}
+
+namespace {
+
+// The bounds of a local reload's sub-steps (C++'s condition 1): the ends
+// of the outputs that go have LocalStop's own bound (its `step_end` answers
+// once it passed); the pause, the joins and the rebuild each have a second
+// more than the scan's stall limit.
+constexpr std::int64_t LOCAL_END_BOUND_NS = 500'000'000;
+constexpr std::int64_t LOCAL_STEP_SLACK_NS = 1'000'000'000;
+
+// What each channel of `config` takes back of its own engine at a rollback
+// (C++'s condition 6): all of its own, but those `reopened` say, which start
+// as at a start. May throw std::bad_alloc.
+template <class Reopened>
+std::vector<detail::EngineCarry> own_carry(const CompiledConfig& config,
+                                           const Reopened& reopened) {
+    std::vector<detail::EngineCarry> carry(config.channels.size());
+    for (std::uint32_t channel = 0; channel < config.channels.size();
+         ++channel) {
+        if (reopened(channel)) {
+            continue;
+        }
+        const CompiledChannel& each = config.channels[channel];
+        detail::EngineCarry& own = carry[channel];
+        own.old_channel = channel;
+        for (std::uint32_t device = 0; device < each.devices.size(); ++device) {
+            own.old_devices.push_back(device);
+            for (std::size_t point = 0;
+                 point < each.devices[device].points.size(); ++point) {
+                own.old_points.push_back(
+                    static_cast<std::uint32_t>(own.old_points.size()));
+            }
+        }
+    }
+    return carry;
+}
+
+}  // namespace
+
+Status Driver::Impl::prepare_local_reload() noexcept {
+    LiveReload& reload = *reload_;
+    if (hal_ == nullptr || owned_ == nullptr || config_ != owned_.get()) {
+        return {StatusCode::FAILED_PRECONDITION,
+                "local channels reload only from the store"};
+    }
+    try {
+        // Step 0 (D-404): classified now, before any output ends.
+        reload.local_end =
+            detail::ChannelEnd{.every = false, .gone = {}, .handovers = {}};
+        reload.local_end.gone = detail::gone_lines(
+            *config_, *reload.config, *hal_, reload.local_end.handovers);
+        reload.carry =
+            detail::engine_carry(reload.plan, *config_, *reload.config);
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [&reload](const OutputAt& place) {
+            return std::ranges::find(reload.local_end.gone, place) !=
+                   reload.local_end.gone.end();
+        });
+        reload.kept =
+            std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
+        reload.kept->plan(*config_, staying);
+    } catch (const std::bad_alloc&) {
+        reload.kept.reset();
+        return {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    return {};
+}
+
+void Driver::Impl::begin_local_reload(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // Every order in flight is answered by the old engine's end, before the
+    // scan pauses (C++'s condition 2).
+    if (!scan_->begin_end(now, LOCAL_END_BOUND_NS, reload.local_end,
+                          end_failures_)) {
+        // No engine yet, or an end begun: the reload passes, tried again.
+        withdraw_command_reload();
+        pass_reload(reload.active, reload.config_id,
+                    "the scan cannot end the outputs that go now");
+        return;
+    }
+    // The ends took what they need of it: the lines each channel hands over
+    // are the plan's now.
+    reload.kept->correspond(std::move(reload.local_end.handovers));
+    reload.step = LiveReload::Step::LOCAL_ENDING;
+    reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+    log(LogLevel::INFO, "the local outputs that go end before the rebuild",
+        {{"MESSAGE_ID", "io-reload-ending"},
+         {"CONFIG_ID", reload.config_id},
+         {"OUTPUTS_ENDING", std::to_string(reload.local_end.gone.size())}});
+}
+
+ChannelThread* Driver::Impl::settle_local_reload(std::int64_t until) noexcept {
+    if (reload_ == nullptr || !scan_) {
+        return nullptr;
+    }
+    if (reload_->step == LiveReload::Step::LOCAL_ENDING) {
+        // The old engine still cycles: its end of the outputs that go gives
+        // way to the stop's, which ends every output.
+        scan_->abandon_end();
+        reload_.reset();
+        return nullptr;
+    }
+    settling_ = true;
+    while (local_reloading()) {
+        const std::int64_t now = scada::monotonic_ns();
+        (void)scan_->poll(now, false);
+        if (const std::optional<RunEnd> ended = reload_local(now);
+            ended.has_value() || now >= until) {
+            return workers_.empty() ? nullptr : workers_.front();
+        }
+        if (reload_ == nullptr) {
+            return nullptr;  // rolled back: the old configuration runs
+        }
+        if (ctx_ != nullptr) {
+            (void)beat();
+        }
+        pause_for(std::min(until - now, LOCAL_END_STEP_NS));
+    }
+    if (reload_ != nullptr && reload_->step == LiveReload::Step::HANDING) {
+        finish_reload(scada::monotonic_ns());
+    }
+    return nullptr;
+}
+
+bool Driver::Impl::local_reloading() const noexcept {
+    if (reload_ == nullptr) {
+        return false;
+    }
+    const LiveReload::Step step = reload_->step;
+    return step == LiveReload::Step::LOCAL_JOINING ||
+           step == LiveReload::Step::LOCAL_REBUILDING;
+}
+
+bool Driver::Impl::held_at(DriverSettings::LocalHold place) const noexcept {
+    return !settling_ && settings_.local_reload_hold &&
+           settings_.local_reload_hold(place);
+}
+
+void Driver::Impl::log_local_step(bool& logged, std::string_view message,
+                                  std::string_view message_id) noexcept {
+    if (std::exchange(logged, true)) {
+        return;
+    }
+    log(LogLevel::INFO, message,
+        {{"MESSAGE_ID", message_id}, {"CONFIG_ID", reload_->config_id}});
+}
+
+std::optional<RunEnd> Driver::Impl::reload_local(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    ChannelThread* const scan = workers_.empty() ? nullptr : workers_.front();
+    std::optional<RunEnd> ended;
+    bool moved = false;
+    switch (reload.step) {
+        case LiveReload::Step::LOCAL_ENDING:
+            moved = local_ending(now, scan);
+            break;
+        case LiveReload::Step::LOCAL_JOINING:
+            if (scan_->paused()) {
+                log_local_step(reload.paused_logged,
+                               "the scan paused for the reload",
+                               "io-reload-paused");
+                if (held_at(DriverSettings::LocalHold::PAUSED)) {
+                    return std::nullopt;  // tests only
+                }
+                return local_paused(now);
+            }
+            break;
+        case LiveReload::Step::LOCAL_REBUILDING:
+            if (local_rebuilding(now, scan, ended)) {
+                return ended;
+            }
+            break;
+        default:
+            return std::nullopt;
+    }
+    if (!moved && now > reload.deadline_ns) {
+        return reload_stalled(scan, "the scan thread");
+    }
+    return std::nullopt;
+}
+
+bool Driver::Impl::local_ending(std::int64_t now,
+                                const ChannelThread* scan) noexcept {
+    LiveReload& reload = *reload_;
+    if (held_at(DriverSettings::LocalHold::ENDING)) {
+        // Tests only: held, with no bound meanwhile.
+        reload.deadline_ns = add(now, LOCAL_END_BOUND_NS + LOCAL_STEP_SLACK_NS);
+        return true;
+    }
+    if (scan_->step_end(now) && scan_->pause()) {
+        reload.step = LiveReload::Step::LOCAL_JOINING;
+        reload.deadline_ns =
+            add(now, (scan == nullptr ? 0 : scan->stall_limit_ns()) +
+                         LOCAL_STEP_SLACK_NS);
+        return true;
+    }
+    return false;
+}
+
+bool Driver::Impl::local_rebuilding(std::int64_t now, ChannelThread* scan,
+                                    std::optional<RunEnd>& ended) noexcept {
+    LiveReload& reload = *reload_;
+    if (!scan_->rebuilding()) {
+        log_local_step(reload.rebuilt_logged,
+                       "the scan runs rebuilt for the reload",
+                       "io-reload-rebuilt");
+        if (!held_at(DriverSettings::LocalHold::REBUILT)) {
+            ended = local_rebuilt(now);
+        }
+        return true;
+    }
+    if (scan != nullptr && scan->returned()) {
+        // The rebuild failed on the scan thread (C++ (f)): the old sinks
+        // published the stop, and no cycle carries the ends. The run ends
+        // at once as the stall rule ends it; the stop step drives every
+        // output of the record (D-404).
+        log(LogLevel::ERROR, "the scan cannot be rebuilt for the reload",
+            {{"MESSAGE_ID", "io-reload-rebuild-failed"},
+             {"REASON", scan->failure().message()}});
+        ended = reload_stalled(scan, "the scan's rebuild");
+        return true;
+    }
+    return false;
+}
+
+std::optional<RunEnd> Driver::Impl::local_paused(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // The record first (13.4; D-354): from here on the stop step finds the
+    // new version, whose outputs the lines kept belong to. The ends above
+    // ran under the old record.
+    if ((!settings_.running_dir.empty() &&
+         !record_running(reload.config_id, now)) ||
+        (settings_.local_record_fault && settings_.local_record_fault())) {
+        return roll_back_local(now);
+    }
+    return rebuild_local(now, *reload.config, reload.links, reload.epoch,
+                         std::move(reload.carry));
+}
+
+std::optional<RunEnd> Driver::Impl::roll_back_local(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    withdraw_command_reload();
+    reload.rolling_back = true;
+    std::vector<detail::EngineCarry> carry;
+    std::vector<detail::OrderLink*> links;
+    try {
+        reload.reopens.clear();
+        for (const OutputAt& place : reload.local_end.gone) {
+            if (std::ranges::find(reload.reopens, place.channel) ==
+                reload.reopens.end()) {
+                reload.reopens.push_back(place.channel);
+            }
+        }
+        const auto reopened = [&reload](std::size_t channel) {
+            return std::ranges::find(reload.reopens, channel) !=
+                   reload.reopens.end();
+        };
+        // The running configuration's own lines: every one SAME.
+        std::vector<detail::LineHandOver> handovers;
+        (void)detail::gone_lines(*config_, *config_, *hal_, handovers);
+        std::erase_if(handovers, [&](const detail::LineHandOver& each) {
+            return reopened(each.old_channel);
+        });
+        std::vector<OutputAt> staying = detail::served_outputs(*config_);
+        std::erase_if(staying, [&](const OutputAt& place) {
+            return reopened(place.channel);
+        });
+        auto kept =
+            std::make_unique<detail::KeptLines>(*hal_, *clock_, main_queue_);
+        kept->plan(*config_, staying);
+        kept->correspond(std::move(handovers));
+        reload.kept = std::move(kept);
+        carry = own_carry(*config_, reopened);
+        links.reserve(links_.size());
+        for (const std::unique_ptr<detail::OrderLink>& link : links_) {
+            links.push_back(link.get());
+        }
+    } catch (const std::bad_alloc&) {
+        return reload_stalled(workers_.front(), "the rollback of the reload");
+    }
+    return rebuild_local(now, *owned_, links, config_epoch_, std::move(carry));
+}
+
+std::optional<RunEnd> Driver::Impl::rebuild_local(
+    std::int64_t now, CompiledConfig& target,
+    std::span<detail::OrderLink* const> links, std::uint64_t epoch,
+    std::vector<detail::EngineCarry> carry) noexcept {
+    LiveReload& reload = *reload_;
+    // The helpers joined, the lines that stay taken over with their levels
+    // and seeds; then the end's journal, and every other channel closed.
+    scan_->keep(*reload.kept);
+    (void)scan_->finish_reload_end();
+    reload.kept->hand_over(target);
+    std::vector<detail::ScanBegin> begins;
+    Status made{};
+    try {
+        auto* const thread =
+            dynamic_cast<detail::ScanThread*>(workers_.front());
+        if (thread == nullptr) {
+            panic("local I/O's worker is not its scan thread");
+        }
+        made = scan_begins(target, thread->owner(), links, epoch, begins);
+    } catch (const std::bad_alloc&) {
+        made = {StatusCode::RESOURCE_EXHAUSTED, "out of memory"};
+    }
+    if (made.ok()) {
+        made = scan_->prepare_rebuild(target.channels);
+    }
+    if (made.ok()) {
+        // Before the rebuilt scan's first cycle (D-404's step 5): each
+        // channel held is handed over into the new opener's slot, or takes
+        // the fallback and opens as a reopen, the seeds before the states
+        // (hazard 5); a channel served with no state for a cycle would show
+        // its points as not open.
+        hand_kept_over(target,
+                       reload.rolling_back
+                           ? std::span<const std::size_t>(reload.reopens)
+                           : std::span<const std::size_t>{});
+        if (settings_.local_rebuild_fault && settings_.local_rebuild_fault()) {
+            begins.clear();  // tests only: a build the scan thread fails
+        }
+        made = scan_->start_rebuild(
+            target.channels, std::move(begins), std::move(carry),
+            target.io_priority.value_or(0), nullptr, scan_grace_ns(target));
+    }
+    if (!made.ok()) {
+        // The scan is paused with its lines given up: no way back but the
+        // stall rule's (D-404, C++'s condition 6 covers the record only).
+        log(LogLevel::ERROR, "the scan cannot be rebuilt for the reload",
+            {{"MESSAGE_ID", "io-reload-rebuild-failed"},
+             {"REASON", made.message()}});
+        return reload_stalled(workers_.front(), "the scan's rebuild");
+    }
+    reload.step = LiveReload::Step::LOCAL_REBUILDING;
+    reload.deadline_ns =
+        add(now, workers_.front()->stall_limit_ns() + LOCAL_STEP_SLACK_NS);
+    return std::nullopt;
+}
+
+void Driver::Impl::hand_kept_over(
+    const CompiledConfig& target,
+    std::span<const std::size_t> reopened) noexcept {
+    LiveReload& reload = *reload_;
+    detail::KeptLines& kept = *reload.kept;
+    kept.reconfigure(target, handover_failures_);
+    for (const std::size_t index : kept.reopens()) {
+        scan_->reopen_next(index);
+    }
+    for (const std::size_t index : reopened) {
+        scan_->reopen_next(index);
+    }
+    for (const detail::KeptLines::SeedAt& seeded : kept.take_seeds()) {
+        scan_->seed(seeded.place, seeded.seed);
+    }
+    for (detail::KeptLines::Handed& handed : kept.take_handed()) {
+        std::unique_ptr<HalChannelState> left =
+            scan_->adopt_handed(handed.index, std::move(handed.state));
+        if (left != nullptr && handed.index < target.channels.size()) {
+            hal_->close_channel(target.channels[handed.index], *left);
+        }
+    }
+    kept.close();
+    reload.kept.reset();
+}
+
+std::optional<RunEnd> Driver::Impl::local_rebuilt(std::int64_t now) noexcept {
+    LiveReload& reload = *reload_;
+    // The rebuilt scan runs, with the lines kept (`hand_kept_over`); its
+    // opener opens the rest once `poll_local` lets it.
+    if (reload.rolling_back) {
+        (void)scan_->release_retired();
+        log(LogLevel::ERROR,
+            "the reload's record could not be written after its outputs "
+            "ended: the running configuration is rebuilt, those outputs "
+            "reopened",
+            {{"MESSAGE_ID", "io-reload-rolled-back"},
+             {"CONFIG_ID", reload.config_id},
+             {"RUNNING_CONFIG_ID", running_id_},
+             {"CHANNELS_REOPENED", std::to_string(reload.reopens.size())}});
+        pass_reload(reload.active, reload.config_id,
+                    "the new version cannot be recorded for the stop step");
+        return std::nullopt;
+    }
+    const std::int64_t old_period_ns = scan_period_of(*config_);
+    const std::int64_t new_period_ns = scan_period_of(*reload.config);
+    if (new_period_ns != old_period_ns) {
+        retime_scan(old_period_ns, new_period_ns);
+    }
+    // Counted as handed over (C++'s condition 4): the command thread is
+    // released next, with no worker to wait for.
+    reload.step = LiveReload::Step::HANDING;
+    reload.deadline_ns = now;
+    if (settling_) {
+        // A stop: the command thread is stopped, its side withdrawn; the
+        // stop adopts the reload itself (`settle_local_reload`).
+        return std::nullopt;
+    }
+    return reload_handing(now);
 }
 
 Status Driver::Impl::build_reload() noexcept {
     LiveReload& reload = *reload_;
     const CompiledConfig& now = *reload.config;
     try {
-        reload.workers.assign(now.channels.size(), nullptr);
-        reload.handovers.resize(now.channels.size());
+        // Local channels: no worker per channel, and no hand-over (C++'s
+        // condition 4); `reload_handing` then waits for none.
+        reload.workers.assign(scan_ ? 0 : now.channels.size(), nullptr);
+        reload.handovers.resize(scan_ ? 0 : now.channels.size());
         reload.links.assign(now.channels.size(), nullptr);
         for (const ChannelPlan& channel : reload.plan.channels) {
-            if (channel.old_index >= workers_.size() ||
+            // One worker per channel, but local I/O's one scan thread for
+            // all of them (C++'s condition 4).
+            const std::size_t old_channels =
+                scan_ ? config_->channels.size() : workers_.size();
+            if (channel.old_index >= old_channels ||
                 channel.new_index >= now.channels.size()) {
                 return {StatusCode::INVALID_ARGUMENT,
                         "the plan does not pair with the workers"};
@@ -4540,13 +5210,15 @@ Status Driver::Impl::build_reload() noexcept {
                 return {StatusCode::FAILED_PRECONDITION,
                         "a channel enabled or disabled is not reloaded live"};
             }
-            reload.workers[channel.new_index] = workers_[channel.old_index];
+            if (!scan_) {
+                reload.workers[channel.new_index] = workers_[channel.old_index];
+            }
             if (channel.old_index < links_.size()) {
                 reload.links[channel.new_index] =
                     links_[channel.old_index].get();
             }
         }
-        for (std::size_t channel = 0; channel < now.channels.size();
+        for (std::size_t channel = 0; channel < now.channels.size() && !scan_;
              ++channel) {
             const Status built = build_handover(channel);
             if (!built.ok()) {
@@ -4648,10 +5320,13 @@ Status Driver::Impl::build_command_reload() noexcept {
                 const CompiledDevice& owner = compiled.devices[device];
                 for (std::uint32_t point = 0; point < owner.points.size();
                      ++point) {
-                    add_reload_target(owner,
-                                      detail::TargetRef{.channel = channel,
-                                                        .device = device,
-                                                        .point = point});
+                    // Local I/O's targets are scanned, as at the start:
+                    // an input is read by the next cycle (13.2).
+                    add_reload_target(
+                        owner, detail::TargetRef{.channel = channel,
+                                                 .device = device,
+                                                 .point = point,
+                                                 .scanned = scan_ != nullptr});
                 }
             }
         }
@@ -4727,11 +5402,19 @@ std::optional<RunEnd> Driver::Impl::reload_step(std::int64_t now) noexcept {
         }
         case LiveReload::Step::HOLDING:
             if (command_->holding_epoch() == reload.epoch) {
-                offer_workers(now);
+                if (scan_) {
+                    begin_local_reload(now);
+                } else {
+                    offer_workers(now);
+                }
             } else if (now > reload.deadline_ns) {
                 return reload_stalled(nullptr, "the command thread");
             }
             return std::nullopt;
+        case LiveReload::Step::LOCAL_ENDING:
+        case LiveReload::Step::LOCAL_JOINING:
+        case LiveReload::Step::LOCAL_REBUILDING:
+            return reload_local(now);
         case LiveReload::Step::HANDING:
             return reload_handing(now);
         case LiveReload::Step::RELEASING:
@@ -4816,6 +5499,9 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
                 " until restart",
             {{"MESSAGE_ID", "driver-pending-writes-capped"},
              {"CHANNEL", config_->channels[capped.channel].name}});
+    }
+    if (settings_.served) {
+        settings_.served();
     }
 }
 
@@ -4928,7 +5614,14 @@ void Driver::Impl::finish_reload(std::int64_t now) noexcept {
         }
     }
     links_.swap(links);
-    workers_.swap(reload.workers);
+    if (scan_) {
+        // One scan thread, rebuilt in place: what its rebuild retired (the
+        // old engine, opener and set, which borrow the old configuration)
+        // is freed before that configuration.
+        (void)scan_->release_retired();
+    } else {
+        workers_.swap(reload.workers);
+    }
     // The watch keeps its records by position, and the workers are in the
     // new channel order now: it starts again (the committee on PR 271).
     watch_.start(workers_.size(), now);
@@ -4994,13 +5687,8 @@ void Driver::Impl::drop_reload() noexcept {
 
 std::optional<std::string_view> Driver::Impl::fallback_reason(
     const ReloadPlan& plan) noexcept {
-    if (scan_) {
-        // The scan hands over live only an identical file (D-324, taken
-        // before the plan); any other change of local I/O reloads by an end
-        // and an open, here through the detach, until 107-d2.
-        return "local channels reload through the detach unless the file is "
-               "identical (D-324)";
-    }
+    // Local channels reload live too (D-404, superseding D-324): only these
+    // go through the detach, as for a protocol worker.
     for (const ChannelPlan& channel : plan.channels) {
         if (channel.enable != EnableChange::NONE) {
             return "a channel enabled or disabled";
@@ -6009,13 +6697,31 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
     }
     unreadable_.clear();
     backoff_ = 0;
-    if (result->loaded.outcome != LoadOutcome::LOADED) {
-        refuse(*result);
+    return admit_and_run(now, std::move(*result), failure);
+}
+
+std::optional<RunEnd> Driver::Impl::admit_and_run(std::int64_t now,
+                                                  detail::LoadResult result,
+                                                  Status& failure) noexcept {
+    // The HAL's admission, before anything of the version is used
+    // (DI 0.75): the first version refused ends the run; a later one, after
+    // a generation change, is refused and waited past.
+    if (const Status admitted =
+            admit_loaded(served_once_ ? config_ : nullptr, result);
+        !admitted.ok()) {
+        if (!served_once_) {
+            failure = admitted;
+            return start_failed(RunEnd::LIMIT_SHORT, failure);
+        }
+        refused_by(result.loaded, admitted);
+    }
+    if (result.loaded.outcome != LoadOutcome::LOADED) {
+        refuse(result);
         wait_in(StorePhase::REFUSED);
         next_poll_ = add(now, detail::POLL_PERIOD_NS);
         return std::nullopt;
     }
-    return run_loaded(now, std::move(*result), failure);
+    return run_loaded(now, std::move(result), failure);
 }
 
 std::optional<RunEnd> Driver::Impl::run_loaded(std::int64_t now,

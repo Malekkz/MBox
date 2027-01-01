@@ -556,6 +556,9 @@ protected:
     std::string process_name = "drv-test";
     std::string driver_command = "SCADA_DRV_TEST_COMMAND";
     bool driver_heartbeat_ms = true;
+    // The driver's RLIMIT_NOFILE, soft and hard, for its next launch; 0:
+    // the test's own (#107 107-e2b).
+    std::uint64_t driver_nofile = 0;
     // The test's directory, with the tag database in it, on tmpfs
     // (/dev/shm), for a test that counts the page faults of a thread that
     // writes to the database (D-332). The test fails where /dev/shm is not
@@ -816,7 +819,10 @@ protected:
             drv = command_from(driver_command.c_str(), all);
         }
         command.insert(command.end(), drv.begin(), drv.end());
-        auto driver = ChildProcess::start(command);
+        auto driver = ChildProcess::start(
+            command, scada::test::ChildOptions{.working_directory = {},
+                                               .descriptor_3 = -1,
+                                               .nofile = driver_nofile});
         if (!driver.has_value()) {
             ADD_FAILURE() << "the driver did not start";
         }
@@ -1341,7 +1347,8 @@ private:
         }
         process = R"(, {"name": "cmd", "uid": )" + uid +
                   R"(, "heartbeat_timeout_ms": 600000})";
-        add_owner(owners, "cmd", false, LEAST_RING, "cmd");
+        add_owner(owners, "cmd", false, ring_for(requester_->tags.size()),
+                  "cmd");
         for (const auto& [name, type] : requester_->tags) {
             add_tag(tags, name, "cmd", type, false);
         }
@@ -1349,7 +1356,8 @@ private:
             process += R"(, {"name": "control", "uid": )" + uid +
                        R"(, "heartbeat_timeout_ms": )" +
                        std::to_string(requester_->control_timeout_ms) + "}";
-            add_owner(owners, "control", false, LEAST_RING, "control");
+            add_owner(owners, "control", false,
+                      ring_for(requester_->control_tags.size()), "control");
             for (const auto& [name, type] : requester_->control_tags) {
                 add_tag(tags, name, "control", type, false);
             }

@@ -161,8 +161,17 @@ protected:
         compiled_.config.channels.at(0).devices.at(0).enabled = false;
     }
 
-    [[nodiscard]] HalStatus open() {
-        return hal_->open_channel(channel(), state_);
+    // The stop step's `at_start` for output `output`: not requested.
+    void leave_out(std::size_t output) {
+        compiled_.config.channels.at(0)
+            .devices.at(0)
+            .outputs.at(output)
+            .fail_safe.at_start = driver::AtStart::NOT_REQUESTED;
+    }
+
+    [[nodiscard]] HalStatus open(
+        driver::OpenKind kind = driver::OpenKind::START) {
+        return hal_->open_channel(channel(), kind, state_);
     }
 
     // The samples of one read by point; -1 for a point not read.
@@ -228,6 +237,7 @@ protected:
         hal_ = std::make_unique<IoHal>(clock_, nullptr, writer);
     }
 
+    [[nodiscard]] const IoHal& hal() const { return *hal_; }
     [[nodiscard]] SimState& tool() { return tool_; }
     [[nodiscard]] SteppingClock& clock() { return clock_; }
     [[nodiscard]] const std::string& state_path() const { return state_path_; }
@@ -266,6 +276,36 @@ private:
     std::vector<std::string>* lines_;
 };
 
+// The C++ review of PR 655: a REPLACE output is placed by its `at_start` in
+// the shared state too, as a START open places it. The lamp, held (no level
+// in the shared state), becomes `active_low` with `at_start: safe`.
+TEST_F(IoSimHal, AReplacedOutputIsPlacedInTheSharedState) {
+    ASSERT_EQ(open(), HalStatus::OK);
+    ASSERT_EQ(tool().levels(0).at(LAMP).level, std::nullopt);
+    std::string text = tree();
+    constexpr std::string_view HELD =
+        "line: 2, direction: output, at_start: hold";
+    text.replace(
+        text.find(HELD), HELD.size(),
+        "line: 2, direction: output, at_start: safe, active_low: true");
+    const test::IoCompiled next = test::compile_io(text);
+    ASSERT_TRUE(next.status.ok()) << next.errors;
+    const driver::CompiledChannel& after = next.config.channels.at(0);
+    std::array<driver::LineChange, 4> changes{};
+    hal().classify_change(channel(), after, changes);
+    ASSERT_EQ(changes.at(LAMP).kind, driver::LineChangeKind::REPLACE);
+    ASSERT_EQ(hal().release_lines(channel(), after, changes, *state()),
+              HalStatus::OK);
+    EXPECT_EQ(tool().levels(0).at(LAMP).level, std::nullopt);  // not yet
+    ASSERT_EQ(hal().reconfigure_channel(channel(), after, changes, *state()),
+              HalStatus::OK);
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_TRUE(levels[LAMP].level.has_value());  // placed, safe
+    EXPECT_EQ(levels[HORN].level, true);          // kept as it was
+    hal().close_channel(after, *state());
+}
+
 TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
     ASSERT_EQ(open(), HalStatus::OK);
     const std::vector<sim::SimLevel> levels = tool().levels(0);
@@ -281,9 +321,52 @@ TEST_F(IoSimHal, TheOpenPlacesTheSafeLevelsAsReportedSafeWrites) {
     EXPECT_TRUE(report.writes[0].value);
 }
 
+// The level found on a held line is the shared state's, and low where
+// nothing wrote it; a line placed by the open has none (D-411).
+TEST_F(IoSimHal, TheLevelFoundOnAHeldLineIsTheSharedStates) {
+    using driver::LineLevel;
+    const auto found = [this] {
+        std::vector<LineLevel> levels(4, LineLevel::NOT_KNOWN);
+        hal().found_levels(channel(), *state(), levels);
+        return levels;
+    };
+    ASSERT_EQ(open(), HalStatus::OK);
+    std::vector<LineLevel> expected(4, LineLevel::NOT_KNOWN);
+    expected[LAMP] = LineLevel::LOW;
+    EXPECT_EQ(found(), expected);
+    ASSERT_EQ(write(LAMP, true), HalWriteResult::OK);
+    hal().close_channel(channel(), *state());
+    state().reset();
+    ASSERT_EQ(open(), HalStatus::OK);
+    expected[LAMP] = LineLevel::HIGH;
+    EXPECT_EQ(found(), expected);
+}
+
+// The stop step's NOT_REQUESTED: the line is not looked for, and a write
+// that names it is refused (13.4; D-411).
+TEST_F(IoSimHal, AnOutputNotRequestedIsLeftOut) {
+    leave_out(1);
+    ASSERT_EQ(open(), HalStatus::OK);
+    EXPECT_TRUE(tool().report(0).writes.empty());  // no safe level placed
+    EXPECT_EQ(write(HORN, true, Call::SAFE), HalWriteResult::REFUSED);
+    EXPECT_EQ(write(LAMP, true, Call::SAFE), HalWriteResult::OK);
+}
+
 // DI 3.5: nothing is sent to a disabled device. The open places no safe
 // level on its lines, not even one the tool refuses, and does not look for
 // them; a read has no sample of it; a write to it is refused.
+// A reopen after the device went away (DI 13.5; the committee on #525,
+// D-351): every output with a safe value is placed at it, the lamp whose
+// `at_start` is hold included, each a reported SAFE write.
+TEST_F(IoSimHal, AReopenPlacesEveryOutputWithASafeValueAtIt) {
+    ASSERT_EQ(open(driver::OpenKind::REOPEN), HalStatus::OK);
+    const std::vector<sim::SimLevel> levels = tool().levels(0);
+    ASSERT_EQ(levels.size(), 4U);
+    EXPECT_EQ(levels[LEVEL].level, std::nullopt);
+    EXPECT_EQ(levels[LAMP].level, true);  // hold at START; safe state on
+    EXPECT_EQ(levels[HORN].level, true);
+}
+
 TEST_F(IoSimHal, ADisabledDevicesLinesAreLeftAlone) {
     disable_the_device();
     tool().set_write_mode(0, HORN, sim::WriteMode::REFUSE);
@@ -535,6 +618,8 @@ TEST_F(IoSimHal, TheOpenAnswersAsTheToolSetIt) {
     EXPECT_EQ(open(), HalStatus::ABSENT);
     tool().set_open_fault(0, sim::OpenFault::FAILED);
     EXPECT_EQ(open(), HalStatus::FAILED);
+    tool().set_open_fault(0, sim::OpenFault::REFUSED);  // #675
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     tool().set_open_fault(0, sim::OpenFault::NONE);
     EXPECT_EQ(open(), HalStatus::OK);
 }
@@ -545,7 +630,7 @@ TEST_F(IoSimHal, AnOpenWithoutItsChannelOrLinesFails) {
         {.name = "c1", .lines = {"level", "1", "2"}},  // no line 3
     };
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
-    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     EXPECT_EQ(state(), nullptr);
 }
 
@@ -559,7 +644,7 @@ TEST_F(IoSimHal, ARefusedOpenIsRecordedWithItsMessageId) {
         {.name = "other", .lines = {"0"}},
     };
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
-    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     end_logger();
     ASSERT_EQ(lines.size(), 1U);
     EXPECT_EQ(lines[0],

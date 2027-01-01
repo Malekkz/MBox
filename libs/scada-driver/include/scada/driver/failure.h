@@ -155,6 +155,29 @@ public:
     SCADA_RT TimeoutEnd read_timed_out(std::uint32_t device,
                                        std::int64_t now_ns) noexcept;
 
+    // A probe of a demoted or refusing `device` timed out at `now_ns`, no
+    // byte of an answer by its time-out (7.3; D-375). While no unit is
+    // eligible (as `read_timed_out` defines it) the probe adds one to the
+    // run, and the connection is lost when the run holds at least
+    // `lost_after_timeouts` requests; such a probe does not double the
+    // back-off and keeps its due time (as D-139 counts no demotion for the
+    // read that loses), so the device is probed again at once on the next
+    // connection.
+    // Otherwise, or with the rule off, it adds nothing (D-140) and ends as
+    // `probe_ended` with no answer does. A probe cut short to its window,
+    // or answered (`probe_answer_seen`), is never passed here.
+    SCADA_RT TimeoutEnd probe_timed_out(std::uint32_t device,
+                                        std::int64_t now_ns) noexcept;
+
+    // A probe of a demoted or refusing device was answered, with data or
+    // by a gateway's exception (0x0A, 0x0B). It empties the run exactly when
+    // its time-out would have added to it: while no unit is eligible
+    // (D-375). Otherwise it neither empties nor adds (D-140, R10). Call it
+    // before `probe_ended`, which may make the device eligible again. True
+    // when no unit was eligible: the answer then also counts as the valid
+    // answer of the connection for the reconnect back-off (7.3).
+    SCADA_RT bool probe_answer_seen() noexcept;
+
     // Any valid answer from any unit, an exception answer included, empties
     // the run (7.3).
     SCADA_RT void answer_seen() noexcept;
@@ -331,6 +354,17 @@ private:
     // Adds the time-out of `device` to the run; true when the connection is
     // lost.
     bool add_to_run(std::uint32_t device) noexcept;
+
+    // True when every eligible unit (7.3) is in the run; with none
+    // eligible, true.
+    [[nodiscard]] bool run_holds_every_eligible_unit() const noexcept;
+
+    // True when some unit is eligible (7.3).
+    [[nodiscard]] bool any_eligible() const noexcept;
+
+    // INITIALISING or RUNNING with a poll group and no identity check
+    // pending: a device whose unit is eligible (7.3; review S8).
+    [[nodiscard]] bool eligible(std::uint32_t device) const noexcept;
 
     // Index into units_ of each device.
     [[nodiscard]] std::uint32_t& count_of(std::uint32_t device) noexcept;

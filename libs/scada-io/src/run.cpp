@@ -9,12 +9,19 @@
 #include "scada/driver/realtime_thread.h"
 #include "scada/driver/stop_step_process.h"
 #include "scada/io/io_hal.h"
+#include "scada/io/lock_watch.h"
 #include "scada/io/process.h"
 #include "scada/io/sim_state.h"
 
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -23,12 +30,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace scada::io {
 
 namespace {
+
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t NO_RLIMIT = ~rlim_t{0};
 
 // The name of a refusal's errno in the record, as `io-scan-realtime` names
 // its own (DI 11.3).
@@ -67,6 +78,77 @@ void lock_memory(Logger& logger) {
                 {"ERRNO", errno_name(error)}});
 }
 
+// The memory scada-io has locked (VmLck of /proc/self/status, in KiB),
+// or nothing if it cannot be read. Main thread only.
+std::optional<std::uint64_t> locked_kib() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    constexpr std::string_view KEY = "VmLck:";
+    while (std::getline(status, line)) {
+        if (!line.starts_with(KEY)) {
+            continue;
+        }
+        std::string_view rest = std::string_view(line).substr(KEY.size());
+        rest.remove_prefix(
+            std::min(rest.find_first_not_of(" \t"), rest.size()));
+        std::uint64_t value = 0;
+        const auto [end, error] =
+            std::from_chars(rest.data(), rest.data() + rest.size(), value);
+        if (error != std::errc{} || end == rest.data()) {
+            return std::nullopt;
+        }
+        return value;
+    }
+    return std::nullopt;
+}
+
+// One look of the locked-memory watch (lock_watch.h; #107 107-e2b), on the
+// main thread: after the lock, and each time a configuration has been
+// served. The WARNING `io-memory-lock-near-limit` (DI 11.3) once per
+// episode, at 75 % of RLIMIT_MEMLOCK, again only after it fell below 70 %.
+void look_at_locked_memory(LockWatch& watch, Logger& logger) {
+    constexpr std::uint64_t KIB = 1024;
+    rlimit memory{};
+    const std::optional<std::uint64_t> locked = locked_kib();
+    if (!locked || ::getrlimit(RLIMIT_MEMLOCK, &memory) != 0) {
+        return;
+    }
+    const std::uint64_t limit =
+        memory.rlim_cur == NO_RLIMIT
+            ? LockWatch::UNLIMITED
+            : static_cast<std::uint64_t>(memory.rlim_cur);
+    const std::uint64_t locked_bytes = *locked > LockWatch::UNLIMITED / KIB
+                                           ? LockWatch::UNLIMITED
+                                           : *locked * KIB;
+    if (watch.look(locked_bytes, limit) == LockWatchEvent::NEAR_LIMIT) {
+        logger.log(LogLevel::WARNING,
+                   "the locked memory is near the limit of the unit",
+                   {{"MESSAGE_ID", "io-memory-lock-near-limit"},
+                    {"LOCKED_KIB", std::to_string(*locked)},
+                    {"LIMIT_KIB", std::to_string(limit / KIB)}});
+    }
+}
+
+// The descriptor limit (#107 107-e2b), raised once before the first
+// configuration is admitted: the soft limit to the hard one, which the unit
+// sets alike (LimitNOFILE, D-414) and a start by hand may not. A refusal is
+// logged and the start goes on: `admit` judges against what remains.
+void raise_files_limit(Logger& logger) {
+    rlimit files{};
+    if (::getrlimit(RLIMIT_NOFILE, &files) != 0 ||
+        files.rlim_cur == files.rlim_max) {
+        return;
+    }
+    files.rlim_cur = files.rlim_max;
+    if (::setrlimit(RLIMIT_NOFILE, &files) != 0) {
+        logger.log(LogLevel::WARNING,
+                   "the soft file descriptor limit could not be raised to "
+                   "the hard one",
+                   {{"MESSAGE_ID", "io-files-not-raised"},
+                    {"ERRNO", errno_name(errno)}});
+    }
+}
+
 // The check mode's exit status if the arguments ask for it, run before
 // anything else: no signals, no logger, no memory lock, no thread (CS 13.1;
 // D-358). The HAL is only compiled with: `run_check` calls its
@@ -84,7 +166,7 @@ std::optional<int> check_mode(std::span<const char* const> argv) {
         arguments.emplace_back(argument == nullptr ? "" : argument);
     }
     const driver::SystemClock clock;
-    const IoHal hal(clock, nullptr);
+    const IoHal hal(clock, IoHal::CHECK);
     return driver::run_check(arguments, hal, &io_process);
 }
 
@@ -121,7 +203,13 @@ int run_process_throwing(std::span<const char* const> argv,
     // touch is locked as it is touched (MCL_FUTURE, MCL_ONFAULT). The
     // logger's thread, started above, is locked from here on too.
     lock_memory(logger.value());
+    raise_files_limit(logger.value());
+    LockWatch lock_watch;
+    look_at_locked_memory(lock_watch, logger.value());
     driver::DriverSettings settings;
+    settings.served = [&lock_watch, &log = logger.value()] {
+        look_at_locked_memory(lock_watch, log);
+    };
     settings.process = std::string(PROCESS);
     settings.store_dir = options->store_dir;
     settings.base_dir = options->base_dir;
@@ -136,6 +224,7 @@ int run_process_throwing(std::span<const char* const> argv,
     settings.load_hold = hooks.load_hold;
     settings.load_open_hold = hooks.load_open_hold;
     settings.take_gate = hooks.take_gate;
+    settings.local_reload_hold = hooks.local_reload_hold;
     driver::SystemClock clock;
     // Both held so that they are destroyed in the order of D-305: the HAL
     // (step 6), then the Driver, which detaches (step 7). The Driver is

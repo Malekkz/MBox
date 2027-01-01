@@ -82,10 +82,11 @@ CompiledOutput make_output() {
 // One output, attached at 0, with the grace of 60 s.
 // NOLINTBEGIN(misc-non-private-member-variables-in-classes): a test rig whose parts are its interface
 struct Rig {
-    explicit Rig(CompiledOutput made = make_output(), std::size_t journal = 64)
+    explicit Rig(CompiledOutput made = make_output(), std::size_t journal = 64,
+                 std::int64_t attach_ns = 0)
         : output(std::move(made)),
           pointers{&output},
-          table(pointers, GRACE_NS, 0, journal) {}
+          table(pointers, GRACE_NS, attach_ns, journal) {}
 
     // One cycle at `now`: evaluate, then the write if one is due.
     bool step(std::int64_t now, const FailSafeInput& read) {
@@ -270,6 +271,186 @@ TEST(FailSafeGrace, AfterCountsFromTheGracesEnd) {
     EXPECT_TRUE(rig.step(GRACE_NS + 30 * SECOND_NS, input(ControlRead::DOWN)));
 }
 
+// D-380: an AUTO request accepted in this generation proves that its
+// controller acted, so the output it may have moved has no grace left. The
+// superseding's hold still applies (the default heartbeat timeout, 3 s).
+TEST(FailSafeGrace, AnAcceptedAutoRequestEndsTheGrace) {
+    Rig rig;
+    EXPECT_FALSE(rig.step(SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_AUTO);
+    rig.table.order_answered(0, true);
+    EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(rig.step(5 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    EXPECT_TRUE(rig.step(5 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+// An operator's or a remote request says nothing about the controller.
+TEST(FailSafeGrace, AnOtherSourcesRequestKeepsTheGrace) {
+    for (const std::uint8_t source :
+         {SCADA_SOURCE_OPERATOR, SCADA_SOURCE_REMOTE}) {
+        Rig rig;
+        rig.table.order_accepted(0, 2 * SECOND_NS, source);
+        rig.table.order_answered(0, true);
+        EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+        EXPECT_FALSE(rig.step(GRACE_NS - 1, input(ControlRead::DOWN)));
+        EXPECT_TRUE(rig.step(GRACE_NS, input(ControlRead::DOWN)));
+    }
+}
+
+// The grace stays over when the AUTO request's write failed (the SCADA
+// ruling on #612, Q1): the superseding alone is taken back.
+TEST(FailSafeGrace, AFailedAutoWriteStillEndsTheGrace) {
+    Rig rig;
+    rig.table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_AUTO);
+    EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.order_answered(0, false);
+    EXPECT_TRUE(rig.step(2 * SECOND_NS + 1, input(ControlRead::DOWN)));
+}
+
+// Another request after the AUTO one does not bring the grace back, and an
+// attach does (a kept output in a new generation; #612, Q2).
+TEST(FailSafeGrace, OnlyAnAttachBringsTheGraceBack) {
+    Rig rig;
+    rig.table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_AUTO);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
+    EXPECT_FALSE(rig.step(6 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(6 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.attach(10 * SECOND_NS);
+    EXPECT_FALSE(rig.step(10 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_FALSE(
+        rig.step(10 * SECOND_NS + GRACE_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(10 * SECOND_NS + GRACE_NS, input(ControlRead::DOWN)));
+}
+
+// The grace is each output's own: one that no controller moved keeps it.
+TEST(FailSafeGrace, AnotherOutputKeepsItsGrace) {
+    const CompiledOutput moved = make_output();
+    const CompiledOutput left_alone = make_output();
+    const std::array<const CompiledOutput*, 2> pointers{&moved, &left_alone};
+    FailSafeTable table(pointers, GRACE_NS, 0, 64);
+    table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_AUTO);
+    for (const std::int64_t now : {2 * SECOND_NS, 5 * SECOND_NS}) {
+        table.evaluate(0, now, input(ControlRead::DOWN));
+        table.evaluate(1, now, input(ControlRead::DOWN));
+    }
+    EXPECT_EQ(table.condition(0), FailSafeCondition::CONTROL_LOST);
+    EXPECT_EQ(table.condition(1), FailSafeCondition::NONE);
+}
+
+// --- A reload in place carries the rows (d2d-2; D-404, SCADA) ------------
+
+// A rig whose row is APPLIED under control lost, at 2 s.
+Rig& applied_lost(Rig& rig) {
+    seen_up(rig);
+    EXPECT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    return rig;
+}
+
+// The same action: the row carries over APPLIED, its condition and its
+// grace over; nothing is written again and nothing journalled.
+TEST(FailSafeCarry, AnAppliedRowWithTheSameActionStaysApplied) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+    EXPECT_TRUE(rig.records().empty());
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+// The safe value changed: the row goes back to PENDING, journalled, and
+// the new value is written once.
+TEST(FailSafeCarry, AChangedSafeValueIsWrittenOnce) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    CompiledOutput changed = make_output();
+    changed.fail_safe.safe = OrderChoice{
+        .list = OrderList::VALUE, .pattern = RELEASE_PATTERN, .width = 1};
+    Rig rig(changed);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().from, FailSafeState::APPLIED);
+    EXPECT_EQ(records.front().to, FailSafeState::PENDING);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.write.choice.pattern, RELEASE_PATTERN);
+    rig.table.result(0, 3 * SECOND_NS, HalWriteResult::OK);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// The action is now `hold`: nothing is written, the row stays APPLIED,
+// and the change is journalled.
+TEST(FailSafeCarry, AnActionNowHoldWritesNothingAndIsJournalled) {
+    Rig old_rig;
+    applied_lost(old_rig);
+    CompiledOutput held = make_output();
+    held.fail_safe.on_control_loss = FailSafeAction::HOLD;
+    Rig rig(held);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 3 * SECOND_NS);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().from, FailSafeState::APPLIED);
+    EXPECT_EQ(records.front().to, FailSafeState::APPLIED);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// A grace already over before the reload stays over (C++ on PR 626): the
+// row saw control UP at 1 s, inside the grace counted from the attach at 0,
+// and is carried at 2 s. A DOWN read at 3 s, still inside that grace, is
+// control lost at once: the row's grace flag came with it, and neither the
+// carry nor `carry_attach` reset it, since a live reload does not attach.
+TEST(FailSafeCarry, AGraceAlreadyOverStaysOver) {
+    Rig old_rig;
+    seen_up(old_rig);
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 2 * SECOND_NS);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+// The same for a grace that an AUTO order ended, with no UP ever read
+// (D-380; C++ on PR 626): the new table gives the output no grace, and the
+// request's hold (3 s here) still counts from the request.
+TEST(FailSafeCarry, AGraceAnAutoOrderEndedStaysOver) {
+    Rig old_rig;
+    old_rig.table.order_accepted(0, SECOND_NS, SCADA_SOURCE_AUTO);
+    old_rig.table.order_answered(0, true);
+    EXPECT_FALSE(old_rig.step(SECOND_NS, input(ControlRead::DOWN)));
+    Rig rig;
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, 2 * SECOND_NS);
+    EXPECT_FALSE(rig.step(4 * SECOND_NS - 1, input(ControlRead::DOWN)));
+    EXPECT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
+// The grace does not start again: the new table, made at the reload long
+// after the old one's attach, keeps that attach, so a row carried before
+// any UP read sees control lost at once, not a grace later.
+TEST(FailSafeCarry, TheGraceDoesNotStartAgain) {
+    constexpr std::size_t JOURNAL = 64;
+    const Rig old_rig;
+    Rig rig(make_output(), JOURNAL, GRACE_NS + SECOND_NS);
+    rig.table.carry_attach(old_rig.table);
+    rig.table.carry(0, old_rig.table, 0, GRACE_NS + SECOND_NS);
+    EXPECT_TRUE(rig.step(GRACE_NS + SECOND_NS, input(ControlRead::DOWN)));
+    EXPECT_EQ(rig.table.condition(0), FailSafeCondition::CONTROL_LOST);
+}
+
 // --- The ends of control lost -----------------------------------------------
 
 TEST(FailSafeEnds, ControlUpAgainEndsItWithNoWrite) {
@@ -299,7 +480,7 @@ TEST(FailSafeEnds, AnAcceptedRequestSupersedesUntilARuleStopsHolding) {
     Rig rig;
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
     // Still AUTO and down: the request is not undone within its hold (the
     // default heartbeat timeout of 3 s here; D-276).
@@ -316,13 +497,13 @@ TEST(FailSafeEnds, ARequestInTheSameCycleComesFirst) {
     seen_up(rig);
     // The request is accepted before the cycle's evaluate, in the cycle in
     // which control is first lost: only the request is written.
-    rig.table.order_accepted(0, 2 * SECOND_NS);
+    rig.table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
     // A request while control is up supersedes nothing later on.
     Rig normal;
     seen_up(normal);
-    normal.table.order_accepted(0, 2 * SECOND_NS);
+    normal.table.order_accepted(0, 2 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     normal.step(2 * SECOND_NS, input(ControlRead::UP));
     EXPECT_TRUE(normal.step(3 * SECOND_NS, input(ControlRead::DOWN)));
 }
@@ -331,7 +512,7 @@ TEST(FailSafeEnds, AnOrderNotAnsweredOkTakesTheSupersedingBack) {
     Rig rig;
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
     EXPECT_EQ(rig.state(), FailSafeState::NONE);
     // The order's write failed: control lost starts again (`after` 0).
@@ -344,7 +525,7 @@ TEST(FailSafeEnds, AnOrderAnsweredOkKeepsTheSuperseding) {
     Rig rig;
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
     EXPECT_FALSE(rig.step(5 * SECOND_NS, input(ControlRead::DOWN)));
@@ -369,7 +550,7 @@ TEST(FailSafeSupersedeLimit,
     Rig rig;  // `after` 0
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(rig.step(3 * SECOND_NS + HALF_SECOND_NS - 1,
                           down_with_heartbeat(HALF_SECOND_NS)));
@@ -386,7 +567,7 @@ TEST(FailSafeSupersedeLimit, AfterBoundsTheHoldWhenItIsLonger) {
     seen_up(rig);
     rig.step(2 * SECOND_NS, input(ControlRead::DOWN));
     ASSERT_TRUE(rig.step(4 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 5 * SECOND_NS);
+    rig.table.order_accepted(0, 5 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(
         rig.step(7 * SECOND_NS - 1, down_with_heartbeat(HALF_SECOND_NS)));
@@ -397,10 +578,11 @@ TEST(FailSafeSupersedeLimit, ANewerRequestStartsTheHoldAgain) {
     Rig rig;
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     rig.step(3 * SECOND_NS + 1, down_with_heartbeat(HALF_SECOND_NS));
-    rig.table.order_accepted(0, 3 * SECOND_NS + 400'000'000);
+    rig.table.order_accepted(0, 3 * SECOND_NS + 400'000'000,
+                             SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(rig.step(3 * SECOND_NS + HALF_SECOND_NS,
                           down_with_heartbeat(HALF_SECOND_NS)));
@@ -416,7 +598,7 @@ TEST(FailSafeSupersedeLimit, AnUnknownHeartbeatTimeoutTakesThreeSeconds) {
     Rig rig;
     seen_up(rig);
     ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
-    rig.table.order_accepted(0, 3 * SECOND_NS);
+    rig.table.order_accepted(0, 3 * SECOND_NS, SCADA_SOURCE_OPERATOR);
     rig.table.order_answered(0, true);
     EXPECT_FALSE(rig.step(6 * SECOND_NS - 1, down_with_heartbeat(0)));
     EXPECT_TRUE(rig.step(6 * SECOND_NS, down_with_heartbeat(0)));
@@ -450,6 +632,40 @@ TEST(FailSafeLate, TheAttemptMovesAtEveryStateOrConditionChange) {
     EXPECT_EQ(rig.table.attempt(0), sent);
     rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
     EXPECT_NE(rig.table.attempt(0), sent);  // APPLIED
+}
+
+// The two changes of state that write their own record in place of the
+// STATE record move the attempt too, with that one record only (D-406): a
+// helper's answer to a write sent before is late.
+TEST(FailSafeLate, TheAttemptMovesWhenTheLevelIsNoLongerKnown) {
+    Rig rig;
+    seen_up(rig);
+    ASSERT_TRUE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    rig.table.result(0, 2 * SECOND_NS, HalWriteResult::OK);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    (void)rig.records();
+    const std::uint32_t applied = rig.table.attempt(0);
+    rig.table.level_unknown(0, 3 * SECOND_NS);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_NE(rig.table.attempt(0), applied);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, FailSafeEvent::LEVEL_UNKNOWN);
+}
+
+TEST(FailSafeLate, TheAttemptMovesWhenAReopenAppliesTheRow) {
+    Rig rig;
+    seen_up(rig);
+    rig.step(2 * SECOND_NS, input(ControlRead::DOWN, auto_mode(), false));
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    (void)rig.records();
+    const std::uint32_t pending = rig.table.attempt(0);
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    ASSERT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_NE(rig.table.attempt(0), pending);
+    const std::vector<FailSafeRecord> records = rig.records();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records.front().event, FailSafeEvent::REOPEN);
 }
 
 // The condition ends and starts again while a write of the first is out:
@@ -723,6 +939,166 @@ TEST(FailSafeLevelUnknown, ARowThatEndsIsLeftApplied) {
     rig.table.level_unknown(0, 3 * SECOND_NS);
     EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
     EXPECT_TRUE(rig.records().empty());
+}
+
+// --- A channel opened again (13.5; the committee on #525, D-351) ---------
+
+// `taken` is one REOPEN record, `from` to `after`.
+::testing::AssertionResult one_reopen(const std::vector<FailSafeRecord>& taken,
+                                      FailSafeState from, FailSafeState after) {
+    if (taken.size() != 1) {
+        return ::testing::AssertionFailure() << taken.size() << " records";
+    }
+    const FailSafeRecord& record = taken.front();
+    if (record.event != FailSafeEvent::REOPEN || record.from != from ||
+        record.to != after) {
+        return ::testing::AssertionFailure()
+               << "event " << static_cast<int>(record.event) << ", from "
+               << static_cast<int>(record.from) << " to "
+               << static_cast<int>(record.to);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// The reopen's open at the safe value is the row's write: PENDING goes to
+// APPLIED with one REOPEN record, and nothing is sent at the return.
+TEST(FailSafeReopened, ThePendingSafeRowIsAppliedByTheOpen) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    rig.step(2 * SECOND_NS, unusable);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    (void)rig.records();
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+    EXPECT_TRUE(one_reopen(rig.records(), FailSafeState::PENDING,
+                           FailSafeState::APPLIED));
+    EXPECT_FALSE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// An open that did not request the safe value (`opened_at_safe` false), or
+// a row whose action is another value (`release`), keeps it PENDING: its
+// write goes at the return. Only the second open set the level, so only it
+// has a record (#640, D-399).
+TEST(FailSafeReopened, AnotherValueOrAnOpenAtHoldStaysPending) {
+    Rig rig;
+    seen_up(rig);
+    const auto unusable = input(ControlRead::DOWN, auto_mode(), false);
+    rig.step(2 * SECOND_NS, unusable);
+    (void)rig.records();
+    rig.table.reopened(0, 3 * SECOND_NS, false);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(rig.records().empty());
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+
+    CompiledOutput releasing = make_output();
+    releasing.fail_safe.on_control_loss = FailSafeAction::RELEASE;
+    Rig release(releasing);
+    seen_up(release);
+    release.step(2 * SECOND_NS, unusable);
+    (void)release.records();
+    release.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(release.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(one_reopen(release.records(), FailSafeState::PENDING,
+                           FailSafeState::PENDING));
+    EXPECT_TRUE(release.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// A FAILED row by its three refusals (max_refusals) at `now`, moved on.
+Rig& failed_by_refusals(Rig& rig, std::int64_t& now) {
+    seen_up(rig);
+    for (int refusal = 0; refusal < 3; ++refusal) {
+        EXPECT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+        rig.table.result(0, now, HalWriteResult::REFUSED);
+        now += RETRY_NS;
+    }
+    EXPECT_EQ(rig.state(), FailSafeState::FAILED);
+    return rig;
+}
+
+// A FAILED row starts again at a reopen that succeeded: PENDING with a
+// STATE record, its refusals reset, so at an open at hold it is sent at
+// the return and two refusals do not make it FAILED again.
+TEST(FailSafeReopened, AFailedRowStartsAfresh) {
+    Rig rig;
+    std::int64_t now = 2 * SECOND_NS;
+    failed_by_refusals(rig, now);
+    (void)rig.records();
+    rig.table.reopened(0, now, false);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    const std::vector<FailSafeRecord> taken = rig.records();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_EQ(taken.front().event, FailSafeEvent::STATE);
+    EXPECT_EQ(taken.front().from, FailSafeState::FAILED);
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    now += RETRY_NS;
+    ASSERT_TRUE(rig.step(now, input(ControlRead::DOWN)));
+    rig.table.result(0, now, HalWriteResult::REFUSED);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+}
+
+// The same at an open at the safe value: APPLIED by the open.
+TEST(FailSafeReopened, AFailedRowIsAppliedByAnOpenAtItsSafeValue) {
+    Rig rig;
+    std::int64_t now = 2 * SECOND_NS;
+    failed_by_refusals(rig, now);
+    rig.table.reopened(0, now, true);
+    EXPECT_EQ(rig.state(), FailSafeState::APPLIED);
+}
+
+// A row in normal control: the open moved the line, so it has its record,
+// and the row still claims nothing (#640, D-399). A control loss after it is
+// written as any.
+TEST(FailSafeReopened, ARowInNormalControlHasItsRecordAndStaysNone) {
+    Rig rig;
+    seen_up(rig);
+    rig.table.reopened(0, 2 * SECOND_NS, true);
+    EXPECT_EQ(rig.state(), FailSafeState::NONE);
+    const std::vector<FailSafeRecord> taken = rig.records();
+    ASSERT_TRUE(one_reopen(taken, FailSafeState::NONE, FailSafeState::NONE));
+    EXPECT_EQ(taken.front().condition, FailSafeCondition::NONE);
+    EXPECT_EQ(taken.front().mono_ns, 2 * SECOND_NS);
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
+}
+
+// The same for a condition whose action is `hold`: NONE, and the record
+// names the condition.
+TEST(FailSafeReopened, ARowThatHoldsHasItsRecordWithItsCondition) {
+    CompiledOutput holding = make_output();
+    holding.fail_safe.on_control_loss = FailSafeAction::HOLD;
+    Rig rig(holding);
+    seen_up(rig);
+    EXPECT_FALSE(rig.step(2 * SECOND_NS, input(ControlRead::DOWN)));
+    (void)rig.records();
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    const std::vector<FailSafeRecord> taken = rig.records();
+    ASSERT_TRUE(one_reopen(taken, FailSafeState::NONE, FailSafeState::NONE));
+    EXPECT_EQ(taken.front().condition, FailSafeCondition::CONTROL_LOST);
+    EXPECT_EQ(taken.front().control, ControlRead::DOWN);
+}
+
+// A row in normal control whose open was not at the safe value: no record.
+TEST(FailSafeReopened, AnOpenAtHoldHasNoRecord) {
+    Rig rig;
+    seen_up(rig);
+    rig.table.reopened(0, 2 * SECOND_NS, false);
+    EXPECT_TRUE(rig.records().empty());
+}
+
+// A row that ends has its record too, stays PENDING, and its one write
+// still goes.
+TEST(FailSafeReopened, ARowThatEndsHasItsRecordAndItsWriteStillGoes) {
+    Rig rig;
+    seen_up(rig);
+    rig.table.end(0, 2 * SECOND_NS);
+    ASSERT_EQ(rig.state(), FailSafeState::PENDING);
+    (void)rig.records();
+    rig.table.reopened(0, 3 * SECOND_NS, true);
+    EXPECT_EQ(rig.state(), FailSafeState::PENDING);
+    EXPECT_TRUE(one_reopen(rig.records(), FailSafeState::PENDING,
+                           FailSafeState::PENDING));
+    EXPECT_TRUE(rig.step(3 * SECOND_NS, input(ControlRead::DOWN)));
 }
 
 TEST(FailSafeRepeats, ASpentWriteLimitFails) {

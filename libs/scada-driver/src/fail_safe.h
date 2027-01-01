@@ -161,6 +161,15 @@ enum class FailSafeEvent : std::uint8_t {
     LEVEL_UNKNOWN,  // the row's channel went away (GONE, 13.5): the level
                     // its write set is no longer known, so APPLIED went back
                     // to PENDING (the committee's rule 1 on #525; D-351)
+    REOPEN,         // the output's level was set by its channel's reopen, which
+                    // requested it at its safe value, whatever the row's state
+    // (#640, D-399). PENDING went to APPLIED where that value is
+    // the row's write (the committee on #525, D-351); else `from`
+    // and `to` are the row's state, unchanged
+    // A hand-over requested the output's new line at its safe value: a
+    // REPLACE or a new line, by its `at_start` (D-404; the SCADA review of
+    // PR 663). `from` and `to` are the row's state, unchanged.
+    REPLACED,
 };
 
 // One journal record. `control` is the read of rule 2 when the condition
@@ -280,6 +289,39 @@ public:
     // ends had its one write answered and its line is released next.
     SCADA_RT void level_unknown(std::uint32_t row, std::int64_t now) noexcept;
 
+    // The channel of `row` was opened again after it went away (a REOPEN
+    // that succeeded, 13.5; the committee on #525, D-351). A FAILED row
+    // starts again as PENDING, its refusals reset and journalled, since the
+    // device may be a new one. Then, when `opened_at_safe` (the open
+    // requested the output at its safe value, opens_at_safe), one REOPEN
+    // record says that the open set the level, whatever the row's state
+    // (#640, D-399). If the row is PENDING and its action is that safe
+    // value, the open was its write: it goes to APPLIED, and nothing is
+    // sent again. Every other row keeps its state: NONE claims nothing, a
+    // `release` is sent at the return, and a row that ends has its one
+    // write still.
+    SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
+                           bool opened_at_safe) noexcept;
+    // A reload in place (d2d-2; D-404, SCADA's rulings), before the new
+    // engine's first cycle. `carry_attach`: the attach time is `from`'s, so
+    // that the grace does not start again. `carry`: row `row` takes over
+    // `from`'s row `old_row` whole: its state, condition and control read,
+    // the grace seen over, the attempts and refusals, and the condition's
+    // start, from which a changed `after` now counts. Then, where the row
+    // was APPLIED and the action of its condition changed: to `hold`,
+    // nothing is written and it stays APPLIED, journalled; to another
+    // value, it goes back to PENDING, the new value written once.
+    void carry_attach(const FailSafeTable& from) noexcept {
+        attach_ns_ = from.attach_ns_;
+    }
+    void carry(std::uint32_t row, const FailSafeTable& from,
+               std::uint32_t old_row, std::int64_t now) noexcept;
+    // Scan thread, at a HANDED take-over: the hand-over requested `row`'s
+    // output, a new line, at its safe value (D-404): one REPLACED record;
+    // the row's state does not change (a new generation's row claims
+    // nothing yet).
+    SCADA_RT void replaced(std::uint32_t row, std::int64_t now) noexcept;
+
     // The write limit of `row`'s target is spent (8.9): PENDING becomes
     // FAILED (8.13.4 "Refusals and budgets").
     SCADA_RT void limit_spent(std::uint32_t row, std::int64_t now) noexcept;
@@ -293,7 +335,11 @@ public:
     // lost ends at once, with no write, and does not start again until
     // rule 1 or rule 2 has stopped holding. Call it before `evaluate` in
     // the same cycle, so the request supersedes the fail-safe write.
-    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now) noexcept;
+    // `source` is the request's (SCADA_SOURCE_*): an AUTO one also ends the
+    // grace of rule 3 for this output until the next `attach`, whatever its
+    // write is answered, since it proves that its controller acted (D-380).
+    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now,
+                                 std::uint8_t source) noexcept;
 
     // The write of the order `order_accepted` named was answered: anything
     // but OK takes the superseding back, so that control lost can start
@@ -330,7 +376,8 @@ private:
         FailSafeState state = FailSafeState::NONE;
         FailSafeCondition condition = FailSafeCondition::NONE;
         ControlRead control = ControlRead::UP;  // at the condition's start
-        bool seen_up = false;     // rule 3: control read UP since attach
+        // Rule 3, since attach: control read UP, or an AUTO request accepted.
+        bool grace_over = false;
         bool superseded = false;  // a request was accepted while 1, 2 hold
         std::int64_t superseded_ns = 0;  // when that request was accepted
         bool lost_armed = false;         // rules 1 and 2 hold after the grace

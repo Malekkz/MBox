@@ -98,12 +98,20 @@ void ScanWorker::run() noexcept {
     prefault_stack(PREFAULT_BYTES);
     // Outside the cycle: the scheduling is asked for once, and a refusal
     // leaves the normal scheduler (13.1's fallback mode).
+    bool applied = false;
     if (priority_ > 0) {
         const RealtimeOutcome outcome = try_realtime(priority_);
+        applied = outcome.applied;
         realtime_applied_.store(outcome.applied, std::memory_order_relaxed);
         realtime_error_.store(outcome.error, std::memory_order_relaxed);
         log_realtime(outcome);
     }
+    if (assume_realtime_) {
+        log_realtime_assumed();
+    }
+    // 13.1's slow-call rule acts only under SCHED_FIFO (D-359, D-410), or
+    // under a test's assumption of it; the engine is this thread's.
+    engine_->arm_slow_rule(applied || assume_realtime_);
     running_.store(true, std::memory_order_release);
     cycle_loop();
 }
@@ -130,6 +138,20 @@ SCADA_RT void ScanWorker::cycle_loop() noexcept {
                                  nullptr) == EINTR) {
         }
     }
+}
+
+void ScanWorker::log_realtime_assumed() noexcept {
+    if (log_ == nullptr) {
+        return;
+    }
+    timespec wall{};
+    (void)::clock_gettime(CLOCK_REALTIME, &wall);
+    const std::int64_t wall_ns =
+        (static_cast<std::int64_t>(wall.tv_sec) * NS_PER_S) + wall.tv_nsec;
+    (void)log_->push(LogLevel::WARNING, wall_ns,
+                     "realtime assumed for tests: the slow-call rule is "
+                     "armed whatever the scan's scheduling",
+                     {{"MESSAGE_ID", "io-realtime-assumed"}});
 }
 
 void ScanWorker::log_realtime(const RealtimeOutcome& outcome) noexcept {

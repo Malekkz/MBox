@@ -279,5 +279,18 @@ TEST(ProcessDeathTest, MemoryThatRunsOutIsAFailedStart) {
                 ::testing::ExitedWithCode(driver::EXIT_ERROR), "the hook ran");
 }
 
+// The tests' assumption of realtime (DriverSettings::assume_realtime_for_tests,
+// D-410) is no option of this program: a production command line can never
+// arm 13.1's slow-call rule without SCHED_FIFO. A malformed command line.
+TEST(Process, TheTestsRealtimeAssumptionIsRefused) {
+    const std::array<const char*, 4> argv{"scada-io", "--store", "s",
+                                          "--assume-realtime"};
+    ::testing::internal::CaptureStderr();
+    const int status = run_process(argv);
+    const std::string err = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(status, driver::EXIT_USAGE);
+    EXPECT_NE(err.find("--assume-realtime"), std::string::npos) << err;
+}
+
 }  // namespace
 }  // namespace scada::io::test

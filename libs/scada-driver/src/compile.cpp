@@ -11,12 +11,14 @@
 #include "compile_rules.h"
 #include "pacing_warnings.h"
 #include "reload_digest.h"
+#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/expanded_config.h"
 #include "scada/conf/node.h"
+#include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
 #include "scada/driver/failure.h"
@@ -26,6 +28,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "stop_budget_refusal.h"
+#include "write_list_warnings.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -189,6 +192,14 @@ void compile_device_keys(Reader& reader, NodeId device, CompiledDevice& out) {
                 reader.duration_at(*keepalive, "keepalive", KEEPALIVE)
                     .value_or(0);
         }
+    }
+    // `idle_timeout`: informative (CS 4.6), so never refused here; stage 3
+    // checks its form. Read for CW-642 only (D-385).
+    if (const std::optional<NodeId> idle =
+            reader.child(device, "idle_timeout")) {
+        const Result<std::int64_t> read =
+            conf::to_duration_ns(reader.document(), *idle);
+        out.idle_timeout_ns = read.ok() && read.value() > 0 ? read.value() : 0;
     }
     // `on_mismatch`: `refuse` unless the file says `warn` (4.8).
     out.refuse_on_mismatch = reader.text(device, "on_mismatch") != "warn";
@@ -481,6 +492,22 @@ std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
 // device's compiled memory. A protocol out of memory (RESOURCE_EXHAUSTED,
 // DI 2.2) ends the compile with that status: the file is not refused, the
 // load is retried (D-250).
+// The code of a refused plan (17.1; D-384): the protocol's own, 650 to
+// 699, for points it cannot read within the request limits (OUT_OF_RANGE);
+// otherwise, or for a code outside its range, the framework's CF-641.
+std::uint16_t plan_refusal_code(const Binding& binding, const Status& planned) {
+    constexpr std::uint16_t FIRST_PROTOCOL_CODE = 650;
+    constexpr std::uint16_t LAST_PROTOCOL_CODE = 699;
+    const FrameProtocol* protocol = binding.frame_protocol();
+    if (planned.code() != StatusCode::OUT_OF_RANGE || protocol == nullptr) {
+        return FRAMEWORK_REFUSAL_VALUE;
+    }
+    const std::uint16_t code = protocol->plan_refusal_code();
+    return code >= FIRST_PROTOCOL_CODE && code <= LAST_PROTOCOL_CODE
+               ? code
+               : FRAMEWORK_REFUSAL_VALUE;
+}
+
 Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
                     conf::Diagnostics& errors) {
     bool planned_all = true;
@@ -493,6 +520,7 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
             return planned;
         }
         if (!planned.ok()) {
+            each.place.code = plan_refusal_code(binding, planned);
             each.place.message =
                 "device " + device.name +
                 " cannot be planned: " + std::string(planned.message());
@@ -503,6 +531,19 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
         device.plan.requests.shrink_to_fit();
         // D-366: once demoted, nothing but a connect or a restart would
         // poll it again. A HAL plans no requests (13.5).
+        // D-383 (6.5, E1 of D-135): no request can keep it alive.
+        if (binding.frame_protocol() != nullptr && device.enabled &&
+            device.keepalive_ns > 0 && !device.plan.keepalive.has_value()) {
+            conf::Diagnostic warning = each.place;
+            warning.severity = conf::Severity::WARNING;
+            warning.code = FRAMEWORK_WARNING_NO_KEEPALIVE;
+            warning.message =
+                "device " + device.name +
+                ": keepalive cannot be served: every request reads a "
+                "side_effect or exclusive range or is part of a chain that "
+                "cannot be read alone; no keep-alive is sent";
+            errors.add(std::move(warning));
+        }
         if (binding.frame_protocol() != nullptr && device.enabled &&
             !probeable(device.plan)) {
             conf::Diagnostic warning = std::move(each.place);
@@ -645,6 +686,60 @@ std::vector<std::vector<conf::Diagnostic>> poll_group_places(
     return places;
 }
 
+// The place of each output of each device of each channel, in the order of
+// the compiled ones: its item in the file's `outputs`. Taken before the file
+// is freed, for CW-642, given once the devices are planned (D-385).
+using OutputPlaces =
+    std::vector<std::vector<std::vector<std::optional<conf::Diagnostic>>>>;
+
+OutputPlaces output_places(const Reader& reader,
+                           const std::vector<detail::OutputPlace>& outputs,
+                           const CompiledConfig& built) {
+    OutputPlaces places(built.channels.size());
+    for (std::size_t channel = 0; channel < built.channels.size(); ++channel) {
+        const std::vector<CompiledDevice>& devices =
+            built.channels[channel].devices;
+        places[channel].resize(devices.size());
+        for (std::size_t device = 0; device < devices.size(); ++device) {
+            places[channel][device].resize(devices[device].outputs.size());
+        }
+    }
+    for (const detail::OutputPlace& output : outputs) {
+        if (output.channel < places.size() &&
+            output.device < places[output.channel].size() &&
+            output.output < places[output.channel][output.device].size()) {
+            places[output.channel][output.device][output.output] =
+                reader.diagnostic(FRAMEWORK_WARNING_WRITE_LIST, output.node,
+                                  {});
+        }
+    }
+    return places;
+}
+
+// The warnings that need the plans: CW-606 and CW-608 (D-122, D-341) and
+// CW-642 (D-385). A HAL's channels have no planned requests (13.5) and its
+// outputs are local, sent by no list.
+void warn_after_planning(
+    const Binding& binding, const CompiledConfig& built,
+    const std::vector<std::vector<conf::Diagnostic>>& group_places,
+    const OutputPlaces& list_places, conf::Diagnostics& errors) {
+    const FrameProtocol* protocol = binding.frame_protocol();
+    if (protocol == nullptr) {
+        return;
+    }
+    for (std::size_t index = 0;
+         index < std::min(built.channels.size(), group_places.size());
+         ++index) {
+        detail::warn_unservable_groups(built.channels[index], *protocol,
+                                       group_places[index], errors);
+    }
+    for (std::size_t index = 0;
+         index < std::min(built.channels.size(), list_places.size()); ++index) {
+        detail::warn_long_write_lists(built.channels[index], list_places[index],
+                                      errors);
+    }
+}
+
 // The compile of `file` with the sources and zones of `settings` (whose
 // own `file` is not read). `owner`, when given, holds `file` and is freed
 // once nothing more is read from it, before the devices are planned, so
@@ -726,6 +821,7 @@ Status compile_all(const conf::ExpandedConfig& file,
     }
     const std::vector<std::vector<conf::Diagnostic>> group_places =
         poll_group_places(reader, root, built);
+    const OutputPlaces list_places = output_places(reader, outputs, built);
     // Nothing below reads the file: `tree`, `root` and `reader` are not
     // used again.
     if (owner != nullptr) {
@@ -735,17 +831,7 @@ Status compile_all(const conf::ExpandedConfig& file,
         !planned.ok()) {
         return planned;
     }
-    // CW-606 and CW-608 need the plans (D-122, D-341). A HAL's channels
-    // have no planned requests (13.5).
-    if (const FrameProtocol* protocol = binding.frame_protocol();
-        protocol != nullptr) {
-        for (std::size_t index = 0;
-             index < std::min(built.channels.size(), group_places.size());
-             ++index) {
-            detail::warn_unservable_groups(built.channels[index], *protocol,
-                                           group_places[index], errors);
-        }
-    }
+    warn_after_planning(binding, built, group_places, list_places, errors);
     out = std::move(built);
     return {};
 }
@@ -851,9 +937,18 @@ std::string stop_budget_refusal(const CompiledChannel& channel,
         named_parts += named_parts.empty() ? "" : "; ";
         named_parts += "longest single write: " + single;
     }
-    return "channel " + channel.name + ": stop budget " + ms_of(budget_ns) +
-           " ms exceeds " + ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" +
-           named_parts + ")";
+    std::string message = "channel " + channel.name + ": stop budget " +
+                          ms_of(budget_ns) + " ms exceeds " +
+                          ms_of(STOP_BUDGET_LIMIT_NS) + " ms (" + named_parts +
+                          ")";
+    if (channel.transport == TransportKind::RTU_OVER_TCP) {
+        // Why a step counts its time-out twice here (7.1; D-372), so that
+        // the user knows which keys to lower.
+        message +=
+            "; on rtu_over_tcp the rest of a forwarded answer has the "
+            "time-out again";
+    }
+    return message;
 }
 
 }  // namespace detail

@@ -6,6 +6,7 @@
 #include "expand_cases.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
+#include "scada/conf/diagnostic.h"
 #include "scada/conf/tag_set.h"
 #include "scada/conf/validate.h"
 #include "scada/tag/tag_set.h"
@@ -580,6 +581,43 @@ TEST(TagSetBuilder, TheDataPlaneSettings) {
               Lines{"queue events.cmd cmd -> audit 64"});
     EXPECT_EQ(starting_with(lines, "queue result.io"),
               Lines{"queue result.io.cmd io -> cmd 4096"});
+}
+
+// CW-1017 (#136 c61.5, D-392): a `data_plane.processes` entry for a
+// process the tree does not have has no effect, and is named at its key:
+// a driver of a protocol no channel uses, a misspelt one among them
+// (`drv-modbu`). A name that is no process at all is CF-212 at stage 3.
+// The base tree's processes (control, and drv-modbus for its channel) take
+// theirs without one.
+TEST(TagSetBuilder, AProcessEntryForNoProcessIsWarned) {
+    Files files = base_tree();
+    files["system.yaml"] = std::string(SYSTEM) +
+                           "data_plane:\n"
+                           "  processes:\n"
+                           "    control: { heartbeat_timeout_ms: 800 }\n"
+                           "    drv-modbus: { heartbeat_timeout_ms: 1500 }\n"
+                           "    drv-modbu: { heartbeat_timeout_ms: 800 }\n"
+                           "    drv-x: { heartbeat_timeout_ms: 1500 }\n";
+    const FixedUidLookup lookup(unit_users());
+    const Result<Validation> validation =
+        validated_with(files, Users::on_unit(lookup));
+    ASSERT_TRUE(validation.ok());
+    for (const Diagnostic& error : validation.value().report.errors) {
+        ADD_FAILURE() << format(error);
+    }
+    Lines warned;
+    for (const Diagnostic& warning : validation.value().report.warnings) {
+        if (code_text(warning) == "CW-1017") {
+            warned.push_back(format(warning));
+        }
+    }
+    EXPECT_EQ(warned, (Lines{"system.yaml:7:5: warning CW-1017: "
+                             "data_plane.processes.drv-modbu names no "
+                             "process "
+                             "of the tree",
+                             "system.yaml:8:5: warning CW-1017: "
+                             "data_plane.processes.drv-x names no process "
+                             "of the tree"}));
 }
 
 // The uids of `set`, each checked to be a usable placeholder: not 0 and

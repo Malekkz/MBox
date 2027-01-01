@@ -429,9 +429,9 @@ SCADA_RT bool ScanEngine::write_orders(Channel& channel) noexcept {
     // no call, and its orders are answered as not written.
     HalStatus status = HalStatus::GONE;
     if (channel.state != nullptr) {
-        status =
+        status = cycle_status(
             hal_->write_outputs(*channel.served.compiled, scan_state(channel),
-                                channel.writes, channel.results);
+                                channel.writes, channel.results));
     }
     const std::int64_t last_sent = clock_->monotonic_ns();
     return apply_writes(channel, status, first_sent, last_sent,
@@ -450,25 +450,20 @@ SCADA_RT bool ScanEngine::apply_writes(Channel& channel, HalStatus status,
             channel.counters->orders_written.fetch_add(
                 channel.writes.size(), std::memory_order_relaxed);
         }
-        if (duration_ns > SLOW_HAL_CALL_NS) {
-            channel.counters->slow_calls.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        }
+        note_call(channel, duration_ns);
         if (status != HalStatus::OK) {
-            // The channel was not usable. FAILED: nothing of the call was
-            // written. GONE: the writes before the failing line request
-            // keep their results, the rest are NOT_WRITTEN (the committee
-            // on #525; D-351). A helper channel's GONE is still a failed
-            // call (107-f2), and its results are taken as nothing written.
+            // The channel was not usable. Each write keeps the result the
+            // backend gave its line, NOT_WRITTEN where it gave none, so that
+            // an order that moved its line is not answered as not sent.
+            // FAILED: a line that failed is UNKNOWN beside others that are
+            // OK (D-411). GONE: the writes before the failing line request
+            // keep theirs, the rest are NOT_WRITTEN (the committee on #525;
+            // D-351), on a helper channel too (D-406).
             if (called) {
                 channel.counters->write_failures.fetch_add(
                     1, std::memory_order_relaxed);
             }
             channel.hal_ok = false;
-            if (status != HalStatus::GONE || channel.on_helper) {
-                std::fill(channel.results.begin(), channel.results.end(),
-                          HalWriteResult::NOT_WRITTEN);
-            }
         }
         if (called) {
             // Before a GONE ends the channel, which forgets every level.

@@ -126,6 +126,7 @@ endfunction()
 # scada_add_test(<name> KIND <unit|integration|perf> SOURCES <files...>
 #                [DEPENDS <targets...>] [ENVIRONMENT <NAME=value...>]
 #                [SUITES <suite...> [OTHERS_FIRST <suite...>]]
+#                [SHARES <part> <Suite[:Suite...]> <seconds> ...]
 #                [GATES <Suite.Test...>] [EXCLUDE <Suite.Test...>]
 #                [PERF_SHARE <n>]
 #                [TIMEOUT <seconds>])
@@ -154,13 +155,25 @@ endfunction()
 # matches no test case runs in neither and is not missed; the first part
 # fails when googletest reports "Running 0 tests", as a named suite does.
 #
+# SHARES splits an executable into parts of several suites each, for one
+# that comes near its kind's limit as a whole (#676, D-413): each triple
+# registers `<name>.<part>` running `--gtest_filter=<Suite>.*:...` with a
+# limit of <seconds>, which may never exceed the kind's (scada_test_timeout),
+# and `<name>.others` runs every suite in no part, under TIMEOUT, so that a
+# suite added later is never left out. A part that matches no test case,
+# after a rename, fails when googletest reports "Running 0 tests". EXCLUDE
+# names filter patterns (`Suite.*`) that `<name>.others` leaves out because
+# other tests run them. The test `<name>.shares` checks that the CTest tests
+# running this executable select every test case exactly once, and that
+# every suite a part names still matches a test case
+# (gtest_shares_check.cmake). SUITES, SHARES and GATES do not go together.
+#
 # GATES does the same for single test cases: `<name>.<Suite.Test>` running
 # `--gtest_filter=<Suite.Test>`, and `<name>.others` running every test not
 # named, for an executable whose test cases each take long enough that a
 # whole suite would come near the kind's limit (#426). EXCLUDE names test
 # cases `<name>.others` leaves out because they are registered elsewhere
-# (with another environment, say); with SUITES its entries are filters,
-# `<Suite>.*` for a whole suite (D-389). SUITES and GATES do not go together.
+# (with another environment, say).
 # A gate that matches no test case, after a rename, would run nothing and
 # pass: each gate test fails when googletest reports "Running 0 tests"
 # (SCADA_NO_TEST_RUN; FAIL_REGULAR_EXPRESSION keeps the exit status's
@@ -177,9 +190,15 @@ endfunction()
 # with it, as `scada-perf-share-<n>` depends on the executable.
 function(scada_add_test name)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "KIND;PERF_SHARE;TIMEOUT"
-    "SOURCES;DEPENDS;ENVIRONMENT;SUITES;GATES;EXCLUDE;OTHERS_FIRST")
-  if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR (arg_SUITES AND arg_GATES)
-     OR (arg_EXCLUDE AND NOT (arg_GATES OR arg_SUITES))
+    "SOURCES;DEPENDS;ENVIRONMENT;SUITES;SHARES;GATES;EXCLUDE;OTHERS_FIRST")
+  set(splits 0)
+  foreach(split IN ITEMS arg_SUITES arg_SHARES arg_GATES)
+    if(${split})
+      math(EXPR splits "${splits} + 1")
+    endif()
+  endforeach()
+  if(arg_UNPARSED_ARGUMENTS OR NOT arg_SOURCES OR splits GREATER 1
+     OR (arg_EXCLUDE AND NOT arg_GATES AND NOT arg_SHARES)
      OR (arg_OTHERS_FIRST AND NOT arg_SUITES))
     message(FATAL_ERROR "scada_add_test(${name}): bad arguments")
   endif()
@@ -230,6 +249,64 @@ function(scada_add_test name)
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     return()
   endif()
+  if(arg_SHARES)
+    list(LENGTH arg_SHARES count)
+    math(EXPR remainder "${count} % 3")
+    if(count EQUAL 0 OR NOT remainder EQUAL 0)
+      message(FATAL_ERROR
+        "scada_add_test(${name}): SHARES takes <part> <suites> <seconds> triples")
+    endif()
+    set(named "")
+    math(EXPR last "${count} - 1")
+    foreach(index RANGE 0 ${last} 3)
+      math(EXPR at_suites "${index} + 1")
+      math(EXPR at_seconds "${index} + 2")
+      list(GET arg_SHARES ${index} part)
+      list(GET arg_SHARES ${at_suites} suites)
+      list(GET arg_SHARES ${at_seconds} seconds)
+      if(NOT part MATCHES "^[a-z0-9-]+$" OR part STREQUAL "others"
+         OR part STREQUAL "shares")
+        message(FATAL_ERROR "scada_add_test(${name}): bad SHARES part '${part}'")
+      endif()
+      string(REPLACE ":" ";" suites "${suites}")
+      set(filter "")
+      foreach(suite IN LISTS suites)
+        if(NOT suite MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
+          message(FATAL_ERROR
+            "scada_add_test(${name}): SHARES suite '${suite}' is not a suite name")
+        endif()
+        list(APPEND filter "${suite}.*")
+      endforeach()
+      list(APPEND named ${filter})
+      list(JOIN filter ":" filter)
+      scada_test_timeout("${arg_KIND}" "${seconds}" part_timeout)
+      add_test(NAME ${name}.${part} COMMAND ${name} --gtest_filter=${filter})
+      set_tests_properties(${name}.${part} PROPERTIES
+        LABELS "${labels}"
+        TIMEOUT ${part_timeout}
+        FAIL_REGULAR_EXPRESSION "${SCADA_NO_TEST_RUN}"
+        ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    endforeach()
+    list(APPEND named ${arg_EXCLUDE})
+    list(JOIN named ":" excluded)
+    add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
+    set_tests_properties(${name}.others PROPERTIES
+      LABELS "${labels}"
+      TIMEOUT ${timeout}
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    # The check reads the tests CTest registered, so it runs after every
+    # other directory has added its own; its label is the executable's.
+    add_test(NAME ${name}.shares
+      COMMAND ${CMAKE_COMMAND} "-DCTEST=${CMAKE_CTEST_COMMAND}"
+        "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+        "-DPROGRAM=$<TARGET_FILE:${name}>"
+        -P "${PROJECT_SOURCE_DIR}/cmake/gtest_shares_check.cmake")
+    set_tests_properties(${name}.shares PROPERTIES
+      LABELS "${labels}"
+      TIMEOUT 60
+      ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
+    return()
+  endif()
   if(NOT arg_SUITES)
     add_test(NAME ${name} COMMAND ${name})
     set_tests_properties(${name} PROPERTIES
@@ -268,7 +345,6 @@ function(scada_add_test name)
       ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${arg_ENVIRONMENT}")
     list(APPEND named ${first})
   endif()
-  list(APPEND named ${arg_EXCLUDE})
   list(JOIN named ":" excluded)
   add_test(NAME ${name}.others COMMAND ${name} --gtest_filter=-${excluded})
   set_tests_properties(${name}.others PROPERTIES

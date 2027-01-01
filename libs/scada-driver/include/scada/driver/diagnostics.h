@@ -35,6 +35,10 @@ struct DeviceCounts {
     // `SampleSink::text_used` calls past the buffer's free part, a protocol
     // fault (2.2); not a system tag of 11.1.
     std::uint64_t text_faults = 0;
+    // VALUE samples of another kind than their point's raw type, refused
+    // BAD and also counted in `invalid` (5.1, D-376); not a system tag of
+    // 11.1.
+    std::uint64_t sample_kind = 0;
     std::int64_t last_ok_time_ns = 0;  // ns UTC of the last valid answer; 0
                                        // before the first
     std::int64_t last_status = 0;      // raw code of the last error answer

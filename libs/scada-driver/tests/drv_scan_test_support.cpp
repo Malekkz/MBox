@@ -15,6 +15,7 @@
 #include "scada/driver/protocol.h"
 #include "test_hal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -26,10 +27,12 @@
 #include <fstream>
 #include <ios>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -53,11 +56,18 @@ constexpr std::string_view USAGE =
     "           [--scan-period-ms N] [--input-high LINE]...\n"
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--slow-read-after K]\n"
-    "           [--slow-read-ms N]\n"
+    "           [--slow-read-ms N] [--slow-read-count N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
+    "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
+    "           [--fail-local-record PATH] [--hold-local-rebuilt PATH]\n"
+    "           [--fail-local-rebuild PATH] [--hold-moves PATH]\n"
+    "           [--input-file PATH]\n"
     "           [--gate-takes PATH] [--failing-warning-ms N]\n"
     "           [--gone-after-reads K] [--absent-reopens K] [--helper]\n"
+    "           [--wrong-kind-point INDEX]\n"
+    "           [--gone-at-held-write] [--assume-realtime]\n"
+    "           [--reconfigure-same]\n"
     "A driver of local I/O on the test HAL (D-305), for the integration\n"
     "tests of the scan runner. It loads the configuration of the process\n"
     "(--process, by default io) from the version store DIR.\n"
@@ -69,12 +79,23 @@ constexpr std::string_view USAGE =
     "--hold-reads-after holds every read after the first K for up to 300 ms,\n"
     "or until a channel is closed, before it touches its channel.\n"
     "--slow-read-after holds the one read after the first K for 1.5 s, or\n"
-    "--slow-read-ms N ms (1 to 60000), or until a channel is closed.\n"
+    "--slow-read-ms N ms (1 to 60000), or until a channel is closed;\n"
+    "--slow-read-count holds N such reads (1 or more), one after another.\n"
     "--destroy-unjoined destroys the driver of a run whose threads are not\n"
     "joined, prints the counts below without destroying the HAL, and ends\n"
     "the process at once.\n"
     "--fault-loads makes a load end as one of files not readable now while\n"
     "PATH holds a count above 0, taking one each time.\n"
+    "--hold-local-ending and --hold-local-paused hold a reload in place of\n"
+    "the local channels in its ends, or once its scan paused, while the\n"
+    "file PATH exists, and --hold-local-rebuilt once its rebuilt scan\n"
+    "runs; a stop never waits for them. --fail-local-rebuild makes the\n"
+    "scan's rebuild fail while the file PATH exists. --hold-moves keeps a\n"
+    "channel the scan set MOVING so, unmoved, while the file PATH exists.\n"
+    "--input-file makes test line LINE read LEVEL while the file PATH holds\n"
+    "\"LINE LEVEL\", looked at every few milliseconds.\n"
+    "--fail-local-record makes the running record of such a reload fail\n"
+    "while the file PATH exists: the reload is rolled back.\n"
     "--hold-loads keeps the result of a load back while the file PATH\n"
     "exists.\n"
     "--gate-takes makes the command thread take no request while PATH\n"
@@ -85,10 +106,21 @@ constexpr std::string_view USAGE =
     "as a chip unplugged, until the channel is closed; --absent-reopens\n"
     "then makes the next K opens answer ABSENT, the chip still away.\n"
     "--helper places the channel on a helper thread (D-359).\n"
+    "--wrong-kind-point gives the point INDEX of its channel as an unsigned\n"
+    "raw, a kind its bool point does not take (D-376).\n"
+    "--gone-at-held-write makes the first set_safe_state on the main\n"
+    "thread, the write of a line held across a generation change, answer\n"
+    "GONE, and the reads too until the channel is closed.\n"
+    "--assume-realtime arms the slow-call rule of 13.1 as if the scan ran\n"
+    "under SCHED_FIFO, its scheduling unchanged (D-410). This program's\n"
+    "only; scada-io and the drivers refuse it.\n"
     "At the end of a run whose threads are joined, the line `scan-test:\n"
-    "opens=A closes=B calls_after_close=C attempts=D` is printed on\n"
-    "standard error once the HAL is destroyed, before the tag database is\n"
-    "detached.\n"
+    "opens=A closes=B calls_after_close=C attempts=D start=E reopen=F\n"
+    "level=G reconfigures=H` is printed on standard error once the HAL is\n"
+    "destroyed, before the tag database is detached: E and F count the opens\n"
+    "by kind, G the STARTs with an output at the level written last, H the\n"
+    "calls of reconfigure_channel (each answered FAILED, but with\n"
+    "--reconfigure-same one whose lines are all SAME, answered OK).\n"
     "Exit status: 0 stopped, 1 failed, 2 usage, 4 stall.\n";
 
 // The state of a channel the scripted HAL opened: the test HAL's, and
@@ -167,6 +199,16 @@ private:
         return true;
     }
 
+    bool optional_count(std::optional<std::uint32_t>& out,
+                        std::uint32_t limit) {
+        std::uint32_t value = 0;
+        if (!count(value, limit)) {
+            return false;
+        }
+        out = value;
+        return true;
+    }
+
     bool millis(std::int64_t& out, std::uint32_t limit) {
         std::uint32_t value = 0;
         if (!count(value, limit) || value == 0) {
@@ -197,11 +239,47 @@ private:
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
         }
+        if (arg == "--slow-read-count") {
+            return count(options_.slow_read_count, MAX_COUNT) &&
+                   options_.slow_read_count > 0;
+        }
+        if (arg == "--wrong-kind-point") {
+            return optional_count(options_.wrong_kind_point, MAX_COUNT);
+        }
+        if (arg == "--assume-realtime") {
+            options_.settings.assume_realtime_for_tests = true;
+            return true;
+        }
+        if (arg == "--reconfigure-same") {
+            options_.reconfigure_same = true;
+            return true;
+        }
+        return std::nullopt;
+    }
+
+    // The holds and faults of a local reload in place (d2d-2).
+    std::optional<bool> reload_option(std::string_view arg) {
+        for (const auto& [flag, path] :
+             {std::pair<std::string_view, std::string*>{
+                  "--hold-local-ending", &options_.hold_local_ending},
+              {"--hold-local-paused", &options_.hold_local_paused},
+              {"--hold-local-rebuilt", &options_.hold_local_rebuilt},
+              {"--fail-local-rebuild", &options_.fail_local_rebuild},
+              {"--fail-local-record", &options_.fail_local_record},
+              {"--hold-moves", &options_.hold_moves},
+              {"--input-file", &options_.input_file}}) {
+            if (arg == flag) {
+                return text(*path);
+            }
+        }
         return std::nullopt;
     }
 
     bool option(std::string_view arg) {
         if (const std::optional<bool> taken = read_option(arg)) {
+            return *taken;
+        }
+        if (const std::optional<bool> taken = reload_option(arg)) {
             return *taken;
         }
         DriverSettings& settings = options_.settings;
@@ -266,6 +344,10 @@ private:
         if (arg == "--absent-reopens") {
             return count(options_.absent_reopens, MAX_COUNT);
         }
+        if (arg == "--gone-at-held-write") {
+            options_.gone_at_held_write = true;
+            return true;
+        }
         if (arg == "--helper") {
             options_.helper = true;
             return true;
@@ -306,6 +388,18 @@ bool take_one(std::atomic<std::uint32_t>& left) noexcept {
     return now > 0;
 }
 
+// Whether `channel` has an output whose open is at the level written last
+// (D-355's `AtStart::LEVEL`).
+bool opens_at_level(const CompiledChannel& channel) noexcept {
+    return std::ranges::any_of(
+        channel.devices, [](const CompiledDevice& device) {
+            return std::ranges::any_of(
+                device.outputs, [](const CompiledOutput& output) {
+                    return output.fail_safe.at_start == AtStart::LEVEL;
+                });
+        });
+}
+
 }  // namespace
 
 std::string_view scan_test_usage() noexcept {
@@ -324,9 +418,13 @@ ScriptedHal::ScriptedHal(TestLines& lines,
       stall_after_reads_(options.stall_after_reads),
       hold_reads_after_(options.hold_reads_after),
       slow_read_after_(options.slow_read_after),
+      slow_read_count_(options.slow_read_count),
       slow_read_ns_(std::int64_t{options.slow_read_ms} * NS_PER_MS),
       fail_left_(options.fail_opens),
-      absent_left_(options.absent_opens) {}
+      absent_left_(options.absent_opens),
+      gone_armed_(options.gone_at_held_write),
+      reconfigure_same_(options.reconfigure_same),
+      main_thread_(std::this_thread::get_id()) {}
 
 ScriptedHal::~ScriptedHal() {
     print_counts();
@@ -342,7 +440,14 @@ void ScriptedHal::print_counts() const {
         std::to_string(calls_after_close_.load(std::memory_order_relaxed) +
                        lines_->calls_after_close) +
         " attempts=" +
-        std::to_string(attempts_.load(std::memory_order_relaxed)) + "\n";
+        std::to_string(attempts_.load(std::memory_order_relaxed)) + " start=" +
+        std::to_string(start_attempts_.load(std::memory_order_relaxed)) +
+        " reopen=" +
+        std::to_string(reopen_attempts_.load(std::memory_order_relaxed)) +
+        " level=" +
+        std::to_string(level_attempts_.load(std::memory_order_relaxed)) +
+        " reconfigures=" +
+        std::to_string(reconfigures_.load(std::memory_order_relaxed)) + "\n";
     std::cerr << line << std::flush;
 }
 
@@ -353,9 +458,16 @@ Status ScriptedHal::describe_channels(const DriverConfig& config,
 }
 
 HalStatus ScriptedHal::open_channel(
-    const CompiledChannel& channel,
+    const CompiledChannel& channel, OpenKind kind,
     std::unique_ptr<HalChannelState>& state) const noexcept {
     attempts_.fetch_add(1, std::memory_order_relaxed);
+    (kind == OpenKind::REOPEN ? reopen_attempts_ : start_attempts_)
+        .fetch_add(1, std::memory_order_relaxed);
+    // LEVEL is used at START only: a REOPEN never replays it (D-351).
+    const bool at_level = kind == OpenKind::START && opens_at_level(channel);
+    if (at_level) {
+        level_attempts_.fetch_add(1, std::memory_order_relaxed);
+    }
     // 13.5's strong guarantee: a scripted failure leaves `state` empty.
     if (take_one(fail_left_)) {
         return HalStatus::FAILED;
@@ -364,7 +476,7 @@ HalStatus ScriptedHal::open_channel(
         return HalStatus::ABSENT;
     }
     std::unique_ptr<HalChannelState> opened;
-    const HalStatus status = inner_.open_channel(channel, opened);
+    const HalStatus status = inner_.open_channel(channel, kind, opened);
     if (status != HalStatus::OK || !opened) {
         return status;
     }
@@ -397,6 +509,15 @@ HalPlacement ScriptedHal::placement(
                ? HalPlacement{.helper = false,
                               .call_bound_ns = TEST_CALL_BOUND_NS}
                : inner_.placement(channel, *scripted->inner);
+}
+
+void ScriptedHal::found_levels(const CompiledChannel& channel,
+                               const HalChannelState& state,
+                               std::span<LineLevel> out) const noexcept {
+    if (const auto* const scripted =
+            dynamic_cast<const ScriptedState*>(&state)) {
+        inner_.found_levels(channel, *scripted->inner, out);
+    }
 }
 
 SCADA_RT HalChannelState& ScriptedHal::inner_of(
@@ -441,6 +562,11 @@ SCADA_RT void ScriptedHal::hold_open_for(std::int64_t hold_ns) const noexcept {
 SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
                                             HalChannelState& state,
                                             SampleSink& out) const noexcept {
+    if (const std::int32_t line = forced_line_.load(std::memory_order_acquire);
+        line >= 0 && static_cast<std::size_t>(line) < lines_->lines.size()) {
+        std::next(lines_->lines.begin(), line)->level =
+            forced_level_.load(std::memory_order_relaxed);
+    }
     if (hold_reads_after_ > 0 &&
         held_reads_.fetch_add(1, std::memory_order_relaxed) >=
             hold_reads_after_) {
@@ -450,10 +576,13 @@ SCADA_RT HalStatus ScriptedHal::read_inputs(const CompiledChannel& channel,
         constexpr std::int64_t HOLD_NS = 300'000'000;
         hold_open_for(HOLD_NS);
     }
-    if (slow_read_after_ > 0 &&
-        slow_reads_.fetch_add(1, std::memory_order_relaxed) ==
-            slow_read_after_) {
-        hold_open_for(slow_read_ns_);
+    if (slow_read_after_ > 0) {
+        const std::uint64_t read =
+            slow_reads_.fetch_add(1, std::memory_order_relaxed);
+        if (read >= slow_read_after_ &&
+            read - slow_read_after_ < slow_read_count_) {
+            hold_open_for(slow_read_ns_);
+        }
     }
     HalChannelState& inner = inner_of(state);
     if (stall_after_reads_ > 0 &&
@@ -478,7 +607,61 @@ SCADA_RT HalStatus ScriptedHal::set_safe_state(
     const CompiledChannel& channel, HalChannelState& state,
     std::span<const HalWrite> writes,
     std::span<HalWriteResult> results) const noexcept {
+    // Keyed on the main thread, not on "not the scan thread": a scan thread
+    // of the next generation has another id, and its first write must not
+    // take the fault the held write was meant to.
+    if (std::this_thread::get_id() == main_thread_ &&
+        gone_armed_.exchange(false, std::memory_order_acq_rel)) {
+        // As the test HAL's own GONE: nothing written, the results left as
+        // they were, and every call GONE until the close (13.5, D-351).
+        (void)inner_of(state);
+        lines_->gone.store(true);
+        return HalStatus::GONE;
+    }
     return inner_.set_safe_state(channel, inner_of(state), writes, results);
+}
+
+// The holds and faults of a local reload in place, from `options` (d2d-2):
+// each looks at its file while it exists.
+void wire_local_reload(ScanTestOptions& options) {
+    const auto exists = [](const std::string& path) {
+        std::error_code error;
+        return !path.empty() && std::filesystem::exists(path, error);
+    };
+    if (!options.hold_local_ending.empty() ||
+        !options.hold_local_paused.empty() ||
+        !options.hold_local_rebuilt.empty()) {
+        options.settings.local_reload_hold =
+            [exists, ending = options.hold_local_ending,
+             paused = options.hold_local_paused,
+             rebuilt =
+                 options.hold_local_rebuilt](DriverSettings::LocalHold place) {
+                switch (place) {
+                    case DriverSettings::LocalHold::ENDING:
+                        return exists(ending);
+                    case DriverSettings::LocalHold::PAUSED:
+                        return exists(paused);
+                    case DriverSettings::LocalHold::REBUILT:
+                        return exists(rebuilt);
+                }
+                return false;
+            };
+    }
+    if (!options.fail_local_rebuild.empty()) {
+        options.settings.local_rebuild_fault =
+            [exists, path = options.fail_local_rebuild] {
+                return exists(path);
+            };
+    }
+    if (!options.hold_moves.empty()) {
+        options.settings.move_hold = [exists, path = options.hold_moves] {
+            return exists(path);
+        };
+    }
+    if (!options.fail_local_record.empty()) {
+        options.settings.local_record_fault =
+            [exists, path = options.fail_local_record] { return exists(path); };
+    }
 }
 
 int scan_test_run(int argc, char** argv) {
@@ -511,10 +694,12 @@ int scan_test_run(int argc, char** argv) {
     TestLines lines;
     lines.gone_after_reads = options->gone_after_reads;
     lines.absent_reopens = options->absent_reopens;
+    lines.wrong_kind_point = options->wrong_kind_point;
     lines.placement.helper = options->helper;
-    if (options->helper) {
-        lines.placement.reason = PlacementReason::HELPER_EXPLICIT;
-    }
+    // As `scan: auto` on the platform bus, a local channel's default: the
+    // slow-call rule may move it (13.1; D-410).
+    lines.placement.reason = options->helper ? PlacementReason::HELPER_EXPLICIT
+                                             : PlacementReason::AUTO_PLATFORM;
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;
@@ -530,6 +715,7 @@ int scan_test_run(int argc, char** argv) {
             return !std::filesystem::exists(path, error);
         };
     }
+    wire_local_reload(*options);
     if (!options->hold_loads.empty()) {
         options->settings.load_hold = [path = options->hold_loads] {
             // Looked at each millisecond until the test removes it.
@@ -541,6 +727,24 @@ int scan_test_run(int argc, char** argv) {
     }
     std::optional<ScriptedHal> hal;
     hal.emplace(lines, *options);
+    // `--input-file`: the file looked at every few milliseconds, its line
+    // and level given to the HAL; stopped before the HAL is destroyed.
+    std::jthread input_watch;
+    if (!options->input_file.empty()) {
+        input_watch = std::jthread(
+            [path = options->input_file, &hal](const std::stop_token& stop) {
+                constexpr auto LOOK = std::chrono::milliseconds(5);
+                while (!stop.stop_requested()) {
+                    std::ifstream file(path);
+                    std::int32_t line = -1;
+                    int level = 0;
+                    if (file >> line >> level) {
+                        hal->force_input(line, level != 0);
+                    }
+                    std::this_thread::sleep_for(LOOK);
+                }
+            });
+    }
     std::optional<Driver> process;
     process.emplace(*hal, clock, options->settings, &logger.value());
     const RunEnd end = process->run();
@@ -568,6 +772,7 @@ int scan_test_run(int argc, char** argv) {
     // destroyed (step 6), then the Driver detaches (step 7). A Driver that
     // still called the HAL here would use a HAL already gone, which the
     // sanitizer builds report.
+    input_watch = {};  // stopped and joined
     hal.reset();
     process.reset();
     return exit_status(end);

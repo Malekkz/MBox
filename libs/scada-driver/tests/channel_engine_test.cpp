@@ -355,19 +355,27 @@ struct LostSideEffect {
     EventRecord lost;  // the device's SIDE_EFFECT_LOST, count 0 if none
 };
 
-LostSideEffect lose_a_side_effect_read(TransportKind transport,
-                                       Fault fault = Fault::SILENT) {
+// One read of a range of unit 1, a side effect unless `side_effect` is
+// false, ended by `fault` and by what `arm` makes the transport do.
+LostSideEffect read_a_range(TransportKind transport, Fault fault,
+                            bool side_effect,
+                            void (*arm)(SimTransport&) = nullptr) {
     ReadRules rules{.max_units = LARGE};
-    rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
-                              .unit_id = 1,
-                              .first = 0,
-                              .last = 0}};
+    if (side_effect) {
+        rules.ranges = {ReadRange{.kind = ReadRange::Kind::SIDE_EFFECT,
+                                  .unit_id = 1,
+                                  .first = 0,
+                                  .last = 0}};
+    }
     CompiledChannel side = make_channel(
         {{.name = "d1", .unit_id = 1, .points = adjacent(0, 1, SLOW)}}, rules);
     side.transport = transport;
     side.devices[0].failure = quick_failure(2, 3);
     Rig rig(std::move(side), 1);
     rig.bus.fault(1, fault);
+    if (arm != nullptr) {
+        arm(rig.transport);
+    }
     rig.run_until(500 * MILLISECOND);
     LostSideEffect lost{.requests = requests_of(rig.bus, 1),
                         .retries = rig.engine.counts().retries,
@@ -376,6 +384,11 @@ LostSideEffect lose_a_side_effect_read(TransportKind transport,
                         .lost = {}};
     (void)rig.engine.take_event(0, DeviceEvent::SIDE_EFFECT_LOST, lost.lost);
     return lost;
+}
+
+LostSideEffect lose_a_side_effect_read(TransportKind transport,
+                                       Fault fault = Fault::SILENT) {
+    return read_a_range(transport, fault, true);
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnTcpClosesAndIsNotReadAgain) {
@@ -461,6 +474,65 @@ TEST(ChannelEngine, AnUnreachableUnitBehindAGatewayIsNoLostSideEffect) {
         TransportKind::RTU_OVER_TCP, Fault::UNREACHABLE);
     EXPECT_GE(lost.requests, 1U);
     EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, AGatewaysSilentUnitIsALostSideEffect) {
+    // D-386 (c76.1): a gateway's TARGET_SILENT says it passed the request
+    // on and the unit did not answer; the unit may have read and cleared
+    // its flags, so the loss is logged with its range. As R-19 for reads,
+    // the connection is kept.
+    for (const TransportKind transport :
+         {TransportKind::RTU_OVER_TCP, TransportKind::TCP}) {
+        SCOPED_TRACE(static_cast<int>(transport));
+        const LostSideEffect lost =
+            lose_a_side_effect_read(transport, Fault::TARGET_SILENT);
+        EXPECT_EQ(lost.retries, 0U);
+        EXPECT_EQ(lost.own_closes, 0U);
+        EXPECT_GE(lost.lost.count, 1U);
+        EXPECT_EQ(lost.lost.lost,
+                  (LostRange{.space = 0, .first = 0, .last = 0}));
+    }
+}
+
+TEST(ChannelEngine, AGatewaysSilentUnitOnAPlainReadIsNoLostSideEffect) {
+    // D-386: only a side-effect read is lost.
+    const LostSideEffect lost =
+        read_a_range(TransportKind::RTU_OVER_TCP, Fault::TARGET_SILENT, false);
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, AConnectionClosedAfterAWholeSendIsALostSideEffect) {
+    // D-386 (c76.2): the peer closes while the read waits; `write` had
+    // taken the whole request, so the device may have cleared its flags.
+    // Logged once, with its range, as the channel is lost (7.3).
+    const LostSideEffect lost =
+        read_a_range(TransportKind::TCP, Fault::NONE, true,
+                     [](SimTransport& transport) { transport.empty_read(); });
+    EXPECT_EQ(lost.lost.count, 1U);
+    EXPECT_EQ(lost.lost.lost, (LostRange{.space = 0, .first = 0, .last = 0}));
+}
+
+TEST(ChannelEngine, AConnectionClosedAfterAWholeSendOfAPlainReadIsNoLoss) {
+    const LostSideEffect lost =
+        read_a_range(TransportKind::TCP, Fault::NONE, false,
+                     [](SimTransport& transport) { transport.empty_read(); });
+    EXPECT_GE(lost.requests, 1U);
+    EXPECT_EQ(lost.lost.count, 0U);
+}
+
+TEST(ChannelEngine, ASideEffectReadNotSentWholeIsNoLoss) {
+    // D-386, the committee's ruling: "sent whole" means `write` took the
+    // whole request. A send that failed, one taken in part, and a peer
+    // that had closed before the write lose nothing.
+    for (void (*arm)(SimTransport&) :
+         {+[](SimTransport& transport) { transport.failed_sends(1); },
+          +[](SimTransport& transport) { transport.partial_sends(1); },
+          +[](SimTransport& transport) { transport.close_by_peer(); }}) {
+        const LostSideEffect lost =
+            read_a_range(TransportKind::TCP, Fault::NONE, true, arm);
+        EXPECT_EQ(lost.lost.count, 0U);
+    }
 }
 
 TEST(ChannelEngine, ALostSideEffectReadOnASerialLineIsNotReadAgain) {
@@ -965,6 +1037,18 @@ bool all_comm_failed(const Rig& rig, std::uint32_t devices) {
     return true;
 }
 
+// Steps `rig` a millisecond at a time until device `device` is out of
+// CONNECTING, up to `limit_ns`: since D-375 a channel whose every unit is
+// demoted reconnects by its probes' time-outs, so a fixed instant may fall
+// between a close and the reconnect.
+void run_until_connected(Rig& rig, std::uint32_t device,
+                         std::int64_t limit_ns) {
+    while (rig.state(device) == DeviceStatus::CONNECTING &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+}
+
 TEST(ChannelEngine, ThreeSilentUnitsBehindAnAcceptingPeerGoBad) {
     // TCP, three silent units behind a peer that accepts every connect,
     // demote_after 5: the run of time-outs loses the connection, the values
@@ -976,6 +1060,8 @@ TEST(ChannelEngine, ThreeSilentUnitsBehindAnAcceptingPeerGoBad) {
     rig.run_until(60 * SECOND);
     EXPECT_GT(rig.engine.counts().losses, 0U);
     EXPECT_TRUE(all_comm_failed(rig, 3));
+    // Demoted, and DEMOTED again after each reconnect (7.4).
+    run_until_connected(rig, 0, 120 * SECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
 }
 
@@ -1019,8 +1105,218 @@ TEST(ChannelEngine, ASingleDeadUnitGoesBadAndIsDemotedAcrossReconnects) {
     rig.run_until(20 * SECOND);
     EXPECT_TRUE(all_comm_failed(rig, 1));
     rig.run_until(200 * SECOND);
+    // Demoted, and DEMOTED again after each reconnect (7.4).
+    run_until_connected(rig, 0, 260 * SECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
     EXPECT_TRUE(all_comm_failed(rig, 1));
+}
+
+// --- An all-demoted channel reconnects by its probes (7.3; D-375) --------
+
+// Two units on `transport`, each demoted at its first failure,
+// lost_after_timeouts 2; unit 1 answers as `first` and unit 2 as `second`.
+Rig& all_demoted(Rig& rig, Fault first, Fault second) {
+    rig.bus.fault(1, first);
+    rig.bus.fault(2, second);
+    return rig;
+}
+
+CompiledChannel two_demoted_after_one(TransportKind transport) {
+    CompiledChannel channel = channel_of(2, quick_failure(0, 1), transport);
+    channel.connection.lost_after_timeouts = 2;
+    return channel;
+}
+
+TEST(ChannelEngine, AnAllDemotedTcpChannelReconnectsByItsProbesTimeOuts) {
+    // A gateway that accepts and never forwards: both units demoted, no
+    // unit eligible, so each probe that times out adds to the run and every
+    // second one loses the connection. The reconnects follow the back-off
+    // (7.3: the first at once, then 1 s, doubling, as no valid answer came
+    // since), and after each the units are DEMOTED again (7.4).
+    Rig rig(two_demoted_after_one(TransportKind::TCP), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    rig.run_until(60 * SECOND);
+    EXPECT_GE(rig.engine.counts().own_closes, 3U);
+    const std::vector<std::int64_t>& connects = rig.transport.connect_times();
+    ASSERT_GE(connects.size(), 4U);
+    // Reconnects later than the first wait the growing back-off.
+    EXPECT_GE(connects[2] - connects[1], SECOND);
+    EXPECT_GE(connects[3] - connects[2], connects[2] - connects[1]);
+    run_until_connected(rig, 0, 120 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+}
+
+TEST(ChannelEngine, AnAllDemotedChannelAnsweredByGatewayExceptionsStays) {
+    // 0x0A (UNREACHABLE) and 0x0B (TARGET_SILENT): the gateway answers
+    // every probe, a valid frame that empties the run, so the connection
+    // is never lost (7.3; D-375).
+    for (const Fault fault : {Fault::UNREACHABLE, Fault::TARGET_SILENT}) {
+        Rig rig(two_demoted_after_one(TransportKind::TCP), 2);
+        all_demoted(rig, fault, fault);
+        rig.run_until(60 * SECOND);
+        EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+        EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+        EXPECT_EQ(rig.transport.connects(), 1);
+    }
+}
+
+TEST(ChannelEngine, AGatewayExceptionBetweenProbeTimeOutsKeepsTheConnection) {
+    // Unit 1 dead, unit 2 behind a gateway that cannot reach it, both
+    // demoted: unit 2's probes are answered by an exception between unit
+    // 1's probe time-outs, so the run never holds two (7.3; D-375).
+    Rig rig(two_demoted_after_one(TransportKind::TCP), 2);
+    all_demoted(rig, Fault::SILENT, Fault::UNREACHABLE);
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+}
+
+TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerEmptiesTheRun) {
+    // D-375: both units demoted, unit 1 dead. Once unit 1's probes have
+    // added to the run, unit 2 comes back: the exchange in which its probe
+    // is answered with data leaves the run empty, before any poll of it
+    // (lost_after_timeouts 10, so nothing is lost meanwhile).
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    rig.run_until(5 * SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    ASSERT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    ASSERT_GE(rig.engine.failures().timeout_run(), 1U);
+    rig.bus.fault(2, Fault::NONE);
+    // One exchange at a time, until unit 2's probe is answered.
+    for (int index = 0; index < 10'000 && rig.state(1) == DeviceStatus::DEMOTED;
+         ++index) {
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    ASSERT_NE(rig.state(1), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
+}
+
+// The peer closes the connection now; steps until the engine has
+// reconnected, up to `limit_ns`. The time from the close to the connect,
+// or -1 if it did not reconnect.
+std::int64_t peer_close_and_reconnect(Rig& rig, std::int64_t limit_ns) {
+    const int connects = rig.transport.connects();
+    rig.transport.close_by_peer();
+    const std::int64_t closed_at = rig.clock.monotonic_ns();
+    while (rig.transport.connects() == connects &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    return rig.transport.connects() == connects
+               ? -1
+               : rig.transport.connect_times().back() - closed_at;
+}
+
+// Steps `rig` a millisecond at a time until the bus has logged one more
+// request, up to `limit_ns`; true when it did.
+bool run_until_a_request(Rig& rig, std::int64_t limit_ns) {
+    const std::size_t sent = rig.bus.log().size();
+    while (rig.bus.log().size() == sent &&
+           rig.clock.monotonic_ns() < limit_ns) {
+        rig.run_until(rig.clock.monotonic_ns() + MILLISECOND);
+    }
+    return rig.bus.log().size() > sent;
+}
+
+TEST(ChannelEngine, WithNoUnitEligibleAnAnsweredProbeKeepsTheBackOffAtMin) {
+    // D-375: every unit demoted behind a gateway that answers each probe
+    // with an exception, and closes the session after each answered probe.
+    // While no unit is eligible a probe's answer is the connection's valid
+    // answer, so the reconnect back-off stays at `min` (1 s here) after
+    // each session, instead of climbing to `max` (1, 2, 4, 8 s) although
+    // every session answered.
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::UNREACHABLE, Fault::UNREACHABLE);
+    rig.run_until(SECOND);
+    ASSERT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    ASSERT_EQ(rig.state(1), DeviceStatus::DEMOTED);
+    constexpr std::int64_t LIMIT = 120 * SECOND;
+    for (int session = 0; session < 4; ++session) {
+        // A probe of this session answered, then the peer's close, which
+        // waits the back-off (7.3): `min` each time.
+        ASSERT_TRUE(run_until_a_request(rig, LIMIT));
+        EXPECT_EQ(peer_close_and_reconnect(rig, LIMIT),
+                  rig.channel.connection.reconnect_min_ns)
+            << "session " << session;
+    }
+}
+
+// Two units with the reconnect back-off grown to 4 s by two sessions that
+// nothing answered: unit 2 silent and demoted at once; unit 1 silent and
+// demoted at once too, or (`eligible`) still polled. Then unit 2 answers
+// (busy), and the engine steps one exchange at a time until its probe is
+// answered, and the peer closes at once: what the reconnect waited.
+std::int64_t wait_after_an_answered_probe(bool eligible) {
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 1), TransportKind::TCP);
+    // No close by the run of time-outs within the test: only the peer's.
+    channel.connection.lost_after_timeouts = 1'000;
+    if (eligible) {
+        channel.devices[0].failure.demote_after = 100;
+    }
+    Rig rig(std::move(channel), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    constexpr std::int64_t LIMIT = 120 * SECOND;
+    rig.run_until(500 * MILLISECOND);
+    if (rig.state(1) != DeviceStatus::DEMOTED ||
+        (rig.state(0) == DeviceStatus::DEMOTED) == eligible) {
+        return -2;
+    }
+    // Two closes with no valid answer since the connect: 1 s, then 2 s.
+    const std::int64_t first_wait = peer_close_and_reconnect(rig, LIMIT);
+    const std::int64_t second_wait = peer_close_and_reconnect(rig, LIMIT);
+    if (first_wait != SECOND || second_wait != 2 * SECOND) {
+        return -3;
+    }
+    rig.bus.fault(2, Fault::BUSY);
+    // Until the probe's answer has recovered unit 2 (not merely moved it).
+    const auto recovered = [&rig] {
+        return rig.state(1) == DeviceStatus::INITIALISING ||
+               rig.state(1) == DeviceStatus::RUNNING;
+    };
+    const std::uint64_t losses = rig.engine.counts().losses;
+    for (int index = 0; index < 100'000 && !recovered(); ++index) {
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    if (!recovered() || rig.engine.counts().losses != losses) {
+        return -4;
+    }
+    return peer_close_and_reconnect(rig, LIMIT);
+}
+
+TEST(ChannelEngine, WithNoUnitEligibleAProbesDataAnswerResetsTheBackOff) {
+    // D-375: no unit eligible, so unit 2's answered probe is the
+    // connection's valid answer: the back-off is `min` again (1 s), not the
+    // 4 s it had grown to.
+    EXPECT_EQ(wait_after_an_answered_probe(false), SECOND);
+}
+
+TEST(ChannelEngine, WithAUnitEligibleAProbesAnswerKeepsTheBackOff) {
+    // R10 where it stands (D-375): unit 1 is still polled, so unit 2's
+    // answered probe resets nothing: the reconnect waits the 4 s the
+    // back-off had grown to.
+    EXPECT_EQ(wait_after_an_answered_probe(true), 4 * SECOND);
+}
+
+TEST(ChannelEngine, AnAllDemotedRtuOverTcpChannelKeepsItsConnection) {
+    // `rtu_over_tcp` has no run (7.3): probe time-outs close nothing.
+    Rig rig(two_demoted_after_one(TransportKind::RTU_OVER_TCP), 2);
+    all_demoted(rig, Fault::SILENT, Fault::SILENT);
+    rig.run_until(60 * SECOND);
+    EXPECT_EQ(rig.state(0), DeviceStatus::DEMOTED);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+    EXPECT_EQ(rig.transport.connects(), 1);
 }
 
 TEST(ChannelEngine, EveryTimeOutLosesTheConnectionWithLostAfterOne) {
@@ -1869,6 +2165,54 @@ TEST(ChannelEngine, OnRtuOverTcpAReadTimeOutNeverClosesTheConnection) {
     EXPECT_GE(sent[1] - sent[0], 100 * MILLISECOND + MIN_MARGIN_NS);
 }
 
+// D-372: an answer a gateway forwards in pieces 30 ms apart, well over the
+// 20 ms margin, and inside the 100 ms time-out: 8 bytes in pieces of 3.
+constexpr std::size_t CHUNK_BYTES = 3;
+constexpr std::int64_t CHUNK_GAP = 30 * MILLISECOND;
+
+// The first read of unit 1 on `transport`, answered in pieces; the run
+// ends before the next poll.
+Rig& read_in_pieces(Rig& rig) {
+    rig.bus.set(1, 0, 0, 7);
+    rig.transport.chunked(1, CHUNK_BYTES, CHUNK_GAP);
+    rig.run_until(FAST_PERIOD - MILLISECOND);
+    return rig;
+}
+
+TEST(ChannelEngine, OnRtuOverTcpAReadForwardedInPiecesIsAnswered) {
+    // 7.1, D-372: the rest of the answer has the request's time-out, not
+    // the 20 ms margin: the read is GOOD, and nothing is closed.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::RTU_OVER_TCP), 1);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 7);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+    EXPECT_EQ(rig.engine.counts().own_closes, 0U);
+}
+
+TEST(ChannelEngine, OnRtuOverTcpALatePieceStillHasTheTimeOutAfterIt) {
+    // D-372: the bound of an answer begun at the last instant of its first
+    // stage moves with it. The first piece 90 ms after the send, the last
+    // 60 ms later: 150 ms, past the 120 ms of a margin-only bound, within
+    // the 200 ms of the time-out twice.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::RTU_OVER_TCP), 1);
+    rig.transport.latency(1, 90 * MILLISECOND);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.tags.point(0, 0).value, 7);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+}
+
+TEST(ChannelEngine, OnTcpAReadForwardedInPiecesIsBroken) {
+    // 7.1: `tcp` keeps the margin. The same answer is broken after its
+    // first piece; the connection is closed (7.3) and the point COMM_FAIL.
+    Rig rig(channel_of(1, quick_failure(0, 5), TransportKind::TCP), 1);
+    read_in_pieces(rig);
+    EXPECT_EQ(rig.engine.counts().broken, 1U);
+    EXPECT_GE(rig.engine.counts().own_closes, 1U);
+    EXPECT_TRUE(rig.tags.has_flag(0, 0, Flag::COMM_FAIL));
+}
+
 TEST(ChannelEngine, ARefusedEncodeEndsTheRequestAndTheEngineMovesOn) {
     // Q11: a request the protocol cannot encode (more units than the test
     // protocol reads) fails without I/O; the clock moves on.
@@ -1908,9 +2252,10 @@ TEST(ChannelEngine, KeysOutOfRangeAreRefusedWhenTheEngineIsBuilt) {
     EXPECT_EQ(rig.transport.connects(), 0);
 }
 
-TEST(ChannelEngine, AProbeAnswerLeavesTheReconnectBackOffAndTheRun) {
-    // R10: a probe's answer neither empties the run of time-outs nor
-    // resets the reconnect back-off (only a poll's answer does).
+TEST(ChannelEngine, WithNoUnitEligibleAProbeAnswerEmptiesTheRun) {
+    // D-375, which supersedes R10 in part: the only unit is demoted, so no
+    // unit is eligible and a probe's time-out would add to the run; its
+    // answer empties it.
     Rig rig(channel_of(1, quick_failure(0, 1), TransportKind::TCP), 1);
     rig.bus.fault(1, Fault::SILENT);
     rig.run_until(500 * MILLISECOND);
@@ -1921,7 +2266,56 @@ TEST(ChannelEngine, AProbeAnswerLeavesTheReconnectBackOffAndTheRun) {
     // after its exchange, before the recovered device's own poll.
     rig.run_until(1100 * MILLISECOND);
     EXPECT_EQ(rig.state(0), DeviceStatus::INITIALISING);
-    EXPECT_EQ(rig.engine.failures().timeout_run(), 1U);
+    EXPECT_EQ(rig.engine.failures().timeout_run(), 0U);
+}
+
+// The run before and after the exchange of unit 1's probe, answered as
+// `answer`, with unit 2 polled and silent building the run (lost after 10)
+// and unit 1 demoted at its first failure. Empty on a setup that failed.
+std::optional<std::pair<std::uint32_t, std::uint32_t>> run_around_a_probe(
+    Fault answer) {
+    CompiledChannel channel =
+        channel_of(2, quick_failure(0, 100), TransportKind::TCP);
+    channel.devices[0].failure.demote_after = 1;
+    channel.connection.lost_after_timeouts = 10;
+    Rig rig(std::move(channel), 2);
+    rig.bus.fault(1, Fault::SILENT);
+    rig.bus.fault(2, Fault::SILENT);
+    rig.run_until(500 * MILLISECOND);
+    if (rig.state(0) != DeviceStatus::DEMOTED ||
+        rig.state(1) == DeviceStatus::DEMOTED) {
+        return std::nullopt;
+    }
+    rig.bus.fault(1, answer);
+    // One exchange at a time, until unit 1's probe has gone out.
+    const std::size_t sent = requests_of(rig.bus, 1);
+    std::uint32_t before = 0;
+    for (int index = 0; index < 10'000 && requests_of(rig.bus, 1) == sent;
+         ++index) {
+        before = rig.engine.failures().timeout_run();
+        rig.clock.advance_to(
+            std::max(rig.clock.monotonic_ns(), rig.engine.step()));
+    }
+    if (requests_of(rig.bus, 1) == sent) {
+        return std::nullopt;
+    }
+    return std::pair{before, rig.engine.failures().timeout_run()};
+}
+
+TEST(ChannelEngine, WithAUnitEligibleAProbeAnswerLeavesTheRun) {
+    // R10, where it stands (D-375): unit 2 is polled and silent, so its
+    // read time-outs build the run; unit 1 is demoted, then its probe is
+    // answered, with data (busy) or by a gateway's exception. That
+    // exchange leaves the run as it was.
+    for (const Fault answer : {Fault::BUSY, Fault::UNREACHABLE}) {
+        const auto run = run_around_a_probe(answer);
+        ASSERT_TRUE(run.has_value());
+        // A setup that failed gives (0, 1), which fails both checks below.
+        const auto [before, after] =
+            run.value_or(std::pair<std::uint32_t, std::uint32_t>{0, 1});
+        EXPECT_GE(before, 1U);
+        EXPECT_EQ(after, before);
+    }
 }
 
 // --- Tests the mutation pass of Q15 asked for -----------------------------
@@ -4252,6 +4646,105 @@ TEST(EngineChainText, AStringThatDoesNotFitTheRoomOverflowsTheChain) {
     EXPECT_GE(rig.engine.counts().chain_overflows, 1U);
     EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::BAD);
     EXPECT_FALSE(rig.tags.has_flag(0, 0, Flag::OUT_OF_RANGE));
+}
+
+// --- A sample of another kind than the raw type (5.1, D-376) ---------------
+
+// Two devices of two unsigned points each; the protocol sends point 0 of
+// each as a signed value, a protocol fault.
+CompiledChannel sample_kind_channel() {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, FAST)},
+         {.name = "d2", .unit_id = 2, .points = adjacent(0, 2, FAST)}},
+        ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    for (std::size_t device = 0; device < 2; ++device) {
+        test_point(channel, device, 0).sent_kind = RawKind::SIGNED;
+    }
+    return channel;
+}
+
+// Registers 0 and 1 of both units hold 5 and 6.
+void set_sample_kind_registers(Rig& rig) {
+    for (std::uint8_t unit = 1; unit <= 2; ++unit) {
+        rig.bus.set(unit, 0, 0, 5);
+        rig.bus.set(unit, 0, 1, 6);
+    }
+}
+
+// The sample of another kind is BAD with OUT_OF_RANGE, never converted, and
+// counted in `sample_kind` and in `invalid` (11.1); the point of the right
+// kind beside it is written as usual, and the answer is not broken.
+::testing::AssertionResult refused_and_counted(Rig& rig, std::uint32_t device) {
+    const RecordingTags::Written wrong = rig.tags.point(device, 0);
+    const RecordingTags::Written right = rig.tags.point(device, 1);
+    const DeviceCounts counted = rig.engine.device_counts(device);
+    const bool refused =
+        wrong.quality == tag::Quality::BAD &&
+        rig.tags.has_flag(device, 0, Flag::OUT_OF_RANGE) && wrong.value != 5 &&
+        right.quality == tag::Quality::GOOD && right.value == 6 &&
+        counted.sample_kind >= 1 && counted.invalid == counted.sample_kind;
+    if (refused) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "device " << device << ": sample_kind " << counted.sample_kind
+           << ", invalid " << counted.invalid;
+}
+
+// The device's SAMPLE_KIND event: one, naming point 0 and a SIGNED sample.
+::testing::AssertionResult noted_once(ChannelEngine& engine,
+                                      std::uint32_t device) {
+    EventRecord record;
+    const std::uint64_t count =
+        taken(engine, device, DeviceEvent::SAMPLE_KIND, &record);
+    if (count == 1 && record.check == 0 &&
+        record.reason == static_cast<std::uint8_t>(RawKind::SIGNED)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "device " << device << ": count " << count << ", point "
+           << record.check << ", kind " << int{record.reason};
+}
+
+TEST(EngineSampleKind, ASampleOfAnotherKindIsBadAndCountedInInvalid) {
+    Rig rig(sample_kind_channel(), 2);
+    set_sample_kind_registers(rig);
+    ASSERT_TRUE(rig.engine.status().ok());
+    rig.run_until(300 * MILLISECOND);
+    EXPECT_TRUE(refused_and_counted(rig, 0));
+    EXPECT_TRUE(refused_and_counted(rig, 1));
+    EXPECT_EQ(rig.engine.counts().broken, 0U);
+}
+
+// The record is noted once per device, the first time, with the point and
+// the sample's kind, however many samples follow; the count goes on.
+TEST(EngineSampleKind, TheRecordIsNotedOncePerDevice) {
+    Rig rig(sample_kind_channel(), 2);
+    set_sample_kind_registers(rig);
+    rig.run_until(300 * MILLISECOND);
+    EXPECT_TRUE(noted_once(rig.engine, 0));
+    EXPECT_TRUE(noted_once(rig.engine, 1));
+    const std::uint64_t counted = rig.engine.device_counts(0).sample_kind;
+    rig.run_until(2 * SECOND);
+    EXPECT_GT(rig.engine.device_counts(0).sample_kind, counted);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SAMPLE_KIND), 0U);
+    EXPECT_EQ(taken(rig.engine, 1, DeviceEvent::SAMPLE_KIND), 0U);
+}
+
+// Samples of the raw type note and count nothing.
+TEST(EngineSampleKind, SamplesOfTheRawTypeNoteNothing) {
+    CompiledChannel channel = make_channel(
+        {{.name = "d1", .unit_id = 1, .points = adjacent(0, 2, FAST)}},
+        ReadRules{.max_units = LARGE});
+    channel.transport = TransportKind::TCP;
+    Rig rig(std::move(channel), 1);
+    rig.bus.set(1, 0, 0, 5);
+    rig.run_until(300 * MILLISECOND);
+    EXPECT_EQ(rig.tags.point(0, 0).quality, tag::Quality::GOOD);
+    EXPECT_EQ(rig.engine.device_counts(0).sample_kind, 0U);
+    EXPECT_EQ(rig.engine.device_counts(0).invalid, 0U);
+    EXPECT_EQ(taken(rig.engine, 0, DeviceEvent::SAMPLE_KIND), 0U);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

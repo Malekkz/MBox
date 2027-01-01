@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <string_view>
 
@@ -124,8 +125,9 @@ protected:
         HalCompiled compiled = compile_with(hal_, tree(limits, horn));
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
-        ASSERT_EQ(hal_.open_channel(config_.channels.at(0), state_),
-                  HalStatus::OK);
+        ASSERT_EQ(
+            hal_.open_channel(config_.channels.at(0), OpenKind::START, state_),
+            HalStatus::OK);
         ASSERT_TRUE(wake_.valid());
         ASSERT_TRUE(link_.open(wake_.get()).ok());
     }
@@ -350,6 +352,49 @@ TEST_F(ScanFailSafeTest, TheHostsHeartbeatTimeoutBoundsTheHold) {
     engine().scan();
     EXPECT_EQ(safe_writes(), 1U);
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// D-380: with the controller never read up, an AUTO order that is written
+// ends the grace of its output; the safe write follows the order's hold.
+TEST_F(ScanFailSafeTest, AWrittenAutoOrderEndsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_AUTO);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    clock_.advance(3 * SECOND_NS - 1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// An operator's order, and an AUTO order refused at its execution, leave
+// the grace as it is (D-380).
+TEST_F(ScanFailSafeTest, AnOperatorsOrRefusedOrderKeepsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    host_.allow(false);  // check 6 fails at execution
+    Order refused = order(OrderList::ON, SCADA_SOURCE_AUTO);
+    ASSERT_TRUE(link_.admit(refused));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    clock_.advance(GRACE_NS - 3);  // 1 ns before the grace has passed
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
 }
 
 TEST_F(ScanFailSafeTest, ARefusedAutoOrderDoesNotSupersede) {
@@ -584,8 +629,10 @@ TEST_F(ScanGenerationSafeTest, ASafeOutputHoldsUntilTheGenerationLimit) {
 // the helper would, so that each step is deterministic.
 class ScanHelperFailSafeTest : public ScanFailSafeTest {
 protected:
-    void SetUp() override {
-        set_up("");
+    void SetUp() override { make(false); }
+    // The engine over the channel on a helper; `horn` as tree()'s.
+    void make(bool horn) {
+        set_up("", horn);
         slot_.hand_over(state_.get(), true);
         // From here, a HAL call outside serve() is the scan's (D-359).
         lines_.forbid_calls = true;
@@ -612,6 +659,67 @@ protected:
                                                   *state_, mailbox_, clock_);
         lines_.forbid_calls = true;
         return served;
+    }
+    // An order of `source` posted and written by the helper, and a scan once
+    // its hold has passed. The caller serves what that scan posted.
+    void writes_and_outlasts_its_hold(std::uint8_t source) {
+        clock_.advance(1);
+        engine().scan();
+        Order lamp_on = order(OrderList::ON, source);
+        ASSERT_TRUE(link_.admit(lamp_on));
+        ASSERT_TRUE(serve());
+        clock_.advance(1);
+        engine().scan();  // the order posted
+        ASSERT_TRUE(serve());
+        clock_.advance(3 * SECOND_NS);
+        engine().scan();
+    }
+    // Control lost: the row PENDING and its write posted to the helper.
+    void write_out() {
+        lines_.lines[LAMP_LINE].level = true;
+        seen_up();
+        ASSERT_TRUE(serve());
+        host_.set(true, ControlRead::DOWN);
+        clock_.advance(1);
+        engine().scan();
+    }
+    // Served with the chip going away at write `write` of the call (the test
+    // HAL's gone_at_write): true when the helper answered and made no read
+    // after the call that answered GONE.
+    [[nodiscard]] ::testing::AssertionResult served_gone_at(
+        std::uint32_t write) {
+        lines_.gone_at_write = write;
+        int reads = 0;
+        lines_.before_read = [&reads] { ++reads; };
+        const bool served = serve();
+        lines_.before_read = nullptr;
+        if (!served) {
+            return ::testing::AssertionFailure() << "nothing to serve";
+        }
+        if (reads != 0) {
+            return ::testing::AssertionFailure() << "a read after the GONE";
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // Ended by a GONE (13.5; D-406): counted once, the state given back
+    // through the slot, the device CONNECTING.
+    [[nodiscard]] ::testing::AssertionResult ended() {
+        if (engine().counts(0).gone != 1U) {
+            return ::testing::AssertionFailure() << "not ended once";
+        }
+        if (slot_.status() != detail::OpenStatus::GONE ||
+            slot_.state() != nullptr) {
+            return ::testing::AssertionFailure() << "not given back";
+        }
+        if (link_.device(0).state() != DeviceStatus::CONNECTING) {
+            return ::testing::AssertionFailure() << "not CONNECTING";
+        }
+        return ::testing::AssertionSuccess();
+    }
+    // How many records of `event` the journal holds since the last look.
+    std::ptrdiff_t records_of(detail::FailSafeEvent event) {
+        const std::vector<detail::FailSafeEvent> events = journal();
+        return std::count(events.begin(), events.end(), event);
     }
     // Every journal record's event since the last call.
     std::vector<detail::FailSafeEvent> journal() {
@@ -648,6 +756,25 @@ TEST_F(ScanHelperFailSafeTest, ControlLostWritesTheSafeStateThroughTheHelper) {
     EXPECT_EQ(engine().counts(0).safe_writes, 1U);
 }
 
+// D-380 on a helper's channel: the order picked between two exchanges ends
+// the grace there too, and an operator's does not.
+TEST_F(ScanHelperFailSafeTest, OnlyAnAutoOrderEndsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();  // taken over; a read is out
+    ASSERT_TRUE(serve());
+    writes_and_outlasts_its_hold(SCADA_SOURCE_OPERATOR);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::NONE);
+    ASSERT_TRUE(serve());
+    writes_and_outlasts_its_hold(SCADA_SOURCE_AUTO);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 2U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    ASSERT_TRUE(serve());
+    EXPECT_EQ(safe_writes(), 1U);
+}
+
 // A safe write out when its condition ends: its late answer settles no row
 // and is journalled LATE_WRITE (D-359, the committee's ruling on the plan).
 TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
@@ -675,6 +802,80 @@ TEST_F(ScanHelperFailSafeTest, ASafeAnswerAfterItsConditionEndedIsALateWrite) {
               1);
 }
 
+// A set_safe_state of the helper that answers GONE (13.5; D-406): the
+// helper makes no further call in that request, and the scan, taking the
+// answer, ends the channel: the slot GONE, the row PENDING as before (its
+// write was never applied), no late write.
+TEST_F(ScanHelperFailSafeTest, AGoneSafeWriteOfAHelperEndsTheChannel) {
+    write_out();
+    ASSERT_FALSE(HasFatalFailure());
+    (void)journal();
+    ASSERT_TRUE(served_gone_at(0));
+    EXPECT_TRUE(lines_.lines[LAMP_LINE].level);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_TRUE(ended());
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    EXPECT_EQ(records_of(detail::FailSafeEvent::LATE_WRITE), 0);
+    // Nothing is posted while it is gone.
+    clock_.advance(SECOND_NS);
+    engine().scan();
+    EXPECT_FALSE(mailbox_.in_flight());
+}
+
+// With the horn: two safe writes in one helper call at the generation
+// limit (CS 13.5, G6).
+class ScanHelperFailSafeHornTest : public ScanHelperFailSafeTest {
+protected:
+    void SetUp() override { make(true); }
+};
+
+// A FAILED set_safe_state of a helper keeps the result of each line (D-411),
+// as one on the scan thread (AFailedSetSafeStateKeepsTheResultOfEachLine).
+TEST_F(ScanHelperFailSafeHornTest, AFailedSafeCallKeepsTheResultOfEachLine) {
+    seen_up();  // taken over; a read is out
+    ASSERT_TRUE(serve());
+    engine().request_fail_safe_shutdown();
+    clock_.advance(1);
+    engine().scan();  // the read applied; both safe writes posted
+    lines_.failed_at_write = 1;
+    ASSERT_TRUE(serve());
+    clock_.advance(1);
+    engine().scan();  // their results applied
+    EXPECT_EQ(engine().counts(0).safe_failures, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags_.point(0, HORN).quality, tag::Quality::BAD);
+}
+
+// The helper's set_safe_state goes away after the lamp's write (13.5;
+// D-406): the lamp's OK is kept, so its row was APPLIED and, the channel
+// gone, is PENDING again with one LEVEL_UNKNOWN record; the horn was never
+// written and stays PENDING with none.
+TEST_F(ScanHelperFailSafeHornTest, AGoneMidSafeWriteKeepsTheRowThatWent) {
+    lines_.lines[LAMP_LINE].level = true;
+    lines_.lines[HORN_LINE].level = true;
+    seen_up();
+    ASSERT_TRUE(serve());
+    engine().request_generation_limit();
+    clock_.advance(1);
+    engine().scan();  // both rows PENDING, both writes posted
+    ASSERT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    ASSERT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    (void)journal();
+    lines_.gone_at_write = 1;
+    ASSERT_TRUE(serve());
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+    EXPECT_TRUE(lines_.lines[HORN_LINE].level);
+    clock_.advance(1);
+    engine().scan();
+    ASSERT_TRUE(ended());
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    EXPECT_EQ(records_of(detail::FailSafeEvent::LEVEL_UNKNOWN), 1);
+}
+
 // 107-f1b (DI 13.1, 0.38; D-359): a safe write out when the exchange
 // stalls. The stall is a failed call: the row stays PENDING, no failed
 // set_safe_state is counted, nothing is sent again while the helper is out,
@@ -685,15 +886,6 @@ constexpr std::int64_t HELPER_STALL_NS =
 // The same, with the helper stalling while the lamp's safe write is out.
 class ScanHelperStallTest : public ScanHelperFailSafeTest {
 protected:
-    // Control lost: the row PENDING and its write posted to the helper.
-    void write_out() {
-        lines_.lines[LAMP_LINE].level = true;
-        seen_up();
-        ASSERT_TRUE(serve());
-        host_.set(true, ControlRead::DOWN);
-        clock_.advance(1);
-        engine().scan();
-    }
     // The helper out past its call bound plus 1 s: the stall.
     void stall() {
         clock_.advance(HELPER_STALL_NS);
@@ -943,6 +1135,27 @@ TEST_F(ScanTwoOutputsTest, TheSafeWritesGoBeforeTheOrders) {
     EXPECT_LT(lines_.last_safe_call, lines_.last_write_call);
 }
 
+// A failed set_safe_state keeps the result of each line (D-411): the row
+// whose line was written is APPLIED and not written again, the one whose
+// line is not known stays PENDING, counted as a refusal, and is repeated.
+TEST_F(ScanTwoOutputsTest, AFailedSetSafeStateKeepsTheResultOfEachLine) {
+    seen_up();
+    engine().request_fail_safe_shutdown();
+    lines_.failed_at_write = 1;
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(engine().counts(0).safe_failures, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::PENDING);
+    EXPECT_EQ(tags_.point(0, LAMP).quality, tag::Quality::UNCERTAIN);
+    EXPECT_EQ(tags_.point(0, HORN).quality, tag::Quality::BAD);
+    clock_.advance(2 * RETRY_NS);
+    engine().scan();
+    EXPECT_EQ(engine().fail_safe_state(1), FailSafeState::APPLIED);
+    EXPECT_EQ(lines_.lines[HORN_LINE].safe_writes, 1U);
+    EXPECT_EQ(safe_writes(), 1U);  // the lamp's, once
+}
+
 // A failed `write_outputs` makes the device unusable until a read
 // succeeds; that read is its return, and a PENDING row is sent at once,
 // not at its retry.
@@ -1179,6 +1392,42 @@ private:
     LogLines* lines_;
 };
 
+// Shut until `open`.
+class Gate {
+public:
+    void open() {
+        {
+            const std::scoped_lock lock(mutex_);
+            open_ = true;
+        }
+        opened_.notify_all();
+    }
+    void pass() {
+        std::unique_lock lock(mutex_);
+        opened_.wait(lock, [this] { return open_; });
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable opened_;
+    bool open_ = false;
+};
+
+// LogLinesSink behind a gate: until it opens the logger's thread, and so
+// its queues, stand still.
+class GatedSink final : public LogSink {
+public:
+    GatedSink(LogLines& lines, Gate& gate) : sink_(lines), gate_(&gate) {}
+    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
+        gate_->pass();
+        return sink_.write(record);
+    }
+
+private:
+    LogLinesSink sink_;
+    Gate* gate_;
+};
+
 std::size_t lines_with(const std::vector<std::string>& lines,
                        std::string_view part) {
     std::size_t count = 0;
@@ -1283,6 +1532,177 @@ TEST_F(FailSafeLogTest, ALevelNoLongerKnownIsAWarningWithItsChange) {
               1U);
     // At WARNING (4).
     EXPECT_EQ(lines_with(lines, "L4|output's channel went away"), 1U);
+}
+
+// The reopen's fail-safe action taken (D-351): one NOTICE record with
+// EVENT reopen, FROM pending and TO applied.
+TEST_F(FailSafeLogTest, AnActionTakenByAReopenIsANoticeWithItsChange) {
+    log_->record(
+        engine(),
+        FailSafeRecord{.mono_ns = 9,
+                       .row = 0,
+                       .event = detail::FailSafeEvent::REOPEN,
+                       .from = detail::FailSafeState::PENDING,
+                       .to = detail::FailSafeState::APPLIED,
+                       .condition = detail::FailSafeCondition::CONTROL_LOST,
+                       .control = ControlRead::DOWN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "io-failsafe|OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=control_lost|FROM=pending|TO=applied|"
+                         "CONTROL=down|MONO_NS=9"),
+              1U);
+    EXPECT_EQ(lines_with(lines, "L5|output's level set by the reopen: "), 1U);
+}
+
+// The same record for an output in normal control (#640, D-399).
+TEST_F(FailSafeLogTest, AReopenInNormalControlIsANoticeFromNoneToNone) {
+    log_->record(
+        engine(),
+        FailSafeRecord{
+            .mono_ns = 11, .row = 0, .event = detail::FailSafeEvent::REOPEN});
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines,
+                         "L5|output's level set by the reopen: its channel's "
+                         "open requested it at its safe value|"
+                         "MESSAGE_ID=io-failsafe|OUTPUT=lamp_cmd|EVENT=reopen|"
+                         "CONDITION=none|FROM=none|TO=none|MONO_NS=11"),
+              1U);
+}
+
+// A burst of journal records larger than the log queue (D-399): each look
+// takes what the queue has room for, the rest waits in the ring.
+class FailSafeBurstTest : public FailSafeLogTest {
+protected:
+    static constexpr std::size_t RING = 4096;
+    static constexpr std::size_t BURST = 1500;  // more than the queue
+    static constexpr std::size_t QUEUE = 1024;  // the main thread's
+
+    // The log over a queue of `capacity`, the engine over a ring of RING,
+    // which holds at least BURST records.
+    void burst(std::size_t capacity) {
+        Result<Logger> made =
+            Logger::create(std::make_unique<GatedSink>(log_lines_, gate_),
+                           {.component = "unit-test"});
+        ASSERT_TRUE(made.ok());
+        logger_ = std::make_unique<Logger>(std::move(made).value());
+        Result<std::shared_ptr<LogQueue>> queue = logger_->make_queue(capacity);
+        ASSERT_TRUE(queue.ok());
+        queue_ = queue.value();
+        const std::array<ScanChannel, 1> channels{
+            ScanChannel{.compiled = &config_.channels.at(0),
+                        .state = state_.get(),
+                        .tags = &tags_,
+                        .link = &link_,
+                        .host = &host_}};
+        auto engine = ScanEngine::create(
+            hal_, channels, clock_,
+            detail::FailSafeSettings{.grace_ns = GRACE_NS,
+                                     .journal_capacity = RING});
+        ASSERT_TRUE(engine.ok());
+        engine_ = std::move(engine).value();
+        log_->set_log(queue_);
+        // A control loss and its end journal four records.
+        for (std::size_t made_so_far = 0; made_so_far < BURST;
+             made_so_far += 4) {
+            seen_up();
+            host_.set(true, ControlRead::DOWN);
+            clock_.advance(1);
+            this->engine().scan();
+        }
+        ASSERT_EQ(this->engine().safe_unjournalled(), 0U);
+    }
+    void TearDown() override { gate_.open(); }
+
+    struct Looks {
+        std::size_t taken = 0;  // by all looks
+        std::size_t most = 0;   // by one look
+        std::size_t looks = 0;  // that took any
+        bool flushed = true;    // each time, within its limit
+    };
+    // What `times` looks take, the queue not written out between them.
+    std::size_t look_times(int times) {
+        std::size_t taken = 0;
+        for (int look = 0; look < times; ++look) {
+            taken += log_->drain(engine());
+        }
+        return taken;
+    }
+    // Looks until one takes nothing, the queue written out before each.
+    Looks look_until_empty() {
+        Looks all;
+        for (;;) {
+            all.flushed =
+                all.flushed && logger_->flush(std::chrono::seconds(30)).ok();
+            const std::size_t now = log_->drain(engine());
+            if (now == 0 || !all.flushed) {
+                return all;
+            }
+            all.taken += now;
+            all.most = std::max(all.most, now);
+            ++all.looks;
+        }
+    }
+
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming): as above
+    Gate gate_;
+    std::shared_ptr<LogQueue> queue_;
+    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
+};
+
+TEST_F(FailSafeBurstTest, ABurstLargerThanTheQueueTakesSeveralLooks) {
+    burst(QUEUE);
+    ASSERT_FALSE(HasFatalFailure());
+    gate_.open();
+    const Looks all = look_until_empty();
+    ASSERT_TRUE(all.flushed);
+    // Half the queue: the main thread's other records keep their room.
+    EXPECT_LE(all.most, QUEUE / 2);
+    EXPECT_GE(all.taken, BURST - 4);
+    EXPECT_GT(all.looks, 2U);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    EXPECT_EQ(lines_with(logged(), "io-failsafe|"), all.taken);
+}
+
+// The queue stands still: the looks fill it and no more, and what waits is
+// logged once it moves again. The ring's own losses are not marked logged.
+TEST_F(FailSafeBurstTest, AQueueThatStandsStillLosesNothing) {
+    burst(16);
+    ASSERT_FALSE(HasFatalFailure());
+    std::size_t taken = look_times(50);
+    EXPECT_LT(taken, BURST / 2);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    gate_.open();
+    const Looks rest = look_until_empty();
+    ASSERT_TRUE(rest.flushed);
+    taken += rest.taken;
+    EXPECT_GE(taken, BURST - 4);
+    EXPECT_EQ(queue_->dropped(), 0U);
+    EXPECT_EQ(lines_with(logged(), "io-failsafe|"), taken);
+}
+
+// The last look takes every record and waits for room, but only for 100 ms
+// in all: the lines are released after it. Here the queue stands still, so
+// the rest is dropped, and counted: by the queue, and in the logger's own
+// record of the drop.
+TEST_F(FailSafeBurstTest, TheLastLookWaitsForRoomAndGivesUp) {
+    burst(16);
+    ASSERT_FALSE(HasFatalFailure());
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t taken = log_->drain_last(engine());
+    EXPECT_GE(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(100));
+    EXPECT_GE(taken, BURST - 4);
+    FailSafeRecord left{};
+    EXPECT_FALSE(engine().take_fail_safe_record(left));
+    EXPECT_GT(queue_->dropped(), 0U);
+    gate_.open();
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(lines_with(lines, "io-failsafe|") + queue_->dropped(), taken);
+    EXPECT_EQ(
+        lines_with(lines, "log records dropped: the queue was full|DROPPED=" +
+                              std::to_string(queue_->dropped())),
+        1U);
 }
 
 // The journal's lost records are logged once per growth, with the total.

@@ -1,0 +1,6 @@
+# The window of a time function in an alarm is 1 s to 1 d (CS 5.6; #136
+# c28.12, D-397): an expression alarm's rate over T#500ms and a
+# suppress_when's totalise over T#2d are CF-524; a moving_avg over T#1d is
+# accepted. Invented.
+alarms/site.yaml:2:65: CF-524
+alarms/site.yaml:4:109: CF-524

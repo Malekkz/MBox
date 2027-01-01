@@ -17,3 +17,9 @@ scada_add_fuzz_target(io_sim_command_fuzz
 scada_add_fuzz_target(io_sim_header_fuzz
   SOURCES sim_header_fuzz.cpp
   DEPENDS scada::io)
+
+# The `iio` backend's parse of a `_raw` attribute (driver interface contract
+# 13; #107 slice 107-h1, D-403): the kernel's driver writes the text.
+scada_add_fuzz_target(io_iio_raw_fuzz
+  SOURCES iio_raw_fuzz.cpp
+  DEPENDS scada::io)

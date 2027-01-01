@@ -193,9 +193,30 @@ One run per architecture, 60 s window; run 51682458820 (#568, head
 | Test time | 90.20 s | 90.12 s |
 
 The 600 s form runs in the workflow `measurements`, job `modbus-300`, on
-x86-64 and ARM64, by hand and every Monday at 03:47 UTC. Its first run is
-the weekly run of 2026-12-28; its figures follow as a dated line in D-340
-and here.
+x86-64 and ARM64, by hand and every Monday at 03:47 UTC. Its first weekly
+run, 52294805627 of 2026-12-28 (head `ffe0c6d5`; it started at 12:27 UTC,
+GitHub's schedule delay), passed on both, one 600 s window each:
+
+| Figure | x86-64, job 161726907401 | ARM64, job 161726907360 |
+| --- | --- | --- |
+| Memory gated (bound 1,500,000,000 bytes) | 31,298,560 bytes | 31,601,664 bytes |
+| `Pss_Anon` + `Pss_File`, `scada-drv-modbus` | 21,927 kB | 22,270 kB |
+| `Pss_Anon` + `Pss_File`, `scada-tagd` | 3,026 kB | 2,979 kB |
+| Tag database, blocks held | 5,746,688 bytes | 5,746,688 bytes |
+| Tag database, file sizes | 5,168,496 bytes | 5,168,496 bytes |
+| PSS, `scada-drv-modbus` / `scada-tagd` | 28,766 / 4,378 kB | 28,948 / 4,104 kB |
+| `scada-drv-modbus` RSS and high-water RSS | 33,084 kB | 32,588 kB |
+| `scada-drv-modbus` CPU over the window | 5.03 % of one processor | 4.805 % of one processor |
+| Requests the simulator saw | 1077.06 per s | 1077.07 per s |
+| Σ `requests_per_scan` over the 300 devices | 600 | 600 |
+| Least serial gap after an answer (bound 1,822,917 ns) | 1,904,319 ns | 1,878,021 ns |
+| Test time | 632.04 s | 632.00 s |
+
+Over 600 s, memory, requests and serial gaps are within 1 % of the 60 s
+run's: the memory gated grew by 119,808 bytes on x86-64 and 138,240 bytes
+on ARM64. The driver's CPU differs more, on shared hosted runners: 5.52 %
+then 5.03 % on x86-64, 2.45 % then 4.805 % on ARM64, each far under one
+processor.
 
 ## Phase 2 acceptance (reference 18.2): the Modbus criteria
 
@@ -226,7 +247,7 @@ open (below).
 | `libscada-driver` | #104, #287 | Closed |
 | Modbus TCP and RTU drivers and simulators | #105, #106 | Closed |
 | `scada-io` with simulator, GPIO and IIO backends | #107 | Open: slices c2b, 107-d2, e2, f and h remain |
-| Phase 2 acceptance (Modbus) and this report | #108 | Open: the 600 s figures, and a person's review and sign-off |
+| Phase 2 acceptance (Modbus) and this report | #108 | Open: a person's review and sign-off |
 
 Carried forward, open:
 
@@ -234,4 +255,3 @@ Carried forward, open:
 - #41: every figure here on the target board, and serial timing on a real
   line.
 - The memory of all services (reference 15.2): this harness runs 2 of them.
-- The first `modbus-300` figures (the weekly run of 2026-12-28).
