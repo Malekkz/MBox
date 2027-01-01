@@ -61,7 +61,7 @@ inline constexpr std::uint16_t CHECK_LAST_PROTOCOL_CODE = 699;
 inline constexpr std::uint16_t CHECK_PACING_WARNING_CODE = 606;
 inline constexpr std::uint16_t CHECK_LINE_TIME_WARNING_CODE = 608;
 inline constexpr std::uint16_t CHECK_NO_PROBE_WARNING_CODE = 609;
-// CW-1015 from `scada-io --check` (CS 0.yy; #107 107-e2b, D-415): a tree
+// CW-1015 from `scada-io --check` (CS 0.65; #107 107-e2b, D-415): a tree
 // that needs more file descriptors than the unit this build installs
 // allows. As a warning only.
 inline constexpr std::uint16_t CHECK_UNIT_LIMITS_WARNING_CODE = 1015;

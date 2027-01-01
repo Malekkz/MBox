@@ -1041,6 +1041,63 @@ TEST(ScanMoveOpenerTest, AMovedChannelIsPlacedOnAHelperWhateverThePlacement) {
               2U);
 }
 
+// How often `io-outputs-bus-may-stall` is logged, with `bus` for its BUS, for
+// tree(`outputs`) opened twice and placed as `placed`.
+std::size_t bus_warnings(bool outputs, const HalPlacement& placed,
+                         std::string_view bus) {
+    TestLines lines;
+    const TestHal hal{lines};
+    HalCompiled compiled = compile_with(hal, tree(outputs));
+    StepClock clock;
+    Lines logged;
+    Result<Logger> logger = Logger::create(std::make_unique<LinesSink>(logged),
+                                           {.component = "unit-test"});
+    Result<std::shared_ptr<LogQueue>> queue = logger.value().make_queue(16);
+    Helpers helpers;
+    ChannelOpener opener(hal, compiled.config.channels, clock);
+    opener.set_log(queue.value());
+    opener.set_helper_host(&helpers);
+    lines.placement = placed;
+    (void)opener.poll(clock.monotonic_ns());
+    opener.slot(0).give_back();
+    (void)opener.poll(clock.monotonic_ns());
+    clock.advance(compiled.config.channels.at(0).connection.reconnect_max_ns);
+    (void)opener.poll(clock.monotonic_ns());
+    (void)logger.value().flush(WAIT);
+    const std::vector<std::string> all = logged.snapshot();
+    EXPECT_EQ(count_with(all, "MESSAGE_ID=io-channel-placement"), 2U);
+    const std::size_t warned =
+        count_with(all, "MESSAGE_ID=io-outputs-bus-may-stall");
+    EXPECT_EQ(count_with(all, std::string("MESSAGE_ID=io-outputs-bus-may-stall|"
+                                          "CHANNEL=c1|BUS=")
+                                  .append(bus)),
+              warned);
+    return warned;
+}
+
+// A channel with outputs on the scan thread, its chip off the platform bus
+// or on one nobody could read (an explicit `every_cycle`; D-411): one
+// WARNING with the bus, not another at the reopen. None on the platform bus,
+// on no bus (the simulator), for a channel of inputs, or on a helper.
+TEST(ScanBusOpenerTest, OutputsOffThePlatformBusAreWarnedOfOnce) {
+    HalPlacement placed{
+        .helper = false,
+        .call_bound_ns = scada::driver::test::TEST_CALL_BOUND_NS,
+        .reason = PlacementReason::SCAN_EXPLICIT,
+        .bus = PlacementBus::I2C};
+    EXPECT_EQ(bus_warnings(true, placed, "i2c"), 1U);
+    EXPECT_EQ(bus_warnings(false, placed, "i2c"), 0U);
+    placed.bus = PlacementBus::UNKNOWN;
+    EXPECT_EQ(bus_warnings(true, placed, "unknown"), 1U);
+    placed.bus = PlacementBus::PLATFORM;
+    EXPECT_EQ(bus_warnings(true, placed, "platform"), 0U);
+    placed.bus = PlacementBus::NONE;
+    EXPECT_EQ(bus_warnings(true, placed, "none"), 0U);
+    placed.bus = PlacementBus::SPI;
+    placed.helper = true;
+    EXPECT_EQ(bus_warnings(true, placed, "spi"), 0U);
+}
+
 // A hand-over (a reload or a generation change that reconfigures the
 // channel, D-404) asks the placement again: a channel moved before stays on
 // a helper, WHY `moved`, though the placement now says the scan thread by

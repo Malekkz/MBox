@@ -686,7 +686,7 @@ private:
                                        Status& failure) noexcept;
     std::optional<RunEnd> retry_step(std::int64_t now,
                                      Status& failure) noexcept;
-    // A load past its checks, admitted by the HAL (DI 0.xx), then refused
+    // A load past its checks, admitted by the HAL (DI 0.75), then refused
     // or run (`run_loaded`).
     std::optional<RunEnd> admit_and_run(std::int64_t now,
                                         detail::LoadResult result,
@@ -979,7 +979,7 @@ private:
     // After a start: the recovery's record, and the held file let go.
     void reload_settled() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
-    // The HAL's admission of a loaded version (DI 0.xx), `running` being
+    // The HAL's admission of a loaded version (DI 0.75), `running` being
     // the configuration served or null; OK when there is no HAL or nothing
     // was loaded.
     [[nodiscard]] Status admit_loaded(
@@ -3407,7 +3407,7 @@ detail::ChannelEnd Driver::Impl::new_version_end(
     if (hal_ != nullptr) {
         // The HAL's admission, before D-404's step 0: a version the process
         // cannot run cannot be used, and every output takes its on_shutdown
-        // (13.5's rule for a file that cannot be used; DI 0.xx).
+        // (13.5's rule for a file that cannot be used; DI 0.75).
         if (const Status admitted =
                 hal_->admit(config_, *result->loaded.config);
             !admitted.ok()) {
@@ -4699,7 +4699,7 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         refuse_reload(reason);
         return;
     }
-    // The HAL's admission, before the plan and the build (DI 0.xx): the
+    // The HAL's admission, before the plan and the build (DI 0.75): the
     // running configuration stays.
     if (const Status admitted = admit_loaded(config_, result); !admitted.ok()) {
         refuse_reload(admitted.message());
@@ -6704,7 +6704,7 @@ std::optional<RunEnd> Driver::Impl::admit_and_run(std::int64_t now,
                                                   detail::LoadResult result,
                                                   Status& failure) noexcept {
     // The HAL's admission, before anything of the version is used
-    // (DI 0.xx): the first version refused ends the run; a later one, after
+    // (DI 0.75): the first version refused ends the run; a later one, after
     // a generation change, is refused and waited past.
     if (const Status admitted =
             admit_loaded(served_once_ ? config_ : nullptr, result);

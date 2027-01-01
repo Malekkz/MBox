@@ -54,9 +54,11 @@ if(scada_io_gpio_built)
     gpio_output_test.cpp gpio_unserved_test.cpp)
 endif()
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
-# expanded file; `src/` holds the simulator's test hook (simulator.h).
+# expanded file; `src/` holds the simulator's test hook (simulator.h), and
+# the framework's `src/` its opener, whose retries a test runs (D-411).
 target_include_directories(scada-io-unit-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src
   ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_compile_definitions(scada-io-unit-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")

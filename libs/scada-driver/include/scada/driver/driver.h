@@ -53,7 +53,7 @@ inline constexpr int EXIT_USAGE = 2;  // a malformed command line
 inline constexpr int EXIT_STALL = 4;
 // The HAL refused the first configuration for a limit of the process that a
 // restart cannot change (`Hal::admit`; scada-io's descriptors, #107 107-e2b,
-// DI 0.xx). Distinct, so that the unit's RestartPreventExitStatus= names it
+// DI 0.75). Distinct, so that the unit's RestartPreventExitStatus= names it
 // and the service manager does not start the process again and again.
 inline constexpr int EXIT_LIMIT = 5;
 

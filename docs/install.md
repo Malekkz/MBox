@@ -469,6 +469,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   interface contract 11.3); it runs either way. Until the installed
   configuration carries a drop-in for it, set it in a file of
   `/etc/sysctl.d/` by hand.
+- On a unit whose `scada-io` drives `gpio` outputs, each output line has a
+  pull resistor, on the board or at the actuator's input, to the output's
+  safe level (decision D-411). When `scada-io` ends without a clean stop, the
+  kernel releases its lines at once, and some controllers turn a released
+  line into an input. The line then follows its pull until the stop step
+  writes the safe state, and before `scada-io` first starts after a boot.
+  Software cannot cover that time.
 - Every service unit sets `MemorySwapMax=0` (decision D-297). With cgroup
   v2 and swap accounting, a service's memory is then never swapped out:
   under memory pressure the kernel ends the service and systemd restarts
