@@ -136,8 +136,13 @@ scada_add_test(scada-driver-unit-test KIND unit
   # one each for Scheduling, the heaviest of the rest (14.4 s of 36.7 s
   # under TSan), and ActiveWatchTest, which works on the file system
   # (#571, D-364), and one for the others, so that each stays well within
-  # the 60 s limit under load (the review of PR 248).
-  SUITES ChannelEngine ZoneTable TextPattern Scheduling ActiveWatchTest)
+  # the 60 s limit under load (the review of PR 248). `.others-first` takes
+  # the ten heaviest of the rest: `.others` took 30.1 s under TSan in CI,
+  # past D-270's rule for 60 s (#697, D-413).
+  SUITES ChannelEngine ZoneTable TextPattern Scheduling ActiveWatchTest
+  OTHERS_FIRST FailSafeBurstTest SlowCallRunnerTest DemotionBounds Logged
+    ScanThreadRebuild CheckMode PlanMerging ScanRunnerKeep ScanWorkerTest
+    LoadStore)
 # D-356's rule (D-364): 2.4 times the slowest TSan runner's time, rounded up
 # to 30 s, never above the 60 s of a unit test.
 set_tests_properties(scada-driver-unit-test.ActiveWatchTest PROPERTIES
