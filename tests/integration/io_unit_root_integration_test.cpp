@@ -95,6 +95,10 @@ constexpr std::chrono::seconds UNIT_WAIT{40};
 constexpr std::chrono::milliseconds POLL{50};
 constexpr std::chrono::seconds TOOL_WAIT{20};
 constexpr std::int64_t NS_PER_US = 1000;
+// The journal fields the test reads (journal(); the pipeline's third run).
+constexpr std::string_view JOURNAL_FIELDS =
+    "SYSLOG_IDENTIFIER,MESSAGE,MESSAGE_ID,CHANNEL,SOURCE,EXIT_CODE,EXIT_STATUS,"
+    "FIRST,LIMIT,ESTIMATE,REASON,CASE";
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::int64_t SOME_TIME_MS = 1'700'000'000'000;
 constexpr std::string_view CONFIG_ID =
@@ -494,9 +498,41 @@ protected:
     }
 
     // The unit's journal, systemd's own lines included, in export form.
+    // Only the fields the test reads, besides the journal's own `__` ones:
+    // a binary field such as _SELINUX_CONTEXT carries a length whose bytes
+    // can hold a newline, which would split an entry where the test looks
+    // for the blank line between two (the pipeline's third run).
     std::string journal() {
-        return run({"journalctl", "--no-pager", "-o", "export", "-u", unit_})
+        return run({"journalctl", "--no-pager", "-o", "export",
+                    "--output-fields=" + std::string(JOURNAL_FIELDS), "-u",
+                    unit_})
             .out;
+    }
+
+    // What the stop step logged, one record a line, to say why it did
+    // what it did.
+    std::string step_records() {
+        std::istringstream all(journal());
+        std::string line;
+        std::string out;
+        bool step = false;
+        std::string record;
+        while (std::getline(all, line)) {
+            if (line.empty()) {
+                if (step) {
+                    out += record;
+                    out += '\n';
+                }
+                step = false;
+                record.clear();
+            } else if (line == "SYSLOG_IDENTIFIER=scada-io-safe") {
+                step = true;
+            } else if (!line.starts_with("__")) {
+                record += line;
+                record += "  ";
+            }
+        }
+        return out;
     }
 
     // Waits until the journal has an entry with every one of `fields`
@@ -1001,7 +1037,8 @@ TEST_F(IoUnit, AKillRunsTheStopStepBeforeTheRestart) {
     const std::int64_t start_ns = stamp_ns("ExecMainStartTimestampMonotonic");
     ASSERT_GT(exit_ns, 0);
     ASSERT_GT(start_ns, exit_ns);
-    EXPECT_TRUE(step_between(exit_ns, start_ns));
+    EXPECT_TRUE(step_between(exit_ns, start_ns)) << "the stop step's records:\n"
+                                                 << step_records();
     EXPECT_TRUE(lines_are("1"));
 }
 
@@ -1027,7 +1064,9 @@ TEST_F(IoUnit, AFirstConfigurationOverTheLimitIsNotRestarted) {
                        "ESTIMATE=" + std::to_string(SIM_TREE_ESTIMATE)})
             .empty())
         << journal();
-    EXPECT_EQ(step_writes(), 1U) << "the stop step did not run once";
+    EXPECT_EQ(step_writes(), 1U)
+        << "the stop step did not write once; its records:\n"
+        << step_records();
     EXPECT_TRUE(lines_are("1"));
 }
 
