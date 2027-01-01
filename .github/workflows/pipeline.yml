@@ -169,6 +169,9 @@ jobs:
       # The iio_dummy test fails here rather than skip (D-403), read as the
       # gpio-sim one is.
       SCADA_REQUIRE_IIO_DUMMY: "1"
+      # scada-io's unit test fails here rather than skip where systemd is
+      # not the service manager (D-417), read as the gpio-sim one is.
+      SCADA_REQUIRE_SYSTEMD: "1"
       # The zero-fault tests (D-357) require the setting the step below
       # makes: read when the build is configured, into their CTest
       # environment. Only the integration share runs them.
@@ -263,6 +266,27 @@ jobs:
           ls -la /sys/kernel/config/iio/devices/dummy || true
           sudo grep -E '^iio_dummy test kernel: |^\[ +(OK|FAILED) +\] IoIioDummy\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # scada-io's unit test (D-417): whatever the test left is removed here
+      # too, on GitHub-hosted runners only, which installed it under
+      # /run/systemd/system/ (the systems review's conditions): each
+      # scada-io-e2c-* unit stopped, reset, its files removed, then one
+      # daemon-reload. Then the record: the service manager (PID 1), and the
+      # test's stop figures and outcomes from CTest's log. Never fails.
+      - name: scada-io unit test cleanup and figures (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          for unit in /run/systemd/system/scada-io-e2c-*.service; do
+            [ -e "$unit" ] || continue
+            name=$(basename "$unit")
+            sudo timeout 60 systemctl stop "$name" || true
+            sudo systemctl reset-failed "$name" || true
+            sudo rm -rf "$unit" "$unit.d"
+          done
+          sudo systemctl daemon-reload || true
+          ls -d /run/systemd/system/scada-io-e2c-* /run/scada-io-e2c-* 2>/dev/null || echo "none left"
+          echo "PID 1: $(ps -o comm= -p 1)"
+          sudo grep -E '^e2c (stop|kill): |^\[ +(OK|FAILED) +\] IoUnit\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The 300-device test's figures from that run (D-338).
       - uses: ./.github/actions/rate-figures
         if: always() && matrix.share == 'unit'
@@ -318,6 +342,9 @@ jobs:
       # The iio_dummy test fails here rather than skip (D-403), read as the
       # gpio-sim one is.
       SCADA_REQUIRE_IIO_DUMMY: "1"
+      # scada-io's unit test fails here rather than skip where systemd is
+      # not the service manager (D-417), read as the gpio-sim one is.
+      SCADA_REQUIRE_SYSTEMD: "1"
       # The zero-fault tests (D-357) require the setting the step below
       # makes: read when the build is configured, into their CTest
       # environment. Only the integration share runs them.
@@ -411,6 +438,27 @@ jobs:
         run: |
           ls -la /sys/kernel/config/iio/devices/dummy || true
           sudo grep -E '^iio_dummy test kernel: |^\[ +(OK|FAILED) +\] IoIioDummy\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # scada-io's unit test (D-417): whatever the test left is removed here
+      # too, on GitHub-hosted runners only, which installed it under
+      # /run/systemd/system/ (the systems review's conditions): each
+      # scada-io-e2c-* unit stopped, reset, its files removed, then one
+      # daemon-reload. Then the record: the service manager (PID 1), and the
+      # test's stop figures and outcomes from CTest's log. Never fails.
+      - name: scada-io unit test cleanup and figures (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          for unit in /run/systemd/system/scada-io-e2c-*.service; do
+            [ -e "$unit" ] || continue
+            name=$(basename "$unit")
+            sudo timeout 60 systemctl stop "$name" || true
+            sudo systemctl reset-failed "$name" || true
+            sudo rm -rf "$unit" "$unit.d"
+          done
+          sudo systemctl daemon-reload || true
+          ls -d /run/systemd/system/scada-io-e2c-* /run/scada-io-e2c-* 2>/dev/null || echo "none left"
+          echo "PID 1: $(ps -o comm= -p 1)"
+          sudo grep -E '^e2c (stop|kill): |^\[ +(OK|FAILED) +\] IoUnit\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The 300-device test's figures from that run (D-338).
       - uses: ./.github/actions/rate-figures
