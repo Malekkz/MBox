@@ -96,11 +96,13 @@ TEST(GpioUnservedOutputs, ABusThatCouldNotBeReadIsNotFinal) {
     fixture.kernel.bus_unreadable = true;
     EXPECT_EQ(fixture.open(), HalStatus::FAILED);
     EXPECT_EQ(fixture.state, nullptr);
-    EXPECT_EQ(count_with(fixture.records_now(), "its bus could not be read"),
-              1U);
     // Read at the retry: the chip needs a helper, which is final.
     fixture.kernel.bus_unreadable = false;
     EXPECT_EQ(fixture.open(), HalStatus::REFUSED);
+    // The records last: records_now() ends the logger the HAL writes to.
+    const std::vector<std::string> records = fixture.records_now();
+    EXPECT_EQ(count_with(records, "its bus could not be read"), 1U);
+    EXPECT_EQ(count_with(records, "REMEDY="), 1U);  // the REFUSED one only
 }
 
 // What is refused for good says how to fix it (#675).
