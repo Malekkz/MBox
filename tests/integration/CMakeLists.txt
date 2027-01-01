@@ -549,35 +549,35 @@ endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
 endif()
-# Seven CTest tests of a few suites each and `.shares`, which checks that
+# Nine CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
-# executable as one test took 293 to 296 s of its 300 in CI. Each part's
-# limit is D-270's rule (2.4 times its longest CI time, rounded up to
-# 30 s, at least 120 s), from its time in the run of #676 (D-413). A new
-# suite lands in `.others`; the suites compiled only in some builds
+# executable as one test took 293 to 296 s of its 300 in CI. D-270 sets
+# each part's limit by its rule: 2.4 times its longest CI time, rounded up
+# to 30 s, at least 120 s, from its times in the run of #697 (D-413). No
+# limit is set above the rule's value without a reason recorded there. A
+# new suite lands in `.others`; the suites compiled only in some builds
 # (Counted, Traced, Timed) are there too, so that no part is empty.
-# `.scan-commands` and `.io-counters` came out of `.scan` and `.io-process`
-# when the system tags' counters went to 10 s (D-389): tests that must see
-# a counter written while the process runs wait for it, and `.scan` and
-# `.io-process` reached 96.7 and 101.6 s in CI, past D-270's rule for their
-# limits. Their limits are unchanged; `.io-counters` and `.scan-counters`
-# hold IoProcess's and ScanProcess's tests that wait for the counters, as
-# the suites IoCounters and ScanCounters, so that `.scan` and `.io-process`
-# are no longer than on main (the lead; main's own overruns are #697).
+# `.scan-counters` and `.io-counters` hold the tests that wait for the
+# system tags' 10 s counters (D-389). `.io-control` and `.io-held` came out
+# of `.io-process`, `.io-outputs` and `.others` when main's new tests took
+# those three past the rule (#697, D-413): a part that comes near its rule
+# again is split again, by suite.
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
-    scan "ScanProcess" 210
+    scan "ScanProcess" 150
     scan-counters "ScanCounters" 120
     scan-commands "ScanCommandsProcess:ScanOutputChange" 120
-    io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
+    io-process "IoProcess:IoDisabledProcess" 120
+    io-control "IoControlLost" 180
     io-counters "IoCounters" 150
-    io-outputs "IoOutputCommands:IoOutputChange:IoOutputs:IoCommands" 180
+    io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 150
+    io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 150
   EXCLUDE ${scan_own_tests}
-  TIMEOUT 240)
+  TIMEOUT 210)
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
