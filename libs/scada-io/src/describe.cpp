@@ -12,6 +12,7 @@
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
@@ -1065,6 +1066,18 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
         ++channel_index;
     }
     check_size(describer, config.root, out);
+    if (checking) {
+        // CW-1015 (#107 107-e2b): the tree's descriptors against the limit
+        // this build installs in the unit, with the estimate the start uses.
+        const std::uint64_t needed = total(estimate_files(nullptr, out));
+        if (needed > UNIT_FILES_LIMIT) {
+            describer.warn(CW_UNIT_LIMITS, config.root,
+                           "process io needs " + std::to_string(needed) +
+                               " descriptors; its unit allows " +
+                               std::to_string(UNIT_FILES_LIMIT) +
+                               " (the limit this build installs)");
+        }
+    }
     if (!describer.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "an io key is refused"};
     }

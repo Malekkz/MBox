@@ -98,7 +98,9 @@ Exit status:
 - 1: could not start (memory that ran out before the run included), or
   lost the database;
 - 2: a malformed command line;
-- 4: a stalled scan.
+- 4: a stalled scan;
+- 5: the first configuration needs more file descriptors than the process
+  may hold (`io-files-short`; D-415); the unit does not restart it.
 
 ## Testing
 

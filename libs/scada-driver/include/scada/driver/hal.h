@@ -236,6 +236,23 @@ public:
     // the line never takes another level on the way. Allocates. Strong
     // guarantee: on FAILED or ABSENT every line it requested is released,
     // `state` stays empty, and no close_channel follows.
+    // Main thread, where a loaded version is first handled: at the start, at
+    // a generation change (before D-404's step 0) and at a live reload,
+    // before any plan, build, end, pause or hand-over. `running` is the
+    // configuration served, null for the process's first one; `next` the one
+    // loaded. Not OK refuses `next` for a limit of the process: the first
+    // version ends the run (RunEnd::LIMIT_SHORT, EXIT_LIMIT); a later one is
+    // refused as a reload or a generation change is, and the process keeps
+    // running (DI 0.75). The HAL keeps no copy of either. The default admits
+    // every configuration.
+    [[nodiscard]] virtual Status admit(
+        const CompiledConfig* running,
+        const CompiledConfig& next) const noexcept {
+        (void)running;
+        (void)next;
+        return {};
+    }
+
     [[nodiscard]] virtual HalStatus open_channel(
         const CompiledChannel& channel, OpenKind kind,
         std::unique_ptr<HalChannelState>& state) const noexcept = 0;

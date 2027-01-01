@@ -4,6 +4,8 @@
 # IO_MEMLOCK, NOFILE_FLOOR, IO_LOG_INTERVAL and IO_LOG_BURST are the values
 # of cmake/ScadaUnitLimits.cmake for scada-io's unit; SYSCTL is the build's
 # SCADA_INSTALL_SYSCTL and SYSCTLDIR its SCADA_INSTALL_SYSCTLDIR (D-414);
+# GPIO_GROUP and IIO_GROUP its SCADA_GPIO_GROUP and SCADA_IIO_GROUP (empty:
+# none);
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
 # oneshots; LIBEXECDIR and PRESETDIR are relative to STAGE too.
 
@@ -461,14 +463,94 @@ if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service")
 endif()
 # Exactly the three drop-ins, so that no other one changes the stop, its
 # step or the runtime directory unseen; each holds exactly these settings.
+# A device group's drop-in is there exactly when the build names the group
+# (GPIO_GROUP, IIO_GROUP: SCADA_GPIO_GROUP and SCADA_IIO_GROUP), holding that
+# group and nothing else (107-e2b's Q4).
 file(GLOB io_dropins RELATIVE "${STAGE}/${UNITDIR}/scada-io.service.d"
   "${STAGE}/${UNITDIR}/scada-io.service.d/*")
 list(SORT io_dropins)
-if(NOT io_dropins STREQUAL "environment.conf;runtime.conf;stop.conf")
-  message(SEND_ERROR "scada-io.service.d holds ${io_dropins}, not environment.conf, runtime.conf and stop.conf (D-414)")
+set(io_expected_dropins environment.conf)
+if(NOT "${GPIO_GROUP}" STREQUAL "")
+  list(APPEND io_expected_dropins gpio-group.conf)
+endif()
+if(NOT "${IIO_GROUP}" STREQUAL "")
+  list(APPEND io_expected_dropins iio-group.conf)
+endif()
+list(APPEND io_expected_dropins runtime.conf stop.conf)
+if(NOT io_dropins STREQUAL io_expected_dropins)
+  message(SEND_ERROR "scada-io.service.d holds ${io_dropins}, not ${io_expected_dropins} (D-414)")
+endif()
+foreach(kind IN ITEMS gpio iio)
+  string(TOUPPER "${kind}" upper)
+  set(path "${STAGE}/${UNITDIR}/scada-io.service.d/${kind}-group.conf")
+  if(EXISTS "${path}")
+    file(STRINGS "${path}" settings REGEX "^[^#]")
+    if(NOT settings STREQUAL "[Service];SupplementaryGroups=${${upper}_GROUP}")
+      message(SEND_ERROR "scada-io.service.d/${kind}-group.conf is not SupplementaryGroups=${${upper}_GROUP}: ${settings}")
+    endif()
+  endif()
+endforeach()
+# The unit restricts no device today (no PrivateDevices=, DevicePolicy= or
+# ProtectKernelTunables=, 107-e2b's Q4). scada-io must reach its GPIO and
+# IIO devices whatever a drop-in adds (the systems reviewer's conditions on
+# PR 693, D-415):
+# - PrivateDevices=yes is refused outright, in the unit or any drop-in: it
+#   gives a private /dev with no gpiochip or iio nodes, which DeviceAllow=
+#   cannot bring back;
+# - ProtectKernelTunables=yes is refused: it makes /sys read-only, and an
+#   IIO device is written through sysfs;
+# - any DeviceAllow= line turns the allow-list on, even under
+#   DevicePolicy=auto, as DevicePolicy=closed or strict does: then both
+#   `DeviceAllow=char-gpiochip rw` and `DeviceAllow=char-iio rw` are
+#   required (iio always: this check cannot know whether a tree uses it).
+set(io_unit_files "${STAGE}/${UNITDIR}/scada-io.service")
+foreach(dropin IN LISTS io_dropins)
+  list(APPEND io_unit_files "${STAGE}/${UNITDIR}/scada-io.service.d/${dropin}")
+endforeach()
+# Read in systemd's order (the unit, then its drop-ins sorted), each value
+# lower-cased, since systemd takes a boolean or a policy in any case (the
+# systems reviewer on PR 693: `PrivateDevices=Yes` is yes); an empty
+# `DeviceAllow=` empties the list before it, as systemd does.
+set(io_restricts FALSE)
+set(io_allowed "")
+foreach(path IN LISTS io_unit_files)
+  if(NOT EXISTS "${path}")
+    continue()
+  endif()
+  file(STRINGS "${path}" settings
+    REGEX "^(PrivateDevices|ProtectKernelTunables|DevicePolicy|DeviceAllow)=")
+  foreach(line IN LISTS settings)
+    string(FIND "${line}" "=" equals)
+    string(SUBSTRING "${line}" 0 ${equals} key)
+    math(EXPR value_start "${equals} + 1")
+    string(SUBSTRING "${line}" ${value_start} -1 value)
+    string(STRIP "${value}" value)
+    string(TOLOWER "${value}" lowered)
+    if(key MATCHES "^(PrivateDevices|ProtectKernelTunables)$"
+       AND lowered MATCHES "^(yes|true|on|1)$")
+      message(SEND_ERROR "scada-io's unit may not set ${line}: it hides its "
+        "GPIO or IIO devices (D-415)")
+    elseif(key STREQUAL "DevicePolicy" AND lowered MATCHES "^(closed|strict)$")
+      set(io_restricts TRUE)
+    elseif(key STREQUAL "DeviceAllow")
+      set(io_restricts TRUE)
+      if(value STREQUAL "")
+        set(io_allowed "")
+      else()
+        list(APPEND io_allowed "DeviceAllow=${value}")
+      endif()
+    endif()
+  endforeach()
+endforeach()
+if(io_restricts)
+  foreach(line IN ITEMS "DeviceAllow=char-gpiochip rw" "DeviceAllow=char-iio rw")
+    if(NOT line IN_LIST io_allowed)
+      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4, D-415)")
+    endif()
+  endforeach()
 endif()
 foreach(pair IN ITEMS
-    "stop.conf|[Service];TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
+    "stop.conf|[Service];RestartPreventExitStatus=5;TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
     "runtime.conf|[Service];RuntimeDirectory=scada-io;RuntimeDirectoryMode=0750;RuntimeDirectoryPreserve=restart"
     "environment.conf|[Service];Environment=MALLOC_ARENA_MAX=1")
   string(FIND "${pair}" "|" bar)
@@ -483,6 +565,34 @@ foreach(pair IN ITEMS
     endif()
   endif()
 endforeach()
+# One descriptor limit (#107 107-e2b, D-414): the limit the staged scada-io
+# says this build installs, which its check mode compares with (CW-1015), is
+# the unit's LimitNOFILE and unit-limits.json's nofile.
+if(EXISTS "${STAGE}/${BINDIR}/scada-io" AND
+   EXISTS "${STAGE}/${UNITDIR}/scada-io.service")
+  execute_process(COMMAND "${STAGE}/${BINDIR}/scada-io" --help
+    OUTPUT_VARIABLE io_help RESULT_VARIABLE io_help_status)
+  string(REPLACE "\n" " " io_help "${io_help}")
+  if(NOT io_help_status EQUAL 0 OR
+     NOT io_help MATCHES "allows ([0-9]+) file descriptors")
+    message(SEND_ERROR "scada-io --help does not state the descriptor limit this build installs")
+  else()
+    set(io_program_nofile "${CMAKE_MATCH_1}")
+    file(STRINGS "${STAGE}/${UNITDIR}/scada-io.service" io_nofile_lines
+      REGEX "^LimitNOFILE=")
+    string(REGEX REPLACE "^LimitNOFILE=" "" io_unit_nofile "${io_nofile_lines}")
+    set(io_json_nofile "")
+    if(NOT limits_json STREQUAL "")
+      string(JSON io_json_nofile ERROR_VARIABLE ignored
+        GET "${limits_json}" units scada-io nofile)
+    endif()
+    if(NOT io_program_nofile STREQUAL io_unit_nofile OR
+       NOT io_program_nofile STREQUAL io_json_nofile)
+      message(SEND_ERROR "the descriptor limits disagree: scada-io says ${io_program_nofile}, its unit ${io_unit_nofile}, unit-limits.json ${io_json_nofile} (D-414)")
+    endif()
+  endif()
+endif()
+
 # D-359's condition, stated on its own: the stop's bound is at least 20 s.
 if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf")
   file(STRINGS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf"
