@@ -551,11 +551,12 @@ if(NOT SCADA_SANITIZER)
 endif()
 # Nine CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
-# executable as one test took 293 to 296 s of its 300 in CI. Each part's
-# limit is at least D-270's rule (2.4 times its longest CI time, rounded up
-# to 30 s, at least 120 s); a limit above the rule stays, the rule being a
-# floor. A new suite lands in `.others`; the suites compiled only in some
-# builds (Counted, Traced, Timed) are there too, so that no part is empty.
+# executable as one test took 293 to 296 s of its 300 in CI. D-270 sets
+# each part's limit by its rule: 2.4 times its longest CI time, rounded up
+# to 30 s, at least 120 s. No limit is set above the rule's value without
+# a reason recorded in D-413. A new suite lands in `.others`; the suites
+# compiled only in some builds (Counted, Traced, Timed) are there too, so
+# that no part is empty.
 # `.scan-counters` and `.io-counters` hold the tests that wait for the
 # system tags' 10 s counters (D-389). `.io-control` and `.io-held` came out
 # of `.io-process`, `.io-outputs` and `.others` when main's new tests took
@@ -574,7 +575,7 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
     io-control "IoControlLost" 180
     io-counters "IoCounters" 150
     io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 180
-    io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 180
+    io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 150
   EXCLUDE ${scan_own_tests}
   TIMEOUT 240)
 add_dependencies(scada-driver-scan-integration-test
