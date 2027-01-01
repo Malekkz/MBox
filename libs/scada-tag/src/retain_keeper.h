@@ -142,6 +142,9 @@ private:
     };
 
     void run(const std::stop_token& stop);
+    // Under `mutex_`: keeps `done` for take_done, or counts it lost when it
+    // cannot be kept or the file calls say so (RetainFileOps::result_lost).
+    void record(Done done) noexcept;
     [[nodiscard]] Done remove_files(const std::vector<std::string>& names);
 
     int dir_fd_;
@@ -548,6 +551,8 @@ private:
                                std::int64_t now_mono_ns) noexcept;
     // Applies what the writer did.
     void collect(std::int64_t now_mono_ns, CheckReport& report);
+    // What `collect` does when the writer lost results since the last look.
+    void note_lost_results(CheckReport& report);
     // A file the writer wrote: the state of its owner, and the report.
     static void note_written(const RetainWriter::Done& done, OwnerState& state,
                              CheckReport& report);
