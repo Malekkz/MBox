@@ -133,8 +133,9 @@ TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
 TEST(GpioUnservedOutputs, AnExplicitEveryCycleIsServed) {
     Lamp fixture(EVERY_CYCLE, Bus::I2C);
     EXPECT_EQ(fixture.open(), HalStatus::OK);
-    EXPECT_EQ(count_with(fixture.records_now(), "io-outputs-not-served"), 0U);
+    // Closed before the records are read: records_now() ends the logger.
     fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    EXPECT_EQ(count_with(fixture.records_now(), "io-outputs-not-served"), 0U);
 }
 
 // The rule asks what the channel serves, not what an open would request: the
@@ -158,10 +159,10 @@ TEST(GpioUnservedOutputs, ADisabledDevicesOutputIsNone) {
     ASSERT_EQ(fixture.open(), HalStatus::OK);
     EXPECT_TRUE(
         fixture.hal->placement(fixture.channel(), *fixture.state).helper);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
     const std::vector<std::string> records = fixture.records_now();
     EXPECT_EQ(count_with(records, "io-outputs-not-served"), 0U);
     EXPECT_EQ(count_with(records, "io-gpio-channel-not-opened"), 0U);
-    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // A channel served on an expander, `every_cycle`, and its next version, `auto`.
