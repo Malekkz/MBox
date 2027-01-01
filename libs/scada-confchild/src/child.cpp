@@ -154,19 +154,32 @@ void place_descriptors(const Prepared& prepared) noexcept {
 // The type of a resource as setrlimit takes it (an enumeration in glibc).
 using Resource = decltype(RLIMIT_CORE);
 
-// Sets `resource` to `value`, soft and hard.
-[[nodiscard]] bool set_limit(Resource resource, std::uint64_t value) noexcept {
-    const rlimit limit{.rlim_cur = static_cast<rlim_t>(value),
-                       .rlim_max = static_cast<rlim_t>(value)};
+// Sets `resource` to `soft` and `hard`.
+[[nodiscard]] bool set_limit(Resource resource, std::uint64_t soft,
+                             std::uint64_t hard) noexcept {
+    const rlimit limit{.rlim_cur = static_cast<rlim_t>(soft),
+                       .rlim_max = static_cast<rlim_t>(hard)};
     return ::setrlimit(resource, &limit) == 0;
 }
+
+// Sets `resource` to `value`, soft and hard.
+[[nodiscard]] bool set_limit(Resource resource, std::uint64_t value) noexcept {
+    return set_limit(resource, value, value);
+}
+
+// The CPU limit's hard value past its soft one. At the soft limit the kernel
+// sends SIGXCPU, which ends a child with the default action and names the
+// CPU limit whatever `wait4` reports (D-418); the hard limit's SIGKILL one
+// second later ends only a child that caught, ignored or blocked it.
+constexpr std::uint64_t CPU_HARD_EXTRA_SECONDS = 1;
 
 // 13.1 step 2.
 void set_limits(const ChildLimits& limits) noexcept {
     if (!set_limit(RLIMIT_CORE, 0) ||
         !set_limit(RLIMIT_FSIZE, limits.file_bytes) ||
         !set_limit(RLIMIT_NOFILE, limits.open_files) ||
-        !set_limit(RLIMIT_CPU, limits.cpu_seconds) ||
+        !set_limit(RLIMIT_CPU, limits.cpu_seconds,
+                   limits.cpu_seconds + CPU_HARD_EXTRA_SECONDS) ||
         !set_limit(RLIMIT_NPROC, CHILD_PROCESSES) ||
         (limits.data_bytes != 0 &&
          !set_limit(RLIMIT_DATA, limits.data_bytes))) {
@@ -461,8 +474,9 @@ constexpr int NOT_PRIVATE = -1;
         return {StatusCode::INVALID_ARGUMENT,
                 "the executable's descriptor is invalid"};
     }
-    if (limits.cpu_seconds == 0 || limits.open_files < min_open_files ||
-        limits.wall.count() <= 0 || spec.output_limit == 0) {
+    if (limits.cpu_seconds == 0 || limits.cpu_seconds > MAX_CPU_SECONDS ||
+        limits.open_files < min_open_files || limits.wall.count() <= 0 ||
+        spec.output_limit == 0) {
         return {StatusCode::INVALID_ARGUMENT,
                 "a limit of the child is out of range"};
     }
@@ -504,6 +518,13 @@ constexpr int NOT_PRIVATE = -1;
 }
 
 // What wait4 says of a reaped child.
+// The steady time from `started` to now.
+[[nodiscard]] std::chrono::microseconds since(
+    std::chrono::steady_clock::time_point started) noexcept {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started);
+}
+
 struct Reaped {
     std::chrono::microseconds cpu_time{0};
     std::uint64_t peak_rss_kib = 0;
@@ -555,6 +576,7 @@ struct Reaped {
 class Watch {
 public:
     Watch(const ChildSpec& spec, pid_t pid, Fd pidfd, Fd out, Fd err,
+          std::chrono::steady_clock::time_point started,
           std::chrono::steady_clock::time_point deadline)
         : output_limit_(spec.output_limit),
           output_sink_(&spec.output_sink),
@@ -563,6 +585,7 @@ public:
           pidfd_(std::move(pidfd)),
           out_(std::move(out)),
           err_(std::move(err)),
+          started_(started),
           deadline_(deadline) {}
 
     [[nodiscard]] ChildOutcome run(ChildOutcome outcome) {
@@ -608,6 +631,7 @@ public:
         kill_group();
         int status = 0;
         const Reaped reaped = reap(pid_, status);
+        outcome.wall_time = since(started_);
         outcome.cpu_time = reaped.cpu_time;
         outcome.peak_rss_kib = reaped.peak_rss_kib;
         outcome.errors = neutral(outcome.errors);
@@ -698,6 +722,7 @@ private:
     Fd pidfd_;
     Fd out_;
     Fd err_;
+    std::chrono::steady_clock::time_point started_;
     std::chrono::steady_clock::time_point deadline_;
     // EXITED: not killed by the parent; else why it was.
     Ending killed_ = Ending::EXITED;
@@ -779,8 +804,9 @@ struct Pipes {
 
 // Reaps a child that did not reach exec, or whose pidfd could not be made,
 // and says why it did not start.
-[[nodiscard]] ChildOutcome not_started(pid_t pid, ssize_t count,
-                                       const Report& failed, bool have_pidfd) {
+[[nodiscard]] ChildOutcome not_started(
+    pid_t pid, ssize_t count, const Report& failed, bool have_pidfd,
+    std::chrono::steady_clock::time_point started) {
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     ::kill(-pid, SIGKILL);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
@@ -788,6 +814,7 @@ struct Pipes {
     int status = 0;
     ChildOutcome outcome;
     const Reaped reaped = reap(pid, status);
+    outcome.wall_time = since(started);
     outcome.cpu_time = reaped.cpu_time;
     outcome.peak_rss_kib = reaped.peak_rss_kib;
     outcome.ending = Ending::NOT_STARTED;
@@ -840,7 +867,8 @@ struct Pipes {
         .oom_score_bytes = oom_score.size(),
         .target = &target,
         .faults = &faults};
-    const auto deadline = std::chrono::steady_clock::now() + spec.limits.wall;
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + spec.limits.wall;
     const pid_t pid = ::fork();
     if (pid < 0) {
         return Status(errno == EAGAIN || errno == ENOMEM
@@ -866,10 +894,10 @@ struct Pipes {
     Report failed;
     const ssize_t count = read_report(made.report.read_end, failed, deadline);
     if (count != 0 || !pidfd.valid()) {
-        return not_started(pid, count, failed, pidfd.valid());
+        return not_started(pid, count, failed, pidfd.valid(), started);
     }
     Watch watch(spec, pid, std::move(pidfd), std::move(made.out.read_end),
-                std::move(made.err.read_end), deadline);
+                std::move(made.err.read_end), started, deadline);
     return watch.run(ChildOutcome{});
 }
 
@@ -958,21 +986,15 @@ std::string describe(const ChildOutcome& outcome, const ChildLimits& limits) {
         case Ending::EXITED:
             return "it exited with status " + std::to_string(outcome.code);
     }
-    const std::chrono::seconds cpu_limit(limits.cpu_seconds);
-    // With its soft limit equal to its hard one, RLIMIT_CPU ends a child
-    // with SIGKILL, and the CPU time `wait4` reports, scaled from tick
-    // samples, can fall short of the limit: 10 ms short alone, more than
-    // 50 ms short under a loaded machine (a parallel ctest). A SIGKILL the
-    // parent did not send within CPU_MARGIN of the limit is the CPU
-    // limit's; earlier, it is another's (an out-of-memory kill at 9 s of a
-    // 10 s limit, say).
-    constexpr std::chrono::milliseconds CPU_MARGIN{250};
-    const bool near_cpu_limit = outcome.cpu_time + CPU_MARGIN >= cpu_limit;
+    // The kernel sends SIGXCPU at the soft CPU limit, measured on its tick
+    // samples; `wait4`'s CPU time, scaled to the scheduler's runtime, can be
+    // a third short of it on a loaded machine, so the signal alone decides
+    // (D-418). A SIGKILL the parent did not send, the hard limit's
+    // included, is "signal 9".
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
-    if (outcome.code == SIGXCPU ||
-        // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
-        (outcome.code == SIGKILL && near_cpu_limit)) {
-        return "it exceeded its CPU limit of " + seconds(cpu_limit);
+    if (outcome.code == SIGXCPU) {
+        return "it exceeded its CPU limit of " +
+               seconds(std::chrono::seconds(limits.cpu_seconds));
     }
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
     if (outcome.code == SIGXFSZ) {

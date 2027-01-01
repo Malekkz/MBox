@@ -278,9 +278,13 @@ CW-609 per enabled device that no request can probe without reading a
 per enabled device with `keepalive` on whose plan has no keep-alive request
 (DI 6.5, 17.1; D-383). They never refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
-reads no standard input and writes no file; conformance test 22 traces its
-system calls and checks each descriptor it opens
-(`scada-driver-check-integration-test`).
+reads no standard input and writes no file. Its executable's `main()` first
+makes it non-dumpable (`scada::forbid_core_dump()`), so that the CPU
+limit's SIGXCPU starts no core dump helper, and exits with an error if it
+cannot (D-418). Conformance test 22 traces its system calls and checks each
+descriptor it opens, as root with the check itself as the check user
+(`scada-driver-check-integration-test.CheckTrace`, `sudo ctest --preset
+root`).
 
 `scada-drv-test --check` is the test protocol's check mode.
 

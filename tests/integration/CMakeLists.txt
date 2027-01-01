@@ -459,15 +459,26 @@ if(SCADA_SANITIZER STREQUAL "")
   scada_add_test(scada-driver-check-integration-test KIND integration
     SOURCES driver_check_integration_test.cpp check_trace.cpp
     DEPENDS scada::driver scada::conf scada::confchild scada::test-support
+    SUITES CheckTrace
     ENVIRONMENT
       "SCADA_DRV_TEST_COMMAND=$<TARGET_FILE:scada-drv-test>"
       "SCADA_IO_COMMAND=$<TARGET_FILE:scada-io>"
+      "SCADA_DRV_MODBUS_COMMAND=$<TARGET_FILE:scada-drv-modbus>"
+      "SCADA_CONF_COMMAND=$<TARGET_FILE:scada-conf>"
       "SCADA_CHECK_TRACE_PROBE=$<TARGET_FILE:scada-driver-check-trace-probe>")
   add_dependencies(scada-driver-check-integration-test scada-drv-test
-    scada-io scada-driver-check-trace-probe)
+    scada-io scada-drv-modbus scada-conf scada-driver-check-trace-probe)
+  # Test 22's trace (the suite CheckTrace) as root only: a check makes
+  # itself non-dumpable (D-418), and only a tracer with CAP_SYS_PTRACE can
+  # still see what its opens gave. The tracer alone is root: the program it
+  # traces drops to the check user. The stage-7 runs (`.others`) stay
+  # unprivileged.
+  set_tests_properties(scada-driver-check-integration-test.CheckTrace
+    PROPERTIES LABELS root)
   target_include_directories(scada-driver-check-integration-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
-  set_tests_properties(scada-driver-check-integration-test
+  set_tests_properties(scada-driver-check-integration-test.CheckTrace
+    scada-driver-check-integration-test.others
     PROPERTIES RESOURCE_LOCK scada-check-user)
 endif()
 # Conformance test 29, its first part: the scan thread's system calls

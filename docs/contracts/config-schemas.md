@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.65 |
+| Contract version | 0.xx |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -2753,7 +2753,8 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   1. close every descriptor but those of the inputs and outputs below
      (`close_range`);
   2. set the resource limits below, each with its soft limit equal to its
-     hard limit, and `RLIMIT_CORE` 0;
+     hard limit but `RLIMIT_CPU`, whose hard limit is one second past its
+     soft limit (0.xx), and `RLIMIT_CORE` 0;
   3. `setgroups(0, NULL)`, `setgid` and `setuid` to `scada-check`;
   4. `prctl(PR_SET_PDEATHSIG, SIGKILL)` (a change of uid clears it), then
      check that `getppid()` is still the parent that forked it, and exit if
@@ -2776,9 +2777,27 @@ scada-drv-<protocol> --check      (and scada-io --check): the expanded file on d
   opens no path of the store. The executable is named by its absolute path
   in the install tree. The check child's limits: `RLIMIT_FSIZE` 0 (it can
   grow no file), `RLIMIT_NOFILE` 16, `RLIMIT_DATA` 512 MiB,
-  `RLIMIT_CPU` 10 s and `RLIMIT_NPROC` 1, so that it starts no process
-  of its own, and none that could leave its process group and outlive the
-  kill. `RLIMIT_NPROC` counts every process of `scada-check` on the host,
+  `RLIMIT_CPU` 10 s soft and 11 s hard, and `RLIMIT_NPROC` 1, so that it
+  starts no process of its own, and none that could leave its process
+  group and outlive the kill. At the soft CPU limit the kernel sends
+  `SIGXCPU`, which ends the check (CF-1012 "it exceeded its CPU limit of
+  10 s"); the kernel counts that CPU by its tick samples, so the CPU time
+  `wait4` reports can be well short of it on a loaded unit, and the signal
+  alone names the limit. A check that catches, ignores or blocks `SIGXCPU`
+  runs on to the hard limit, where `SIGKILL` ends it ("it ended by
+  signal 9", as every `SIGKILL` the parent did not send): the containment
+  bound is 11 s of CPU, inside the 30 s of wall-clock time below. The
+  child's signal mask is emptied before `exec`, so a parent that blocks
+  `SIGXCPU` cannot pass the block on. The validation child's CPU limit is
+  split the same way (D-205's value soft, one second more hard). Each makes
+  itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) first in its mode,
+  after `exec`, which resets the flag: the kernel ignores `RLIMIT_CORE`
+  for a `core_pattern` that pipes to a helper, and a `SIGXCPU` end must
+  start no dump helper. Test 22 allows that one `prctl` and no other, and
+  runs as root, since only a tracer with `CAP_SYS_PTRACE` can still see
+  what a non-dumpable check's opens gave; the check it traces drops to the
+  check user as stage 7 does.
+  `RLIMIT_NPROC` counts every process of `scada-check` on the host,
   so the children run one at a time on the host, not only within one
   `scada-conf`: from before the fork until the child is reaped, the parent
   holds an exclusive `flock` on `/run/scada/check.lock` (made by the first
@@ -4264,6 +4283,7 @@ the reference finds it.
 | 0.63 | 2026-12-26 | Ruled by the committee (SCADA) on the plan of #612 (D-380), with driver interface contract 0.73. 3: `control_attach_grace` says that the grace of an output also ends at the first AUTO request accepted for it. **Migration:** no key, range, default, file format or `config_hash` changes; the behaviour is the driver interface contract's (8.13.2). |
 | 0.64 | 2026-12-31 | #107 107-g3d-2 (D-411; the committee's rulings on the 107-g3d plan, under the owner's delegation), with driver interface contract 0.74. **Review by a person: fail-safe output behaviour, shutdown and restart behaviour, command handling.** `scada-io` serves outputs on `gpio`. B.5: **CF-671** no longer covers an output on a `gpio` channel but with `scan: helper` or in a build without the `gpio` backend, whose reason is `the gpio backend is not in this build`; the reason `a gpio channel serves no outputs yet` goes. New **CW-673**, an output of a `gpio` channel with an explicit `every_cycle`. B.1: outputs are served on the scan thread only, so `scan: auto` needs a chip on the platform bus. B.2: a line is driven push-pull. Test 20 names them. No key, default, tag or `config_hash` changes. **Migration:** a tree refused before with CF-671 may be accepted now. A tree that was active before an upgrade with a `gpio` output, whose channel was not run, starts to drive its lines at `scada-io`'s first start, each by its `at_start`, with no new commit. **Before the upgrade**, check `at_start`, `safe_state`, `on_shutdown` and `active_low` of every `gpio` output of the active tree against the wiring, and correct or remove each that is not meant to be driven |
 | 0.65 | 2027-01-01 | Ruled by the committee on the 107-e2b design (#107; D-415): C++ on D1, option (b). Stage 7: `scada-io --check` gives CW-1015 for a tree whose descriptors (the estimate the start uses) exceed the limit this build installs in the unit (LimitNOFILE, from the build's one table); a check may now give CW-1015, as a warning only (13.1), and a check's codes may have four digits. **Migration:** no tree, key, default, code of validation or `config_hash` changes; a tree that needs more than 65,536 descriptors now has a warning at stage 7. A reader of `unit-limits.json` for the general CW-1015 (threads, memory, descriptors) is `scada-conf`'s, later: it takes a file without `nofile` as no limit and fuzzes its parser. |
+| 0.xx | 2027-01-01 | Ruled by the committee on #696 (D-418; C++ and Linux systems, under the owner's delegation). **Review by a person: the check child's containment.** 13.1: `RLIMIT_CPU` of the check child and the validation child is split: soft at the limit (10 s; D-205's value), hard one second more. The kernel ends a check at the soft limit with `SIGXCPU`, which CF-1012 names "it exceeded its CPU limit of N s" by the signal alone; before, soft equal to hard ended it with `SIGKILL`, and a CPU-limit end on a loaded unit could read "it ended by signal 9", because `wait4`'s CPU time can be a third short of the tick-sampled time the kernel counts. A check that catches, ignores or blocks `SIGXCPU` is ended by `SIGKILL` at the hard limit, "it ended by signal 9"; the containment bound is N + 1 s of CPU. Both children make themselves non-dumpable first in their mode, so that no `core_pattern` helper starts; test 22 allows that one `prctl`, and runs as root with the traced check as the check user. **Migration:** no tree, key, default, code, file format or `config_hash` changes. A check the CPU limit ends is reported "it exceeded its CPU limit of N s" on a loaded unit too. A check that ignored `SIGXCPU` gets one second more of CPU than before, inside its wall-clock limit. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
