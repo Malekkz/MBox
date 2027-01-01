@@ -74,8 +74,9 @@ no line is opened while the record cannot be made.
 For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 `scada-io-sim` (D-307).
 
-`scada-io` is not installed yet: it has no install rule until slice 107-e2
-(D-305, the install gate).
+Installed as `/usr/bin/scada-io` with its stop step and `scada-io.service`,
+never without them (D-305, D-414); the unit and its drop-ins are described
+in `docs/install.md`, "The local I/O process".
 
 Exit status:
 - 0: stopped on request;

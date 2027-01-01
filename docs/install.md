@@ -136,8 +136,8 @@ record per 10 s).
 Each driver unit (`scada-drv-<protocol>.service`) pins journald's limit
 to that default, `LogRateLimitIntervalSec=30s` and
 `LogRateLimitBurst=10000` (D-314), so that a site's `journald.conf` does
-not change it; no other unit sets it, and the install layout test checks
-both. To change it for a driver, add a drop-in under
+not change it; no other unit but `scada-io`'s sets it (below), and the
+install layout test checks both. To change it for a driver, add a drop-in under
 `/etc/systemd/system/scada-drv-<protocol>.service.d/`:
 
 - Lowering it below what a driver may log (up to 4,000 records in 30 s at
@@ -154,6 +154,95 @@ both. To change it for a driver, add a drop-in under
   removes journald's protection of the journal against that unit; the
   driver's budget still bounds the records this section counts, so the
   journal grows no faster from them.
+
+### The local I/O process: scada-io and its stop step
+
+`scada-io` (process `io`), its stop step `scada-io-safe` and their unit are
+installed together, never one without the others (decision D-305, D-414):
+`/usr/bin/scada-io`, `/usr/lib/scada/scada-io-safe`, which only the unit
+runs, and `scada-io.service` with three drop-ins in
+`scada-io.service.d/`:
+
+| Drop-in | Settings | Why |
+|---|---|---|
+| `stop.conf` | `TimeoutStopSec=20s`, `KillMode=mixed`, `ExecStopPost=/usr/lib/scada/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io` | The stop writes the outputs' safe values, joins its helpers and drains its journal in at most about 18.1 s (D-359); then the stop step writes each output's `on_shutdown` value and releases the lines (driver interface contract 13.4, D-354) |
+| `runtime.conf` | `RuntimeDirectory=scada-io`, mode 0750, `RuntimeDirectoryPreserve=restart` | `scada-io` records there the configuration it serves, for the step; kept across a restart after a crash |
+| `environment.conf` | `MALLOC_ARENA_MAX=1` | The memory-lock limit was sized so (D-312) |
+
+**How the two timeouts apply.** `scada-io-safe` runs as the unit's
+`ExecStopPost=` after every stop of `scada-io`: an orderly stop, a crash or
+kill (SIGKILL included), and a failed start. systemd gives it a fresh
+`TimeoutStopSec` window (20 s) once the main process has ended, and sends
+it SIGTERM, then SIGKILL, if it exceeds that window. `scada-io-safe` bounds
+itself at 5 s, well inside it. The main process's own stop has the first
+window of 20 s: SIGTERM, then SIGKILL at its end.
+
+**Between a crash and the stop step** the outputs hold no promised level.
+When `scada-io` dies, the kernel releases its line requests, and each line
+is at whatever level the controller or the board's pull gives a released
+line (configuration schemas B.4) until `scada-io-safe` requests it and
+writes its `on_shutdown` value, or until `scada-io` starts again. Size the
+board's pulls for that interval: it is the main stop's time plus up to the
+step's 5 s.
+
+A main process stuck in an uninterruptible kernel wait is not ended by
+SIGKILL either. systemd then goes on to `ExecStopPost=` while that process
+still holds its lines, and `scada-io-safe` meets them with `EBUSY` retries
+within its 5 s (D-359). A stop step that fails or times out leaves the
+unit failed, and the outputs at whatever level the main stop left them;
+`journalctl -u scada-io` shows why.
+
+The unit's limits come from the table in `cmake/ScadaUnitLimits.cmake`:
+`LimitRTPRIO=98` (the top of `realtime.io_priority`), `LimitMEMLOCK=301989888`
+(288 MiB, D-312) and `LimitNOFILE=65536` (one descriptor for each gpio
+output, D-411). Its journald limit is its own, `LogRateLimitIntervalSec=30s`
+and `LogRateLimitBurst=150000`: a reopen of every output of the largest
+tree logs up to four fail-safe records for each, 72,000 records in about
+14 s (D-399), and the limit is twice that. Do not lower it: journald would
+drop fail-safe records, and nothing would tell `scada-io`. What the burst
+costs elsewhere:
+
+- **Journal space.** A burst is roughly 20 to 70 MB of journal. Size
+  journald's `SystemMaxUse=` (a persistent journal) or `RuntimeMaxUse=` (a
+  volatile one in `/run`) for it, above all a volatile journal on a small
+  tmpfs, where it would push out older records.
+- **A slow journald.** If journald falls behind, `scada-io`'s logger (not a
+  real-time thread) waits, and the fail-safe journal's queue drops records
+  and counts them (`log_dropped`, D-399); the scan is not held up.
+- **Forwarders.** A syslog daemon or a remote forwarder that reads the
+  journal has rate limits of its own; size them for the same burst, or
+  they drop the records the journal kept.
+
+#### Required for a real-time unit: the kernel setting for locked pages
+
+`scada-io` locks its memory, and its scan takes no page fault only if
+compaction does not move locked pages: `vm.compact_unevictable_allowed=0`
+(decision D-357). The setting applies to the whole device, so the tree
+ships it and does not apply it (the product owner's decision of
+2026-12-31): `/usr/share/scada/sysctl.d/50-scada-io.conf`. Enabling it is
+a required step of the install:
+
+```
+sudo install -m 0644 /usr/share/scada/sysctl.d/50-scada-io.conf /etc/sysctl.d/
+sudo sysctl --system
+sysctl vm.compact_unevictable_allowed   # must print 0
+```
+
+This step is required on every unit that runs `scada-io`. Until the
+setting is in force `scada-io` logs the WARNING `io-locked-pages-movable`
+at every start, and conformance test 3's bound of 0 minor faults in the
+scan thread holds only with it: without it, compaction may move a locked
+page and the scan takes a fault, late by its cost.
+
+An image builder may install it where systemd applies it at every boot
+instead, with the build option `SCADA_INSTALL_SYSCTL`, off by default:
+
+```
+cmake --preset release -DSCADA_INSTALL_SYSCTL=ON
+```
+
+It is then installed in `usr/lib/sysctl.d/` (`SCADA_INSTALL_SYSCTLDIR`)
+and not under `usr/share/scada/`.
 
 ## 2. Copy it to the test machine
 
@@ -446,12 +535,14 @@ missing: its tags read BAD with OWNER_DOWN while the process is up.
 `scada_tag_map_status` tells why: `EMFILE` for `LimitNOFILE`, `EAGAIN` or
 `ENOMEM` for `LimitMEMLOCK` (tag database contract 3.3).
 
-The installed units take `LimitRTPRIO` and `LimitMEMLOCK` from one table,
+The installed units take `LimitRTPRIO`, `LimitMEMLOCK` and `LimitNOFILE` from one table,
 `cmake/ScadaUnitLimits.cmake` (decision D-297), which also writes
 `/usr/share/scada/unit-limits.json` for the configuration checks
-(configuration schemas CW-1015). A service without an entry sets neither:
-it cannot take SCHED_FIFO. No service of this tree has an entry yet;
-`scada-io` gets its own with its unit. A limit raised by a drop-in under
+(configuration schemas CW-1015; decision D-414).
+A service without an entry sets none: it cannot take SCHED_FIFO. Two
+services have entries: `scada-io` (`LimitRTPRIO=98`,
+`LimitMEMLOCK=301989888`, `LimitNOFILE=65536`) and each driver
+(`LimitNOFILE=65536`). A limit raised by a drop-in under
 `/etc/systemd/system/<service>.service.d/` is not in `unit-limits.json`.
 
 The units must not set `CPUSchedulingPolicy` or `CPUSchedulingPriority`,

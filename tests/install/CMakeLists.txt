@@ -11,6 +11,15 @@ add_test(NAME install-stage
     -P "${CMAKE_CURRENT_SOURCE_DIR}/install_stage.cmake")
 set_tests_properties(install-stage PROPERTIES FIXTURES_SETUP staged-tree)
 
+# scada-io's unit's values, from the one table both the unit and the check
+# read (cmake/ScadaUnitLimits.cmake, D-414), and the sysctl switch.
+set(io_unit_values
+  "-DIO_MEMLOCK=${SCADA_IO_LIMIT_MEMLOCK_BYTES}"
+  "-DNOFILE_FLOOR=${SCADA_UNIT_LIMIT_NOFILE}"
+  "-DIO_LOG_INTERVAL=${SCADA_IO_LOG_RATE_LIMIT_INTERVAL}"
+  "-DIO_LOG_BURST=${SCADA_IO_LOG_RATE_LIMIT_BURST}"
+  "-DSYSCTL=${SCADA_INSTALL_SYSCTL}"
+  "-DSYSCTLDIR=${SCADA_INSTALL_SYSCTLDIR}")
 add_test(NAME install-layout
   COMMAND "${CMAKE_COMMAND}"
     -DSTAGE=${stage}
@@ -23,6 +32,7 @@ add_test(NAME install-layout
     "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
     "-DUNITS=${units}"
     "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout.cmake")
 set_tests_properties(install-layout PROPERTIES FIXTURES_REQUIRED staged-tree)
 
@@ -74,14 +84,28 @@ set(rejected_cases
   "tagd-log-rate|${unitdir}/scada-tagd.service|APPEND|LogRateLimitBurst=10000"
   "dropin-log-rate-off|${unitdir}/scada-drv-modbus.service.d/journal.conf|CREATE|LogRateLimitIntervalSec=0"
   # The limits table: the unit and unit-limits.json agree (D-297).
-  # D-305's install gate: nothing named scada-io* among the programs and
-  # units before slice 107-e2 (the systems review of PR 473).
-  "io-program|${SCADA_INSTALL_BINDIR}/scada-io|CREATE|#!/bin/sh"
-  "io-safe-program|${SCADA_INSTALL_BINDIR}/scada-io-safe|CREATE|#!/bin/sh"
+  # scada-io, its stop step and its unit (#107 107-e2, D-414; D-305's
+  # install gate, D-354, D-359, D-312, D-349): each one missing or wrong.
+  "io-program-missing|${SCADA_INSTALL_BINDIR}/scada-io|REMOVE|1"
+  "io-safe-missing|${SCADA_INSTALL_LIBEXECDIR}/scada-io-safe|REMOVE|1"
+  "io-safe-in-bindir|${SCADA_INSTALL_BINDIR}/scada-io-safe|CREATE|#!/bin/sh"
   "io-other-program|${SCADA_INSTALL_BINDIR}/scada-io-sim|CREATE|#!/bin/sh"
-  "io-libexec-program|${SCADA_INSTALL_LIBEXECDIR}/scada-io-safe|CREATE|#!/bin/sh"
-  "io-unit|${unitdir}/scada-io.service|CREATE|[Service]"
-  "io-dropin|${unitdir}/scada-io.service.d/override.conf|CREATE|[Service]"
+  "io-unit-missing|${unitdir}/scada-io.service|REMOVE|1"
+  "io-no-nofile|${unitdir}/scada-io.service|DELETE|^LimitNOFILE="
+  "io-nofile-below-floor|${unitdir}/scada-io.service|DELETE|^LimitNOFILE=|APPEND|LimitNOFILE=1024"
+  "io-no-memlock|${unitdir}/scada-io.service|DELETE|^LimitMEMLOCK="
+  "io-no-rtprio|${unitdir}/scada-io.service|DELETE|^LimitRTPRIO="
+  "io-no-execstoppost|${unitdir}/scada-io.service.d/stop.conf|DELETE|^ExecStopPost="
+  "io-stop-timeout-short|${unitdir}/scada-io.service.d/stop.conf|DELETE|^TimeoutStopSec=|APPEND|TimeoutStopSec=15s"
+  "io-killmode-control-group|${unitdir}/scada-io.service.d/stop.conf|DELETE|^KillMode=|APPEND|KillMode=control-group"
+  "io-no-runtime-preserve|${unitdir}/scada-io.service.d/runtime.conf|DELETE|^RuntimeDirectoryPreserve="
+  "io-runtime-mode-0755|${unitdir}/scada-io.service.d/runtime.conf|DELETE|^RuntimeDirectoryMode=|APPEND|RuntimeDirectoryMode=0755"
+  "io-default-arenas|${unitdir}/scada-io.service.d/environment.conf|DELETE|^Environment=MALLOC_ARENA_MAX=1$"
+  "io-other-dropin|${unitdir}/scada-io.service.d/override.conf|CREATE|[Service]"
+  "io-log-rate-default|${unitdir}/scada-io.service|DELETE|^LogRateLimitBurst=|APPEND|LogRateLimitBurst=10000"
+  "io-scheduler-in-unit|${unitdir}/scada-io.service|APPEND|CPUSchedulingPolicy=fifo"
+  "io-scheduler-in-dropin|${unitdir}/scada-io.service.d/stop.conf|APPEND|CPUSchedulingPriority=50"
+  "io-sysctl-missing|usr/share/scada/sysctl.d/50-scada-io.conf|REMOVE|1"
   # No installed unit or drop-in names the simulator state (D-309).
   "sim-state-in-unit|${unitdir}/scada-tagd.service|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
   "sim-state-in-dropin|${unitdir}/scada-tagd.service.d/sim.conf|CREATE|[Service]<newline>Environment=SCADA_IO_SIM_STATE=/tmp/state"
@@ -132,6 +156,7 @@ foreach(case IN LISTS rejected_cases)
       "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
       "-DUNITS=${units}"
       "-DONESHOT_UNITS=${oneshot_units}"
+      ${io_unit_values}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_layout_rejects.cmake")
   set_tests_properties(install-layout-rejects-${name} PROPERTIES
     FIXTURES_REQUIRED staged-tree
@@ -159,8 +184,33 @@ add_test(NAME install-serial-group
     "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
     "-DUNITS=${units}"
     "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/serial_group_test.cmake")
 set_tests_properties(install-serial-group PROPERTIES
+  FIXTURES_REQUIRED staged-tree
+  LABELS integration
+  TIMEOUT 300
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+
+# scada-io's kernel setting (D-357, D-414): shipped for the integrator by
+# default, applied at boot with SCADA_INSTALL_SYSCTL on; each place checked
+# with the option each way, on copies of the staged tree.
+add_test(NAME install-sysctl-switch
+  COMMAND "${CMAKE_COMMAND}"
+    -DSTAGE=${stage}
+    -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/sysctl-switch
+    -DBINDIR=${SCADA_INSTALL_BINDIR}
+    -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+    -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+    -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
+    "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/sysctl_switch_test.cmake")
+set_tests_properties(install-sysctl-switch PROPERTIES
   FIXTURES_REQUIRED staged-tree
   LABELS integration
   TIMEOUT 300
@@ -183,6 +233,7 @@ add_test(NAME install-unit-limits
     "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
     "-DUNITS=${units}"
     "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/unit_limits_test.cmake")
 set_tests_properties(install-unit-limits PROPERTIES
   FIXTURES_REQUIRED staged-tree
