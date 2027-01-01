@@ -1,0 +1,22 @@
+# Generated from deploy/systemd/scada-io.service.d/stop.conf.in, so that
+# ExecStopPost names the stop step where this tree installs it; the data
+# paths are reference 4.4's. Installed with scada-io (#107 107-e2; D-354,
+# D-359, D-414).
+# At a stop scada-io writes the safe values its rows hold, joins its helpers
+# and drains its journal: at most about 18.1 s (D-359 as amended by D-399).
+# 20 s is that bound and the margin D-359 asks for.
+# KillMode=mixed sends SIGTERM to the main process only, and at the timeout
+# SIGKILL to every process left in the unit; scada-io starts no child
+# (D-354, scada-io-no-child).
+# scada-io-safe runs as ExecStopPost= after every stop of scada-io: an
+# orderly stop, a crash or kill (SIGKILL included), and a failed start, as
+# the same user (D-354; driver interface contract 13.4). systemd gives it a
+# fresh TimeoutStopSec window (20 s) once the main process has ended; it
+# bounds itself at 5 s (docs/install.md, "The local I/O process").
+# --runtime-dir is scada-io's own default, the directory RuntimeDirectory=
+# below names: scada-io's command line comes from the common template, so
+# both name it literally, and the layout check holds them to it.
+[Service]
+TimeoutStopSec=20s
+KillMode=mixed
+ExecStopPost=@SCADA_IO_SAFE_EXECUTABLE@ --store /var/lib/scada/conf --runtime-dir /run/scada-io

@@ -4,8 +4,9 @@ The stop step of `scada-io` (driver interface contract 13.4; D-274,
 D-354): the service manager runs it after every stop of `scada-io`, as the
 same user. It writes the `on_shutdown` value of each local output of the
 configuration `scada-io` last served, then releases the lines, within 5 s.
-It is a thin executable over `libscada-io` and `libscada-driver`, and is not
-installed until slice 107-e2 (D-305).
+It is a thin executable over `libscada-io` and `libscada-driver`, installed
+as `/usr/lib/scada/scada-io-safe` with `scada-io` and its unit, whose
+`ExecStopPost=` it is (D-305, D-414; `docs/install.md`).
 
 ```
 scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io

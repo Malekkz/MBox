@@ -1,6 +1,9 @@
 # Checks the staged tree at STAGE against the directory layout of reference
 # 4.4. BINDIR, UNITDIR, SYSUSERSDIR and TMPFILESDIR are relative to STAGE;
 # SERIAL_GROUP is the build's SCADA_SERIAL_GROUP (empty: none);
+# IO_MEMLOCK, NOFILE_FLOOR, IO_LOG_INTERVAL and IO_LOG_BURST are the values
+# of cmake/ScadaUnitLimits.cmake for scada-io's unit; SYSCTL is the build's
+# SCADA_INSTALL_SYSCTL and SYSCTLDIR its SCADA_INSTALL_SYSCTLDIR (D-414);
 # UNITS is the list of service units, ONESHOT_UNITS that of the boot
 # oneshots; LIBEXECDIR and PRESETDIR are relative to STAGE too.
 
@@ -313,11 +316,12 @@ if(NOT limits_json STREQUAL "")
     endif()
     read_unit("${service}.service" s)
     foreach(key IN LISTS s_keys)
-      if(key MATCHES "^Limit" AND NOT key MATCHES "^Limit(RTPRIO|MEMLOCK)$")
+      if(key MATCHES "^Limit" AND NOT key MATCHES "^Limit(RTPRIO|MEMLOCK|NOFILE)$")
         message(SEND_ERROR "${service}.service sets ${key}=, which the limits table does not hold")
       endif()
     endforeach()
-    foreach(pair IN ITEMS "rtprio|LimitRTPRIO" "memlock_bytes|LimitMEMLOCK")
+    foreach(pair IN ITEMS "rtprio|LimitRTPRIO" "memlock_bytes|LimitMEMLOCK"
+                          "nofile|LimitNOFILE")
       string(REPLACE "|" ";" pair "${pair}")
       list(GET pair 0 json_key)
       list(GET pair 1 unit_key)
@@ -344,11 +348,30 @@ if(NOT limits_json STREQUAL "")
       message(SEND_ERROR "${limits_file}: ${service} has unknown keys: ${entry_keys}")
     endif()
   endforeach()
+  # scada-io's entry (#107 107-e2, D-414): the top of realtime.io_priority,
+  # the memory-lock limit of D-312, and at least the descriptor floor.
+  if("scada-io" IN_LIST listed)
+    foreach(pair IN ITEMS "rtprio|98" "memlock_bytes|${IO_MEMLOCK}")
+      string(REPLACE "|" ";" pair "${pair}")
+      list(GET pair 0 json_key)
+      list(GET pair 1 expected)
+      string(JSON value ERROR_VARIABLE absent
+        GET "${limits_json}" units scada-io "${json_key}")
+      if(absent OR NOT value STREQUAL expected)
+        message(SEND_ERROR "${limits_file}: scada-io ${json_key} is not ${expected} (D-414): ${value}")
+      endif()
+    endforeach()
+    string(JSON nofile ERROR_VARIABLE absent GET "${limits_json}" units scada-io nofile)
+    if(absent OR NOT nofile MATCHES "^[1-9][0-9]*$" OR nofile LESS NOFILE_FLOOR)
+      message(SEND_ERROR "${limits_file}: scada-io nofile is below ${NOFILE_FLOOR} or missing (D-414): ${nofile}")
+    endif()
+  endif()
 endif()
 
 # journald's rate limit (D-314): every driver unit (`scada-drv-*`) pins it
-# to the default its record budget was sized for, and no other unit sets
-# it; nor does an installed drop-in, which could lower or disable the pin.
+# to the default its record budget was sized for, scada-io's unit to its
+# largest reopen burst (D-399, D-414), and no other unit sets it; nor does
+# an installed drop-in, which could lower or disable the pin.
 # That at least one driver unit is staged is checked below, with the
 # drivers' drop-in.
 set(driver_units ${UNITS})
@@ -369,10 +392,13 @@ foreach(unit IN LISTS UNITS)
   if(unit IN_LIST driver_units)
     expect_setting("${unit}" j LogRateLimitIntervalSec 30s)
     expect_setting("${unit}" j LogRateLimitBurst 10000)
+  elseif(unit STREQUAL "scada-io.service")
+    expect_setting("${unit}" j LogRateLimitIntervalSec "${IO_LOG_INTERVAL}")
+    expect_setting("${unit}" j LogRateLimitBurst "${IO_LOG_BURST}")
   else()
     foreach(key IN ITEMS LogRateLimitIntervalSec LogRateLimitBurst)
       if(key IN_LIST j_keys)
-        message(SEND_ERROR "${unit} sets ${key}=, which only a driver unit pins (D-314)")
+        message(SEND_ERROR "${unit} sets ${key}=, which only a driver unit and scada-io's pin (D-314, D-414)")
       endif()
     endforeach()
   endif()
@@ -415,19 +441,92 @@ foreach(user IN ITEMS scada-tagd scada-control scada-cmd scada-alarm
   endif()
 endforeach()
 
-# scada-io is not installed before its unit and install slice (#107, slice
-# 107-e2; D-305's install gate): libscada-io is in the build, its programs
-# and unit are not, so no process can run an output line yet. Nothing named
-# `scada-io*` in the program and unit directories, files or directories,
-# which covers `scada-io`, `scada-io-safe`, `scada-io.service` and a
-# `scada-io.service.d/` drop-in directory.
-foreach(dir IN ITEMS "${BINDIR}" "${LIBEXECDIR}" "${UNITDIR}")
-  file(GLOB found LIST_DIRECTORIES true RELATIVE "${STAGE}"
-    "${STAGE}/${dir}/scada-io*")
-  foreach(path IN LISTS found)
-    message(SEND_ERROR "${path} is installed before slice 107-e2 (D-305)")
-  endforeach()
+# scada-io, its stop step and its unit are installed together (#107 107-e2,
+# D-414; D-305's install gate): the program among the programs, the stop
+# step among those only a unit runs, and nowhere else.
+expect_file("${BINDIR}/scada-io")
+expect_file("${LIBEXECDIR}/scada-io-safe")
+expect_file("${UNITDIR}/scada-io.service")
+foreach(path IN ITEMS "${BINDIR}/scada-io-safe" "${LIBEXECDIR}/scada-io")
+  if(EXISTS "${STAGE}/${path}")
+    message(SEND_ERROR "${path} is installed; scada-io belongs in ${BINDIR} and its stop step in ${LIBEXECDIR} only (D-414)")
+  endif()
 endforeach()
+if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service")
+  read_unit("scada-io.service" io)
+  expect_setting("scada-io.service" io ExecStart
+    "/${BINDIR}/scada-io --store /var/lib/scada/conf")
+  # Each real-time thread raises itself; no unit sets the scheduler
+  # (D-349). Checked for every unit and drop-in below.
+endif()
+# Exactly the three drop-ins, so that no other one changes the stop, its
+# step or the runtime directory unseen; each holds exactly these settings.
+file(GLOB io_dropins RELATIVE "${STAGE}/${UNITDIR}/scada-io.service.d"
+  "${STAGE}/${UNITDIR}/scada-io.service.d/*")
+list(SORT io_dropins)
+if(NOT io_dropins STREQUAL "environment.conf;runtime.conf;stop.conf")
+  message(SEND_ERROR "scada-io.service.d holds ${io_dropins}, not environment.conf, runtime.conf and stop.conf (D-414)")
+endif()
+foreach(pair IN ITEMS
+    "stop.conf|[Service];TimeoutStopSec=20s;KillMode=mixed;ExecStopPost=/${LIBEXECDIR}/scada-io-safe --store /var/lib/scada/conf --runtime-dir /run/scada-io"
+    "runtime.conf|[Service];RuntimeDirectory=scada-io;RuntimeDirectoryMode=0750;RuntimeDirectoryPreserve=restart"
+    "environment.conf|[Service];Environment=MALLOC_ARENA_MAX=1")
+  string(FIND "${pair}" "|" bar)
+  string(SUBSTRING "${pair}" 0 ${bar} dropin)
+  math(EXPR rest "${bar} + 1")
+  string(SUBSTRING "${pair}" ${rest} -1 expected)
+  set(path "${STAGE}/${UNITDIR}/scada-io.service.d/${dropin}")
+  if(EXISTS "${path}")
+    file(STRINGS "${path}" settings REGEX "^[^#]")
+    if(NOT settings STREQUAL expected)
+      message(SEND_ERROR "scada-io.service.d/${dropin} is not ${expected} (D-414): ${settings}")
+    endif()
+  endif()
+endforeach()
+# D-359's condition, stated on its own: the stop's bound is at least 20 s.
+if(EXISTS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf")
+  file(STRINGS "${STAGE}/${UNITDIR}/scada-io.service.d/stop.conf"
+    stop_timeouts REGEX "^TimeoutStopSec=")
+  foreach(line IN LISTS stop_timeouts)
+    if(NOT line MATCHES "^TimeoutStopSec=([0-9]+)s$" OR CMAKE_MATCH_1 LESS 20)
+      message(SEND_ERROR "scada-io's ${line} is under the 20 s of D-359")
+    endif()
+  endforeach()
+endif()
+
+# No unit or drop-in sets the scheduler (D-349): each real-time thread
+# raises itself to SCHED_FIFO and the others run under the normal one.
+file(GLOB_RECURSE scheduled RELATIVE "${STAGE}" "${STAGE}/${UNITDIR}/*")
+foreach(path IN LISTS scheduled)
+  file(STRINGS "${STAGE}/${path}" scheduler_lines
+    REGEX "^[ \t]*CPUScheduling(Policy|Priority|ResetOnFork)[ \t]*=")
+  if(scheduler_lines)
+    message(SEND_ERROR "${path} sets the scheduler (D-349): ${scheduler_lines}")
+  endif()
+endforeach()
+
+# scada-io's kernel setting (D-357, D-414): installed where systemd applies
+# it at boot exactly when the build asks for it (SCADA_INSTALL_SYSCTL, the
+# owner's choice), otherwise beside the other files for the integrator.
+set(sysctl_applied "${SYSCTLDIR}/50-scada-io.conf")
+set(sysctl_shipped "usr/share/scada/sysctl.d/50-scada-io.conf")
+if(SYSCTL)
+  set(sysctl_expected "${sysctl_applied}")
+  set(sysctl_absent "${sysctl_shipped}")
+else()
+  set(sysctl_expected "${sysctl_shipped}")
+  set(sysctl_absent "${sysctl_applied}")
+endif()
+expect_file("${sysctl_expected}")
+if(EXISTS "${STAGE}/${sysctl_absent}")
+  message(SEND_ERROR "${sysctl_absent} is installed with SCADA_INSTALL_SYSCTL=${SYSCTL} (D-414)")
+endif()
+if(EXISTS "${STAGE}/${sysctl_expected}")
+  file(STRINGS "${STAGE}/${sysctl_expected}" sysctl_settings REGEX "^[^#]")
+  if(NOT sysctl_settings STREQUAL "vm.compact_unevictable_allowed = 0")
+    message(SEND_ERROR "${sysctl_expected} is not vm.compact_unevictable_allowed = 0 (D-357): ${sysctl_settings}")
+  endif()
+endif()
 
 # The simulator state is test infrastructure (driver interface contract 14,
 # D-307, D-309): nothing installed names SCADA_IO_SIM_STATE, so no installed

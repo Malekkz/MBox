@@ -44,6 +44,13 @@ set(SCADA_GROUP "scada")
 
 # The per-service resource limits and unit-limits.json (D-297).
 include("${CMAKE_CURRENT_LIST_DIR}/ScadaUnitLimits.cmake")
+# The real entries, before any unit is rendered (D-414). Included once per
+# configure; a second include would refuse a second entry.
+get_property(_scada_unit_limits_made GLOBAL PROPERTY SCADA_UNIT_LIMITS_TABLE_MADE)
+if(NOT _scada_unit_limits_made)
+  set_property(GLOBAL PROPERTY SCADA_UNIT_LIMITS_TABLE_MADE TRUE)
+  scada_unit_limits_table()
+endif()
 set(SCADA_INSTALL_UNIT_LIMITS "usr/share/scada/unit-limits.json")
 
 set(SCADA_SERVICE_UNIT_TEMPLATE
