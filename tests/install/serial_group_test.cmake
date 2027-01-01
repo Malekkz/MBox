@@ -47,6 +47,9 @@ function(check_tree label group_given expect_pass)
       "-DTMPFILESDIR=${TMPFILESDIR}" "-DPRESETDIR=${PRESETDIR}"
       "-DSERIAL_GROUP=${group_given}"
       "-DUNITS=${UNITS}" "-DONESHOT_UNITS=${ONESHOT_UNITS}"
+      "-DIO_MEMLOCK=${IO_MEMLOCK}" "-DNOFILE_FLOOR=${NOFILE_FLOOR}"
+      "-DIO_LOG_INTERVAL=${IO_LOG_INTERVAL}" "-DIO_LOG_BURST=${IO_LOG_BURST}"
+      "-DSYSCTL=${SYSCTL}" "-DSYSCTLDIR=${SYSCTLDIR}"
       -P "${CMAKE_CURRENT_LIST_DIR}/check_layout.cmake"
     RESULT_VARIABLE result
     OUTPUT_VARIABLE output

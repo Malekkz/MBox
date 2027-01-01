@@ -226,8 +226,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   - `filter` and `clamp` are compiled and not applied yet (107-h3).
 
 Not in this library: the `scada-io` and `scada-io-safe` programs
-(`services/`), which are thin mains over it, and their unit. Neither is installed before slice 107-e2 (D-305, the install gate);
-the install layout check asserts that.
+(`services/`), which are thin mains over it, and their unit. They are
+installed together (D-305, D-414), and the install layout check asserts
+that.
 
 After a shutdown, a line whose output was released holds no promised level
 (O-20, B.4).

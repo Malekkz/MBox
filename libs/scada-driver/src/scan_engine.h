@@ -202,6 +202,12 @@ struct ScanCounts {
     // Of them, the scan thread's own: a helper's calls may sleep on a bus,
     // and are neither 13.1's window nor `io-slow-calls` (D-410).
     std::uint64_t scan_slow_calls = 0;
+    // Of those, the ones made while the rule was not armed for the channel,
+    // decided by the scan thread at each call: `io-slow-calls`' count. An
+    // armed channel's are the window's, and its move `io-channel-moved`'s
+    // (D-410; #685: the main thread no longer combines two counts read at
+    // different times).
+    std::uint64_t scan_slow_unarmed = 0;
     // Samples naming no input point (out of range, or an output's point),
     // and samples beyond the buffer, which the sink dropped.
     std::uint64_t stray_samples = 0;
@@ -307,7 +313,8 @@ public:
     // One scan of every channel, on the scan thread. A stop or generation
     // limit requested since the last cycle is applied first. Then per
     // channel (13.5, D-272): the orders taken and checked; each order to
-    // be written ends control lost of its output (`order_accepted`); every
+    // be written ends control lost of its output, and an AUTO one its
+    // grace (`order_accepted`; D-380); every
     // fail-safe row is evaluated and its write sent if due
     // (set_safe_state); the orders written (write_outputs, D-265), a line
     // with a fail-safe write in this cycle left out; then read_inputs, each
@@ -516,6 +523,7 @@ private:
         std::atomic<bool> movable{false};
         std::atomic<bool> move_refused{false};
         std::atomic<std::uint64_t> scan_slow_calls{0};
+        std::atomic<std::uint64_t> scan_slow_unarmed{0};
         // The slowest of the scan thread's slow calls since the main thread
         // last took it (`io-slow-calls`' MAX_US; D-410).
         std::atomic<std::int64_t> slow_max_ns{0};

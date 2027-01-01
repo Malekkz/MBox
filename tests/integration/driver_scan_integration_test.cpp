@@ -4846,6 +4846,14 @@ protected:
         }
         return reads_now("d1.button");  // a whole scan later
     }
+    // The test's own observer reads `control` down, or up.
+    bool control_reads_down(bool down) {
+        return eventually(
+            handle("other_cmd.req_auto"), [down](const scada_value& value) {
+                return ((value.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0) ==
+                       down;
+            });
+    }
     void control_dies() {
         if (!control_.has_value()) {
             FAIL() << "no control to kill";
@@ -4853,6 +4861,17 @@ protected:
         ASSERT_TRUE(control_->send_signal(SIGKILL));
         ASSERT_TRUE(control_->wait_for_ending(WAIT_LIMIT).has_value());
         control_.reset();
+    }
+    // One life of a crash loop: control starts, one AUTO request is written,
+    // control dies, and the output goes safe.
+    void control_lives_once() {
+        control_starts();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 0, SCADA_SOURCE_AUTO),
+                            SCADA_RESULT_OK, 0));
+        control_dies();
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
     }
     // SIM_OUTPUT with the local default of `on_control_loss` (8.13.1), which
     // scada-conf writes out and the test's expansion does not, and `more`.
@@ -5065,10 +5084,7 @@ TEST_F(IoControlLost, AManualOutputIsLeftAlone) {
     ASSERT_TRUE(reads_now("d1.button"));
     control_dies();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(
-        eventually(handle("other_cmd.req_auto"), [](const scada_value& value) {
-            return (value.quality_flags & SCADA_FLAG_OWNER_DOWN) != 0;
-        }));
+    ASSERT_TRUE(control_reads_down(true));
     ASSERT_TRUE(reads_now("d1.button"));
     EXPECT_TRUE(taken_after_first().empty());
     EXPECT_TRUE(reads("other_cmd.failsafe", NONE));
@@ -5096,6 +5112,99 @@ TEST_F(IoControlLost, AControlNeverUpIsLostOnceTheGraceHasPassed) {
     ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
     EXPECT_GE(std::chrono::steady_clock::now() - started, GRACE);
     EXPECT_EQ(taken().size(), before + 1);
+    EXPECT_TRUE(stops());
+}
+
+// D-380 (#612): scada-io never reads this control up, as when it starts and
+// dies between two looks for its region; one AUTO request of it was written.
+// The output goes safe once the request's hold has passed: the grace is
+// 600 s here, far past every wait, so nothing else can end it.
+TEST_F(IoControlLost, AnAutoRequestOfAControlNeverSeenUpEndsTheGrace) {
+    attach_grace = "600s";
+    start_outputs(lost_goes_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 0, SCADA_SOURCE_AUTO),
+                        SCADA_RESULT_OK, 0));
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// The same across a live reload (SCADA on PR 626; D-380, D-404): the reload
+// starts no new grace for an output whose AUTO request ended it. The hold,
+// `after` here, still counts from the request, and it is long enough for the
+// reload to be applied, and seen to have moved nothing, within it.
+TEST_F(IoControlLost, AReloadStartsNoNewGraceAfterAnAutoRequest) {
+    constexpr std::chrono::seconds HOLD{8};
+    constexpr std::string_view AT_ONCE = "after: 0s";
+    attach_grace = "600s";
+    std::string held = lost_goes_safe();
+    held.replace(held.find(AT_ONCE), AT_ONCE.size(), "after: 8s");
+    std::string reloaded = lost_goes_safe(", failsafe_retry: 6s");
+    reloaded.replace(reloaded.find(AT_ONCE), AT_ONCE.size(), "after: 8s");
+    start_outputs(held);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    const auto requested = std::chrono::steady_clock::now();
+    ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 0, SCADA_SOURCE_AUTO),
+                        SCADA_RESULT_OK, 0));
+    add_active(2, ID_B, reloaded);
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    ASSERT_TRUE(reads_now("d1.button"));  // a whole scan later
+    EXPECT_EQ(taken(), std::vector<std::string>{"write 0 scada-io"});
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_GE(std::chrono::steady_clock::now() - requested, HOLD);
+    EXPECT_EQ(taken(), (std::vector<std::string>{"write 0 scada-io",
+                                                 "safe 1 scada-io"}));
+    EXPECT_TRUE(stops());
+}
+
+// #612, test 2: a control that was up and died before scada-io started, and
+// never moved the output: the line is left alone for the whole grace.
+TEST_F(IoControlLost, AControlThatNeverWroteLeavesTheFullGrace) {
+    constexpr std::chrono::milliseconds GRACE{2000};
+    attach_grace = "2s";
+    start_outputs(lost_goes_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    // Up and then down by its heartbeat, so that the scada-io started below
+    // finds its region and never reads it up.
+    control_starts();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(control_reads_down(false));
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(control_reads_down(true));
+    ASSERT_TRUE(stops());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    const std::size_t before = taken().size();
+    const auto started = std::chrono::steady_clock::now();
+    launch_serving();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_GE(std::chrono::steady_clock::now() - started, GRACE);
+    EXPECT_EQ(taken().size(), before + 1);
+    EXPECT_TRUE(stops());
+}
+
+// #612, test 3: a crash loop with one AUTO request in each life. Whether or
+// not scada-io read a life up, each request is written once and followed by
+// one safe write: the state does not flap within a life.
+TEST_F(IoControlLost, ACrashLoopGivesOneSafeWriteForEachLife) {
+    attach_grace = "600s";
+    start_outputs(lost_goes_safe());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", AUTO));
+    std::vector<std::string> expected;
+    for (int life = 0; life < 3; ++life) {
+        control_lives_once();
+        ASSERT_FALSE(HasFatalFailure());
+        expected.emplace_back("write 0 scada-io");
+        expected.emplace_back("safe 1 scada-io");
+        EXPECT_EQ(taken(), expected);
+    }
     EXPECT_TRUE(stops());
 }
 
