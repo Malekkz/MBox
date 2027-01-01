@@ -598,8 +598,8 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // The held output's line high and never written; the safe output's line
-    // at `safe`.
+    // The held output's line never written (`levels` reads `unset` until a
+    // write); the safe output's line at `safe`, `unset` before any write.
     ::testing::AssertionResult lines_are(std::string_view safe) {
         for (const RingEntry& entry : ring()) {
             if (entry.key == LINE_HOLD) {
@@ -608,7 +608,7 @@ protected:
                        << entry.value << " by " << entry.writer;
             }
         }
-        if (level(LINE_HOLD) != "1" || level(LINE_SAFE) != safe) {
+        if (level(LINE_HOLD) != "unset" || level(LINE_SAFE) != safe) {
             return ::testing::AssertionFailure()
                    << "levels: " << sim({"levels", "c1"}).out;
         }
@@ -773,23 +773,20 @@ private:
         return command->front();
     }
 
-    // The simulator's state, c1 with lines 3 to 5; line 4 low and line 5
-    // high before the start; read and written by nobody.
+    // The simulator's state, c1 with lines 3 to 5, no output written yet.
+    // Made by root and kept root's: the state records its maker's uid and
+    // refuses a file another user owns (REASON owner, the pipeline's second
+    // run). nobody reads and writes it through its group, never through
+    // "others", which the state also refuses.
     ::testing::AssertionResult make_sim_state() {
         state_ = temp_dir() / "io-sim-state";
-        for (const std::vector<std::string>& words :
-             {std::vector<std::string>{"create", "c1=3,4,5"},
-              std::vector<std::string>{"set", "c1", std::string(LINE_SAFE),
-                                       "0"},
-              std::vector<std::string>{"set", "c1", std::string(LINE_HOLD),
-                                       "1"}}) {
-            const Ran ran = sim(words);
-            if (ran.status != 0) {
-                return ::testing::AssertionFailure()
-                       << "scada-io-sim " << words.front() << ": " << ran.err;
-            }
+        const Ran made = sim({"create", "c1=3,4,5"});
+        if (made.status != 0) {
+            return ::testing::AssertionFailure()
+                   << "scada-io-sim create: " << made.err;
         }
-        if (::chown(state_.c_str(), NOBODY, NOBODY_GROUP) != 0 ||
+        if (::chown(state_.c_str(), static_cast<uid_t>(-1), NOBODY_GROUP) !=
+                0 ||
             ::chmod(state_.c_str(), SHARED_FILE) != 0) {
             return ::testing::AssertionFailure() << state_;
         }
@@ -931,7 +928,7 @@ TEST_F(IoUnit, TheUnitStartsUnderItsLimits) {
     EXPECT_TRUE(until([this] { return property("StatusText") == "running"; }))
         << property("StatusText");
     EXPECT_TRUE(ring().empty()) << sim({"report", "c1"}).out;
-    EXPECT_TRUE(lines_are("0"));
+    EXPECT_TRUE(lines_are("unset"));
     EXPECT_TRUE(limited("Max locked memory", MEMLOCK_BYTES));
     EXPECT_TRUE(limited("Max open files", NOFILE_LIMIT));
     EXPECT_TRUE(limited("Max realtime priority", RTPRIO_LIMIT));
