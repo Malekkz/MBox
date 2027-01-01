@@ -3325,10 +3325,18 @@ public:
     }
 
     void fail(bool enabled) { on_.store(enabled); }
+    // The writer takes the result of the next write of the file as lost
+    // (D-402).
+    void lose_next() { lose_.store(true); }
+
+    bool result_lost(const std::string& owner) noexcept override {
+        return file_.starts_with(owner + ".") && lose_.exchange(false);
+    }
 
 private:
     const std::string file_;
     std::atomic<bool> on_{false};
+    std::atomic<bool> lose_{false};
 };
 
 // sys.proc.tagd.retain.<process>.failing and .write_failures (tag database
@@ -3469,6 +3477,32 @@ TEST_F(RetainHealth, AGenerationChangeKeepsTheState) {
     static_cast<void>(host().check(scada::monotonic_ns()));
     EXPECT_TRUE(reads("io", true, 1));
     EXPECT_TRUE(reads("web", false, 0));
+}
+
+// A write whose result the writer lost (it had no memory to record it) is
+// taken as failed, on the safe side: io reads failing and counted, and
+// clears once its file is written again. Every file waited for when a loss
+// is seen counts, so web writes only after it: web is not touched (the
+// systems reviewer on PR 653; D-402).
+TEST_F(RetainHealth, ALostResultIsFailingUntilAWriteSucceeds) {
+    storage().lose_next();
+    start_host(health_set(), &storage());
+    const Attached io_owner = attached("io");
+    const Attached web_owner = attached("web");
+    ASSERT_TRUE(io_owner != nullptr && web_owner != nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    EXPECT_TRUE(comes_to("io", true, 1));
+    write(*web_owner, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
+    look();
+    EXPECT_TRUE(comes_to("web", false, 0));
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_7);
+    EXPECT_TRUE(comes_to("io", false, 1));
+    EXPECT_TRUE(has_file("io"));
+}
+
+// The system's file calls never lose a result (D-402).
+TEST(RetainFileOpsTest, TheSystemsCallsNeverLoseAResult) {
+    EXPECT_FALSE(system_retain_file_ops().result_lost("io"));
 }
 
 // Without a retain directory nothing reaches a disk: every process reads

@@ -351,7 +351,11 @@ void RetainWriter::run(const std::stop_token& stop) {
         busy_ = false;
         in_flight_.clear();
         try {
-            done_.push_back(std::move(done));
+            if (!done.alive && !done.removal && ops_.result_lost(done.owner)) {
+                ++lost_;
+            } else {
+                done_.push_back(std::move(done));
+            }
         } catch (const std::exception&) {
             // The result is lost; the keeper treats every file it waits
             // for as failed and writes it again.
