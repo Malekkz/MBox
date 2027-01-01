@@ -281,6 +281,27 @@ TEST_F(KeptLinesTest, AFailedReleaseClosesOnceAndReopens) {
               1U);
 }
 
+// A first half answered REFUSED (#675): `next` asks what the unit cannot
+// serve, which is no defect, so no fallback is counted or logged; the state
+// is closed once, and the reopen meets the refusal and logs it there.
+TEST_F(KeptLinesTest, ARefusedReleaseCountsNoFallback) {
+    log();
+    hold();
+    correspond();
+    lines_.refused_release_of = "c1";
+    kept_->hand_over(next_);
+    std::uint64_t failures = 0;
+    kept_->reconfigure(next_, failures);
+    EXPECT_EQ(failures, 0U);
+    EXPECT_EQ(lines_.reconfigures, 0U);
+    EXPECT_TRUE(kept_->take_handed().empty());
+    ASSERT_EQ(kept_->reopens().size(), 1U);
+    kept_->close();
+    kept_.reset();
+    EXPECT_EQ(lines_.closes, 1U);
+    EXPECT_EQ(count_with(logged(), {"io-channel-handover-failed"}), 0U);
+}
+
 // A channel that nothing takes over after all is ended and closed by the
 // first half (D-404): each output not ended before writes its `on_shutdown`
 // once, journalled, and then its lines are released.

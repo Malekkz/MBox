@@ -283,7 +283,8 @@ TEST_F(StopStepTest, AChannelWithNothingToWriteIsNotOpened) {
     EXPECT_EQ(count_with(lines, "io-safe-not-carried-out"), 0U);
     EXPECT_EQ(count_with(lines,
                          "io-safe-done|WRITTEN=0|NOT_CARRIED_OUT=0|"
-                         "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=0"),
+                         "CHANNELS_NOT_SERVED=0|CHANNELS_REFUSED=0|"
+                         "CHANNELS_ABSENT=0"),
               1U);
 }
 
@@ -422,7 +423,55 @@ TEST_F(StopStepTest, AnAbsentChannelIsFinalAndNoFailure) {
                          "MESSAGE_ID=io-safe-channel|CHANNEL=c1|"
                          "STATE=absent"),
               1U);
-    EXPECT_EQ(count_with(lines, "CHANNELS_NOT_SERVED=0|CHANNELS_ABSENT=1"), 1U);
+    EXPECT_EQ(count_with(lines,
+                         "CHANNELS_NOT_SERVED=0|CHANNELS_REFUSED=0|"
+                         "CHANNELS_ABSENT=1"),
+              1U);
+}
+
+// A channel its configuration asks what the unit cannot serve (REFUSED,
+// #675): tried once, never again, and a failure at once, with a record for
+// each output it should have written.
+TEST_F(StopStepTest, ARefusedChannelFailsAfterOneTry) {
+    lines_high();
+    lines_hal_.refused = true;
+    const std::int64_t begun = clock_.monotonic_ns();
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(waits_, 0);
+    EXPECT_EQ(clock_.monotonic_ns(), begun);
+    EXPECT_EQ(lines_hal_.opens, 1U);
+    EXPECT_EQ(report.not_opened, 1U);
+    EXPECT_EQ(report.refused, 1U);
+    EXPECT_EQ(report.absent, 0U);
+    EXPECT_EQ(report.not_written, 1U);
+    EXPECT_TRUE(fails(report));
+    EXPECT_TRUE(lines_hal_.lines[LAMP_LINE].level);
+    const std::vector<std::string> lines = logged();
+    EXPECT_EQ(count_with(lines,
+                         "L3|channel not served by the stop step|"
+                         "MESSAGE_ID=io-safe-channel|CHANNEL=c1|"
+                         "STATE=refused"),
+              1U);
+    EXPECT_EQ(count_with(lines,
+                         "io-safe-write-failed|OUTPUT=lamp_cmd|"
+                         "RESULT=not_written"),
+              1U);
+    EXPECT_EQ(count_with(lines,
+                         "CHANNELS_NOT_SERVED=1|CHANNELS_REFUSED=1|"
+                         "CHANNELS_ABSENT=0"),
+              1U);
+}
+
+// FAILED stays a reason to try again (D-354): only REFUSED is final.
+TEST_F(StopStepTest, ABusyLineIsStillRetriedWithinTheBound) {
+    lines_high();
+    lines_hal_.failing_opens = 2;
+    const StopStepReport report = run(clock_);
+    EXPECT_EQ(waits_, 2);
+    EXPECT_EQ(lines_hal_.opens, 3U);
+    EXPECT_EQ(report.written, 1U);
+    EXPECT_EQ(report.refused, 0U);
+    EXPECT_FALSE(fails(report));
 }
 
 // A state set with a FAILED open is closed all the same, and nothing is

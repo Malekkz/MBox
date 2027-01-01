@@ -73,8 +73,8 @@ class GpioUnserved
 TEST_P(GpioUnserved, AnOutputOnAChipThatNeedsAHelperIsRefusedOnce) {
     const auto [bus, kind] = GetParam();
     Lamp fixture(AUTO, bus);
-    EXPECT_EQ(fixture.open(kind), HalStatus::FAILED);
-    EXPECT_EQ(fixture.open(OpenKind::REOPEN), HalStatus::FAILED);
+    EXPECT_EQ(fixture.open(kind), HalStatus::REFUSED);
+    EXPECT_EQ(fixture.open(OpenKind::REOPEN), HalStatus::REFUSED);
     EXPECT_EQ(fixture.state, nullptr);
     EXPECT_TRUE(fixture.kernel.attempts_made.empty());
     EXPECT_EQ(fixture.kernel.open_chips, 0);
@@ -89,13 +89,39 @@ INSTANTIATE_TEST_SUITE_P(
                                          Bus::OTHER, Bus::UNKNOWN),
                        ::testing::Values(OpenKind::START, OpenKind::REOPEN)));
 
+// A bus not known because a read of the system file system failed may be
+// read at a retry: FAILED, not REFUSED (#675).
+TEST(GpioUnservedOutputs, ABusThatCouldNotBeReadIsNotFinal) {
+    Lamp fixture(AUTO, Bus::UNKNOWN);
+    fixture.kernel.bus_unreadable = true;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(fixture.state, nullptr);
+    // Read at the retry: the chip needs a helper, which is final.
+    fixture.kernel.bus_unreadable = false;
+    EXPECT_EQ(fixture.open(), HalStatus::REFUSED);
+    // The records last: records_now() ends the logger the HAL writes to.
+    const std::vector<std::string> records = fixture.records_now();
+    EXPECT_EQ(count_with(records, "its bus could not be read"), 1U);
+    EXPECT_EQ(count_with(records, "REMEDY="), 1U);  // the REFUSED one only
+}
+
+// What is refused for good says how to fix it (#675).
+TEST(GpioUnservedOutputs, TheRefusalNamesItsRemedy) {
+    Lamp fixture(AUTO, Bus::I2C);
+    EXPECT_EQ(fixture.open(), HalStatus::REFUSED);
+    EXPECT_EQ(count_with(fixture.records_now(),
+                         "REMEDY=fix the configuration or the unit, then "
+                         "commit or restart scada-io"),
+              1U);
+}
+
 TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
     Lamp fixture(HELPER, Bus::PLATFORM);
     // The compile already leaves such a channel out (CF-671's rule): the
     // backend's own rule is tested without that.
     fixture.compiled.config.channels.at(0).not_run.clear();
     fixture.compiled.config.channels.at(0).enabled = true;
-    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(fixture.open(), HalStatus::REFUSED);
     EXPECT_TRUE(fixture.kernel.attempts_made.empty());
     EXPECT_EQ(count_with(fixture.records_now(),
                          "REASON=scan: helper: a helper thread serves no "
@@ -107,8 +133,9 @@ TEST(GpioUnservedOutputs, AnExplicitHelperIsRefusedOnThePlatformBusToo) {
 TEST(GpioUnservedOutputs, AnExplicitEveryCycleIsServed) {
     Lamp fixture(EVERY_CYCLE, Bus::I2C);
     EXPECT_EQ(fixture.open(), HalStatus::OK);
-    EXPECT_EQ(count_with(fixture.records_now(), "io-outputs-not-served"), 0U);
+    // Closed before the records are read: records_now() ends the logger.
     fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    EXPECT_EQ(count_with(fixture.records_now(), "io-outputs-not-served"), 0U);
 }
 
 // The rule asks what the channel serves, not what an open would request: the
@@ -119,7 +146,7 @@ TEST(GpioUnservedOutputs, AnOutputNotRequestedIsStillOneOfTheChannels) {
         .devices.at(0)
         .outputs.at(0)
         .fail_safe.at_start = driver::AtStart::NOT_REQUESTED;
-    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(fixture.open(), HalStatus::REFUSED);
     EXPECT_EQ(count_with(fixture.records_now(), NOT_ON_THIS_UNIT), 1U);
 }
 
@@ -132,10 +159,10 @@ TEST(GpioUnservedOutputs, ADisabledDevicesOutputIsNone) {
     ASSERT_EQ(fixture.open(), HalStatus::OK);
     EXPECT_TRUE(
         fixture.hal->placement(fixture.channel(), *fixture.state).helper);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
     const std::vector<std::string> records = fixture.records_now();
     EXPECT_EQ(count_with(records, "io-outputs-not-served"), 0U);
     EXPECT_EQ(count_with(records, "io-gpio-channel-not-opened"), 0U);
-    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // A channel served on an expander, `every_cycle`, and its next version, `auto`.
@@ -166,7 +193,7 @@ struct ToAuto {
 // why itself.
 TEST(GpioUnservedOutputs, AHandOverToThemIsRefusedBeforeAnyRelease) {
     ToAuto each;
-    EXPECT_EQ(each.release(), HalStatus::FAILED);
+    EXPECT_EQ(each.release(), HalStatus::REFUSED);
     EXPECT_TRUE(each.fixture.kernel.events.empty());
     each.fixture.hal->close_channel(each.fixture.channel(),
                                     *each.fixture.state);
@@ -216,13 +243,13 @@ TEST(GpioUnservedOutputs, TheOpenersRetriesRecordEachReasonOnce) {
 // record.
 TEST(GpioUnservedOutputs, TheFallbackOfARefusedHandOverAddsNoRecord) {
     ToAuto each;
-    EXPECT_EQ(each.release(), HalStatus::FAILED);
+    EXPECT_EQ(each.release(), HalStatus::REFUSED);
     each.fixture.hal->close_channel(each.fixture.channel(),
                                     *each.fixture.state);
     each.fixture.state.reset();
     EXPECT_EQ(each.fixture.hal->open_channel(each.channel(), OpenKind::REOPEN,
                                              each.fixture.state),
-              HalStatus::FAILED);
+              HalStatus::REFUSED);
     EXPECT_EQ(count_with(each.fixture.records_now(), "io-outputs-not-served"),
               1U);
 }

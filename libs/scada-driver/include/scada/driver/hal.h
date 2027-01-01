@@ -32,7 +32,7 @@ enum class HalStatus : std::uint8_t {
              // the main thread at the channel's maximum back-off, outside
              // the cycle, so a device plugged back in is found again; logged
              // once per change between ABSENT and present, not per retry
-    GONE     // the channel's open state no longer exists: its device went
+    GONE,    // the channel's open state no longer exists: its device went
              // away after the open (ENODEV on a line request whose chip was
              // unplugged); from read_inputs, write_outputs or
              // set_safe_state, never from open_channel (13.5). The
@@ -42,7 +42,29 @@ enum class HalStatus : std::uint8_t {
              // the writes of the line requests that went before the
              // failing one, NOT_WRITTEN for the rest. One that answers
              // FAILED sets each too (D-411).
+    REFUSED  // the configuration asks of this unit what its backend cannot
+             // serve (a helper thread for outputs, a kernel without the GPIO
+             // character device, ...), so no retry can help until the
+             // configuration or the unit changes (13.5; #675). From
+             // open_channel and release_lines only; no line was requested
+             // or released. The run-time open retries it at the maximum
+             // back-off, as ABSENT; the stop step never retries it. A cycle
+             // call that answers it is taken as FAILED (cycle_status).
 };
+// The values are those of sys.dev.<device>.last_status (11.1): appended only.
+static_assert(static_cast<int>(HalStatus::OK) == 1);
+static_assert(static_cast<int>(HalStatus::FAILED) == 2);
+static_assert(static_cast<int>(HalStatus::ABSENT) == 3);
+static_assert(static_cast<int>(HalStatus::GONE) == 4);
+static_assert(static_cast<int>(HalStatus::REFUSED) ==
+              static_cast<int>(HalStatus::GONE) + 1);  // 5
+
+// The status the framework takes from a cycle call (read_inputs,
+// write_outputs, set_safe_state): REFUSED is an answer of the open only
+// (13.5), so a backend that gives it from a cycle call is taken as FAILED.
+[[nodiscard]] constexpr HalStatus cycle_status(HalStatus status) noexcept {
+    return status == HalStatus::REFUSED ? HalStatus::FAILED : status;
+}
 
 // One write of an output line: the raw value, after the conversion of 8.4.
 struct HalWrite {

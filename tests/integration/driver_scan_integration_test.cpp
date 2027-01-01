@@ -1883,6 +1883,14 @@ protected:
         return tool->out();
     }
     [[nodiscard]] bool step_wrote() { return has(writes(), "scada-io-safe"); }
+    // The simulator's opens of c1 answer REFUSED (#675).
+    [[nodiscard]] bool sim_open_refused() {
+        std::optional<ChildProcess> tool = ChildProcess::start(
+            command_words("SCADA_IO_SIM_COMMAND",
+                          {"--state", sim_state(), "open", "c1", "refused"}));
+        return tool.has_value() &&
+               tool->wait_for_exit(std::chrono::seconds(10)) == 0;
+    }
 };
 
 // The configuration is recorded, with the generation, and follows a change;
@@ -5776,6 +5784,41 @@ TEST_F(IoStopStep, AChangedOnShutdownThenACrashAppliesTheNewValue) {
     EXPECT_TRUE(has(writes(), "safe 4 1 applied scada-io-safe")) << writes();
 }
 
+// A channel its configuration asks what the unit cannot serve (REFUSED,
+// #675): the step tries it once and fails at once, with the output's record,
+// instead of trying it again for its whole 5 s bound (D-411's cost).
+TEST_F(IoStopStep, ARefusedChannelEndsTheStepAtOnce) {
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd({ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.other"},
+                            .typed_tags = {{"other_cmd.failsafe", "int64"}}}});
+    add_active(1, ID_A, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    kill_driver();
+    ASSERT_TRUE(sim_open_refused());
+    const auto begun = std::chrono::steady_clock::now();
+    const Step step = stop_step();
+    const auto took = std::chrono::steady_clock::now() - begun;
+    EXPECT_EQ(step.status, EXIT_ERROR) << step.err;
+    EXPECT_TRUE(has_record(
+        step.err, {R"(MESSAGE_ID="io-safe-channel")", R"(STATE="refused")"}))
+        << step.err;
+    EXPECT_TRUE(has_record(step.err, {R"(MESSAGE_ID="io-safe-write-failed")",
+                                      R"(OUTPUT="other_cmd")"}))
+        << step.err;
+    EXPECT_TRUE(has_record(
+        step.err, {R"(MESSAGE_ID="io-safe-done")", R"(CHANNELS_REFUSED="1")"}))
+        << step.err;
+    EXPECT_FALSE(step_wrote());
+    // Well under the bound the tries of a FAILED open would take.
+    EXPECT_LT(took, std::chrono::seconds(4));
+}
+
 // D-404's order, D-354's condition at a generation change: the output's
 // line is handed over to version 2, whose safe value differs; then a crash.
 // The running record names version 2 before the hand-over, so the step
@@ -8430,7 +8473,8 @@ TEST_F(IoGpioBoard, AnOutputOnAnAutoChipOffThePlatformBusIsRefusedOnce) {
     ASSERT_TRUE(start_io(true));
     ASSERT_TRUE(logs_record(
         driver(), {NOT_SERVED, R"(CHANNEL="c1")", R"(OUTPUT="other_cmd")"}));
-    // Past two retries: each comes at most 2 s after the one before.
+    // Past two retries: REFUSED (#675, D-416) is retried at the maximum
+    // back-off, 2 s here, as ABSENT.
     const std::int64_t refused = scada::monotonic_ns();
     constexpr std::chrono::seconds RETRIES{5};
     while (scada::monotonic_ns() - refused <
@@ -8439,6 +8483,8 @@ TEST_F(IoGpioBoard, AnOutputOnAnAutoChipOffThePlatformBusIsRefusedOnce) {
     }
     EXPECT_TRUE(stops());
     EXPECT_EQ(records_with(driver().err(), NOT_SERVED), 1U) << driver().err();
+    EXPECT_EQ(records_with(driver().err(), R"(STATE="refused")"), 1U)
+        << driver().err();
     EXPECT_FALSE(has_record(driver().err(), {R"(STATE="open")"}))
         << driver().err();
 }

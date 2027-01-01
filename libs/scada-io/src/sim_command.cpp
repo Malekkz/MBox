@@ -146,7 +146,7 @@ Command parse_line_command(const Words& words, std::string_view verb) {
         .mode = last == "apply" ? WriteMode::APPLY : WriteMode::REFUSE};
 }
 
-// `open C ok|failed|absent` and `calls C ok|failed`.
+// `open C ok|failed|absent|refused` and `calls C ok|failed`.
 Command parse_channel_mode(const Words& words, std::string_view verb) {
     if (words.count != 3) {
         return with_words(words, 3, verb);
@@ -167,7 +167,10 @@ Command parse_channel_mode(const Words& words, std::string_view verb) {
     if (how == "absent") {
         return SetOpen{.channel = named(words, 1), .fault = OpenFault::ABSENT};
     }
-    return error("open takes ok, failed or absent");
+    if (how == "refused") {
+        return SetOpen{.channel = named(words, 1), .fault = OpenFault::REFUSED};
+    }
+    return error("open takes ok, failed, absent or refused");
 }
 
 // `delay C read|write|safe MS`.

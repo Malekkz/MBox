@@ -618,6 +618,8 @@ TEST_F(IoSimHal, TheOpenAnswersAsTheToolSetIt) {
     EXPECT_EQ(open(), HalStatus::ABSENT);
     tool().set_open_fault(0, sim::OpenFault::FAILED);
     EXPECT_EQ(open(), HalStatus::FAILED);
+    tool().set_open_fault(0, sim::OpenFault::REFUSED);  // #675
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     tool().set_open_fault(0, sim::OpenFault::NONE);
     EXPECT_EQ(open(), HalStatus::OK);
 }
@@ -628,7 +630,7 @@ TEST_F(IoSimHal, AnOpenWithoutItsChannelOrLinesFails) {
         {.name = "c1", .lines = {"level", "1", "2"}},  // no line 3
     };
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
-    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     EXPECT_EQ(state(), nullptr);
 }
 
@@ -642,7 +644,7 @@ TEST_F(IoSimHal, ARefusedOpenIsRecordedWithItsMessageId) {
         {.name = "other", .lines = {"0"}},
     };
     ASSERT_TRUE(SimState::create(state_path(), channels, RING).ok());
-    EXPECT_EQ(open(), HalStatus::FAILED);
+    EXPECT_EQ(open(), HalStatus::REFUSED);
     end_logger();
     ASSERT_EQ(lines.size(), 1U);
     EXPECT_EQ(lines[0],

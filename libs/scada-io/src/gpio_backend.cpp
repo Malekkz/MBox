@@ -322,6 +322,16 @@ GpioOpened absent(std::string reason, std::string points = {}) {
     return outcome;
 }
 
+// A refusal by the configuration on this unit (13.5; #675): no retry can
+// help until the configuration or the unit changes.
+GpioOpened refused_here(std::string reason, std::string points = {}) {
+    GpioOpened outcome;
+    outcome.status = HalStatus::REFUSED;
+    outcome.reason = std::move(reason);
+    outcome.points = std::move(points);
+    return outcome;
+}
+
 GpioOpened opened() {
     GpioOpened outcome;
     outcome.status = HalStatus::OK;
@@ -444,7 +454,7 @@ constexpr std::string_view NO_VERSION_2 =
 
 GpioOpened line_info_failed(std::uint32_t offset, int error) {
     if (not_version_2(error)) {
-        return failed(std::string(NO_VERSION_2));
+        return refused_here(std::string(NO_VERSION_2));  // final (#675)
     }
     return failed("line " + std::to_string(offset) +
                   " could not be read: " + errno_text(error));
@@ -780,7 +790,7 @@ GpioOpened refused(int error, std::string points) {
             return failed("the lines' settings were refused: EINVAL",
                           std::move(points));
         case ENOTTY:
-            return failed(std::string(NO_VERSION_2), std::move(points));
+            return refused_here(std::string(NO_VERSION_2), std::move(points));
         default:
             return failed(
                 "the lines could not be requested: " + errno_text(error),
@@ -1001,9 +1011,13 @@ SCADA_RT HalWriteResult failed_write(int error) noexcept {
 // `why` (D-411), whatever a step has marked NOT_REQUESTED: a helper serves
 // no output, for want of the rules for a write in flight and at the stop
 // (D-355, D-359). A channel of inputs only runs on its helper (D-407).
+// REFUSED (#675) when `final`; FAILED when the helper follows only from a
+// bus not known because a read of the system file system failed.
 GpioOpened outputs_need_the_scan(const CompiledChannel& channel,
-                                 std::string_view why) {
-    GpioOpened out = failed(std::string(why));
+                                 std::string_view why, bool final) {
+    GpioOpened out =
+        final ? refused_here(std::string(why))
+              : failed(std::string(why) + "; its bus could not be read");
     const auto device =
         std::find_if(channel.devices.begin(), channel.devices.end(),
                      [](const driver::CompiledDevice& each) {
@@ -1017,19 +1031,24 @@ GpioOpened outputs_need_the_scan(const CompiledChannel& channel,
 // opened.
 GpioOpened check_channel(const gpio::Kernel& kernel,
                          const ChannelBinding* binding) {
+    // Each is final for the configuration on this unit (#675): REFUSED.
     if (binding == nullptr || binding->backend != Backend::GPIO) {
-        return failed("not a gpio channel");
+        return refused_here("not a gpio channel");
     }
     if (binding->chip.size() >= MAX_NAME) {
-        return failed("the chip label has more than " +
-                      std::to_string(MAX_NAME - 1) +
-                      " bytes, the kernel's limit");
+        return refused_here("the chip label has more than " +
+                            std::to_string(MAX_NAME - 1) +
+                            " bytes, the kernel's limit");
     }
     switch (kernel.support()) {
         case gpio::Support::NO_GPIO:
-            return failed("the kernel has no GPIO");
+            return refused_here("the kernel has no GPIO");
         case gpio::Support::NO_CDEV:
-            return failed("the kernel's GPIO has no character device");
+            return refused_here("the kernel's GPIO has no character device");
+        case gpio::Support::SOME_WITHOUT_CDEV:
+            // A chip being registered lacks its `dev` for a moment.
+            return failed(
+                "a GPIO chip has no character device yet (being registered?)");
         case gpio::Support::OK:
             break;
     }
@@ -1057,13 +1076,17 @@ GpioOpened find_lines(const gpio::Kernel& kernel,
     }
     // For every `scan`: the thread follows the binding, the call bound the
     // chip's bus.
-    placement = gpio_placement_of(binding->scan, kernel.bus(name));
+    bool bus_read = true;
+    placement = gpio_placement_of(binding->scan, kernel.bus(name, bus_read));
     if (placement.helper && driver::serves_outputs(channel)) {
+        // Final, but for a bus not known because a read failed (#675).
+        const bool chosen = binding->scan == Scan::HELPER;
         return outputs_need_the_scan(
-            channel, binding->scan == Scan::HELPER
-                         ? "scan: helper: a helper thread serves no outputs"
-                         : "channel not served on this unit: its chip needs a "
-                           "helper");
+            channel,
+            chosen ? "scan: helper: a helper thread serves no outputs"
+                   : "channel not served on this unit: its chip needs a "
+                     "helper",
+            chosen || bus_read);
     }
     ChipLines lines{.kernel = &kernel,
                     .chip = chip.get(),

@@ -56,7 +56,15 @@ enum class OpenStatus : std::uint8_t {
     // to a helper at its next poll. The state stays in the slot, and the
     // channel stays open: only who calls the HAL changes.
     MOVING = 5,
+    // open_channel answered REFUSED (#675): the configuration asks of this
+    // unit what its backend cannot serve. Its tags read as for FAILED; it is
+    // retried at the maximum back-off, as ABSENT, and logged once.
+    REFUSED = 6,
 };
+static_assert(static_cast<int>(OpenStatus::MOVING) ==
+              static_cast<int>(OpenStatus::GONE) + 1);
+static_assert(static_cast<int>(OpenStatus::REFUSED) ==
+              static_cast<int>(OpenStatus::MOVING) + 1);
 
 // How the scan takes over a state handed to it (13.5; D-404).
 enum class TakeOver : std::uint8_t {
