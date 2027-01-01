@@ -236,11 +236,30 @@ TEST(TagSetBuilder, TheGeneratedTagsOfTheTables) {
     const Lines lines = built_lines(base_tree());
     EXPECT_EQ(starting_with(lines, "tag sys.area."),
               Lines{"tag sys.area.ps1.authority cmd int64 retain retain_now"});
-    EXPECT_EQ(starting_with(lines, "tag sys.proc.tagd."),
-              (Lines{"tag sys.proc.tagd.config_id tagd uint64",
-                     "tag sys.proc.tagd.config_state tagd int64",
-                     "tag sys.proc.tagd.foreign_layout_processes tagd uint64",
-                     "tag sys.proc.tagd.regions_refused tagd uint64"}));
+    EXPECT_EQ(
+        starting_with(lines, "tag sys.proc.tagd."),
+        (Lines{"tag sys.proc.tagd.config_id tagd uint64",
+               "tag sys.proc.tagd.config_state tagd int64",
+               "tag sys.proc.tagd.foreign_layout_processes tagd uint64",
+               "tag sys.proc.tagd.regions_refused tagd uint64",
+               "tag sys.proc.tagd.retain.alarm.failing tagd bool",
+               "tag sys.proc.tagd.retain.alarm.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.api.failing tagd bool",
+               "tag sys.proc.tagd.retain.api.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.audit.failing tagd bool",
+               "tag sys.proc.tagd.retain.audit.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.cmd.failing tagd bool",
+               "tag sys.proc.tagd.retain.cmd.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.control.failing tagd bool",
+               "tag sys.proc.tagd.retain.control.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.drv-modbus.failing tagd bool",
+               "tag sys.proc.tagd.retain.drv-modbus.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.hist.failing tagd bool",
+               "tag sys.proc.tagd.retain.hist.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.io.failing tagd bool",
+               "tag sys.proc.tagd.retain.io.write_failures tagd uint64",
+               "tag sys.proc.tagd.retain.tagd.failing tagd bool",
+               "tag sys.proc.tagd.retain.tagd.write_failures tagd uint64"}));
     const std::string driver = "tag sys.proc.drv-modbus.";
     EXPECT_EQ(starting_with(lines, driver),
               (Lines{driver + "answers_dropped drv-modbus uint64",
@@ -252,10 +271,11 @@ TEST(TagSetBuilder, TheGeneratedTagsOfTheTables) {
                      driver + "safe_unjournalled drv-modbus uint64",
                      driver + "stale_outcomes drv-modbus uint64"}));
     // Nine processes of three signals each (`config_id`, `config_state`,
-    // `regions_refused`), five more of each driver process, and tagd's
-    // `foreign_layout_processes` (D-304).
+    // `regions_refused`), five more of each driver process, tagd's
+    // `foreign_layout_processes` (D-304), and tagd's two retain tags of
+    // each process (D-402).
     EXPECT_EQ(starting_with(lines, "tag sys.proc.").size(),
-              (9U * 3U) + (2U * 5U) + 1U);
+              (9U * 3U) + (2U * 5U) + 1U + (9U * 2U));
     EXPECT_TRUE(
         all_owned_by(lines, "tag sys.dev.ps1.m1.", 17U, "drv-modbus.line1"));
     EXPECT_TRUE(
@@ -520,9 +540,11 @@ TEST(TagSetBuilder, ATreeWithoutChannels) {
               (Lines{"queue events.alarm alarm -> audit 1024",
                      "queue events.cmd cmd -> audit 1024"}));
     // The apply report and `regions_refused` of every process (12.5),
-    // tagd's `foreign_layout_processes` (D-304), and no other tag.
-    EXPECT_EQ(starting_with(lines, "tag ").size(), (7U * 3U) + 1U);
-    EXPECT_EQ(starting_with(lines, "tag sys.proc.").size(), (7U * 3U) + 1U);
+    // tagd's `foreign_layout_processes` (D-304) and its two retain tags of
+    // each process (D-402), and no other tag.
+    EXPECT_EQ(starting_with(lines, "tag ").size(), (7U * 3U) + 1U + (7U * 2U));
+    EXPECT_EQ(starting_with(lines, "tag sys.proc.").size(),
+              (7U * 3U) + 1U + (7U * 2U));
     EXPECT_EQ(starting_with(lines, "owner ").size(), 7U);
 }
 
@@ -1624,8 +1646,9 @@ TEST(TagSetBuilder, AShortNameDependsOnItsOwnNameOnly) {
 // tags of every kind of 12.4 and of 12.5 (an output's, an area's, the
 // processes', devices' and channels'). CI runs it on x86-64 and ARM64.
 // Slice 101b added the generated tags of 12.5, which changed the value of
-// slice 101a; `regions_refused` (D-271) changed it again, and
-// `sys.proc.tagd.foreign_layout_processes` (D-304) once more.
+// slice 101a; `regions_refused` (D-271) changed it again,
+// `sys.proc.tagd.foreign_layout_processes` (D-304) once more, and the
+// retain tags `sys.proc.tagd.retain.<process>.*` (D-402) again.
 TEST(TagSetBuilder, ThePinnedHash) {
     Files files = base_tree();
     files["drivers/modbus/field_inverters_north.yaml"] =
@@ -1641,7 +1664,7 @@ TEST(TagSetBuilder, ThePinnedHash) {
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(
         hex_of(*hash),
-        "3e99a5c479561da9d56dbdbb01ce94f1a3ed3f19ad32d4ab00289c2bc325d033");
+        "f6df2e8ebd9dd1c8bed911bcb3fdc019489b716e6d885239a492095f779124be");
 }
 
 // The map of generated names of `files` on the unit, and whether it lists

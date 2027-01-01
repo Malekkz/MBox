@@ -339,6 +339,16 @@ public:
     [[nodiscard]] virtual std::int64_t now_mono_ns() noexcept {
         return monotonic_ns();
     }
+    // Asked by the retain writer after each write of an owner's file, with
+    // the owner (tag database 12; D-402): true makes the writer take that
+    // result as lost, as when it had no memory to record it
+    // (RetainWriter::lost), so that the keeper counts the file as failed.
+    // The system's calls never lose one; tests replace it to reach that
+    // path.
+    [[nodiscard]] virtual bool result_lost(const std::string& owner) noexcept {
+        static_cast<void>(owner);
+        return false;
+    }
     // Told, once per pass of scada-tagd's look at the retain directory
     // (decision D-279), how many files that pass read. Tests count them.
     virtual void note_pass(std::size_t files_read) noexcept {

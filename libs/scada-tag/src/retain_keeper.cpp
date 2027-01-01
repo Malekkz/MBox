@@ -350,14 +350,22 @@ void RetainWriter::run(const std::stop_token& stop) {
         lock.lock();
         busy_ = false;
         in_flight_.clear();
-        try {
-            done_.push_back(std::move(done));
-        } catch (const std::exception&) {
-            // The result is lost; the keeper treats every file it waits
-            // for as failed and writes it again.
-            ++lost_;
-        }
+        record(std::move(done));
         changed_.notify_all();
+    }
+}
+
+void RetainWriter::record(Done done) noexcept {
+    try {
+        if (!done.alive && !done.removal && ops_.result_lost(done.owner)) {
+            ++lost_;
+        } else {
+            done_.push_back(std::move(done));
+        }
+    } catch (const std::exception&) {
+        // The result is lost; the keeper treats every file it waits for as
+        // failed and writes it again.
+        ++lost_;
     }
 }
 
@@ -1041,23 +1049,19 @@ void RetainKeeper::note_written(const RetainWriter::Done& done,
 
 void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
     if (!persists()) {
+        // Nothing is kept, which its process must know (D-402): said once.
+        if (!not_kept_reported_) {
+            not_kept_reported_ = true;
+            report.retain_problems.push_back(
+                {"retain directory",
+                 "none given: no retained value is kept",
+                 RetainProblemKind::WRITE_FAILED,
+                 {},
+                 {}});
+        }
         return;
     }
-    if (const std::uint64_t lost = writer_->lost(); lost != writer_lost_) {
-        // A result the writer could not record: every file waited for is
-        // taken as failed and written again.
-        writer_lost_ = lost;
-        if (alive_pending_) {
-            alive_pending_ = false;
-            alive_.failed();
-        }
-        for (auto& [name, state] : states_) {
-            if (state.done_token != state.token) {
-                state.done_token = state.token;
-                state.dirty = true;
-            }
-        }
-    }
+    note_lost_results(report);
     for (const RetainWriter::Done& done : writer_->take_done()) {
         if (done.alive) {
             note_alive_done(done, report);
@@ -1084,6 +1088,7 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
             continue;
         }
         note_failed_write(done, state);
+        ++state.write_failures;
         // Only the newest file matters; an older one was replaced.
         if (done.token == state.token) {
             state.dirty = true;
@@ -1099,6 +1104,51 @@ void RetainKeeper::collect(std::int64_t now_mono_ns, CheckReport& report) {
             }
         }
     }
+}
+
+void RetainKeeper::note_lost_results(CheckReport& report) {
+    const std::uint64_t lost = writer_->lost();
+    if (lost == writer_lost_) {
+        return;
+    }
+    // A result the writer could not record: every file waited for is taken
+    // as failed, counted and reported as a failed write, and written again
+    // (D-402: the safe side for the owner's process).
+    writer_lost_ = lost;
+    if (alive_pending_) {
+        alive_pending_ = false;
+        alive_.failed();
+    }
+    for (auto& [name, state] : states_) {
+        if (state.done_token == state.token) {
+            continue;
+        }
+        state.done_token = state.token;
+        state.dirty = true;
+        ++state.write_failures;
+        if (!state.failing) {
+            state.failing = true;
+            report.retain_problems.push_back(
+                {name,
+                 "cannot write: the writer's result was lost",
+                 RetainProblemKind::WRITE_FAILED,
+                 {},
+                 {}});
+        }
+    }
+}
+
+RetainKeeper::Health RetainKeeper::health(std::string_view owner) const {
+    if (!persists()) {
+        // No retain directory: nothing reaches a disk (D-402).
+        return {.failing = true, .write_failures = 0};
+    }
+    const auto found = states_.find(owner);
+    if (found == states_.end()) {
+        return {};
+    }
+    return {.failing = found->second.failing,
+            .write_failures = found->second.write_failures};
 }
 
 bool RetainKeeper::newer_region_exists(int base_fd, std::uint64_t generation,
