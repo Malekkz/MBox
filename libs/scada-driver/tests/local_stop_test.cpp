@@ -191,6 +191,10 @@ std::vector<detail::ScanBegin> one_channel_begin() {
     return begins;
 }
 
+// An end of every output, and an end of none.
+const detail::ChannelEnd EVERY{.every = true, .gone = {}, .handovers = {}};
+const detail::ChannelEnd NONE{};
+
 class LocalStopTest : public ::testing::Test {
 protected:
     void SetUp() override { set_up(""); }
@@ -297,6 +301,55 @@ protected:
         ASSERT_TRUE(stop_->step(clock_.monotonic_ns()));  // nothing to wait for
     }
 
+    // A fresh engine on a fresh opener, its channel open and its device
+    // demoted, so that only a write that ignores the device goes out.
+    void new_engine_demoted() {
+        stop_.reset();
+        if (opener_ != nullptr) {
+            (void)opener_->close_all();
+        }
+        engine_.reset();
+        opener_ =
+            std::make_unique<ChannelOpener>(hal_, config_.channels, clock_);
+        build();
+        open_and_run();
+        lines_hal_.failing_reads = 1000;
+        engine_->scan();
+        ASSERT_EQ(link_.device(0).state(), DeviceStatus::DEMOTED);
+    }
+
+    // What one cycle answered for an end posted while it ran: whether
+    // `stop_done` held for the end, and whether the lamp was written.
+    struct RaceResult {
+        bool answered = false;
+        bool written = false;
+    };
+    // After an end of nothing is taken, one scan cycle runs on its own
+    // thread while this thread, after `delay` yields, posts an end of every
+    // output and then the generation limit (C++ on PR 703, D-419).
+    RaceResult race_end_and_limit(int delay) {
+        const std::uint64_t first = engine_->request_channel_end(NONE);
+        engine_->scan();
+        EXPECT_TRUE(engine_->stop_done(first));
+        const std::uint32_t before = lines_hal_.lines[LAMP_LINE].safe_writes;
+        std::atomic<bool> start{false};
+        std::thread cycle([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            engine_->scan();
+        });
+        start.store(true, std::memory_order_release);
+        for (int wait = 0; wait < delay; ++wait) {
+            std::this_thread::yield();
+        }
+        const std::uint64_t end = engine_->request_channel_end(EVERY);
+        (void)engine_->request_generation_limit();
+        cycle.join();
+        return RaceResult{
+            .answered = engine_->stop_done(end),
+            .written = lines_hal_.lines[LAMP_LINE].safe_writes > before};
+    }
     // One cycle, with `post` run inside it: after the cycle took its
     // requests, before it publishes (#702).
     void cycle_posting(const std::function<void()>& post) {
@@ -381,9 +434,6 @@ TEST_F(LocalStopTest, TheStopWritesSafeLeavesHoldThenClosesTheLines) {
     EXPECT_FALSE(lines_hal_.lines[LAMP_LINE].requested);
     EXPECT_GT(report.journalled, 0U);
 }
-
-const detail::ChannelEnd EVERY{.every = true, .gone = {}, .handovers = {}};
-const detail::ChannelEnd NONE{};
 
 // --- A channel that ends while the process goes on (Q4 of 107-c2b; D-353) ---
 
@@ -603,6 +653,34 @@ TEST_F(LocalStopTest, ARowNotWrittenAfterAnEndIsJournalledNotApplied) {
     EXPECT_EQ(
         count_records(records, LAMP_ROW, detail::FailSafeEvent::NOT_APPLIED),
         1U);
+}
+
+// C++ on PR 703 (D-419): `stop_done(n)` holds only once request n was
+// applied, even when a later request is posted while the scan takes them.
+// Each round, on a fresh engine whose device is not usable: an end of
+// nothing is taken, then one scan cycle runs on its own thread while this
+// thread posts an end of every output and, just after, the generation
+// limit. The end writes the lamp once whatever the device says; the
+// generation limit's write waits for the device. So when the cycle answers
+// `stop_done` for the end, the lamp must have been written by it: a pass
+// that saw the generation limit and missed the end must not answer for the
+// end. The delay before the posts varies, so that the posts fall on
+// each part of the cycle's take.
+TEST_F(LocalStopTest, AStopDoneImpliesItsRequestWasApplied) {
+    constexpr int ROUNDS = 10000;
+    constexpr int DELAY_STEPS = 64;
+    int answered = 0;
+    int unwritten = 0;
+    for (int round = 0; round < ROUNDS; ++round) {
+        new_engine_demoted();
+        ASSERT_FALSE(HasFatalFailure());
+        const RaceResult race = race_end_and_limit(round % DELAY_STEPS);
+        answered += race.answered ? 1 : 0;
+        unwritten += race.answered && !race.written ? 1 : 0;
+    }
+    EXPECT_EQ(unwritten, 0);
+    // Some rounds took the end in that cycle; the others left it for later.
+    RecordProperty("answered", answered);
 }
 
 // The generation limit's request is numbered as the stop's (D-419): posted

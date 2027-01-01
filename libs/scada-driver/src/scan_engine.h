@@ -381,6 +381,7 @@ public:
     std::uint64_t request_fail_safe_shutdown() noexcept {
         const std::uint64_t number = next_request();
         shutdown_requested_.store(number, std::memory_order_release);
+        posted_.store(number, std::memory_order_release);
         return number;
     }
     // The scan thread, before its first cycle: 13.1's slow-call rule is
@@ -397,6 +398,7 @@ public:
     std::uint64_t request_generation_limit() noexcept {
         const std::uint64_t number = next_request();
         generation_requested_.store(number, std::memory_order_release);
+        posted_.store(number, std::memory_order_release);
         return number;
     }
     // The main thread, once, when the channels end while the process goes
@@ -413,6 +415,7 @@ public:
     std::uint64_t cancel_channel_end() noexcept {
         const std::uint64_t number = next_request();
         end_cancelled_.store(number, std::memory_order_release);
+        posted_.store(number, std::memory_order_release);
         return number;
     }
     // The output at `place`, null when the scan does not serve it.
@@ -934,7 +937,8 @@ private:
     // a settled never comes from another cycle than its taken (D-419).
     std::atomic<std::uint64_t> stop_word_{0};
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
-    std::uint64_t taken_ = 0;  // scan thread: the highest request taken
+    // Scan thread: every request up to this number has been applied.
+    std::uint64_t taken_ = 0;
     // The fail-safe table and its rows (D-272): where each row is, the
     // state last written to its `<output>.failsafe` (8 for none yet, so the
     // first cycle writes every row) and the state published to any thread.
@@ -960,6 +964,10 @@ private:
         return next_request_.fetch_add(1, std::memory_order_relaxed) + 1;
     }
     std::atomic<std::uint64_t> next_request_{0};
+    // The highest number whose request is fully posted: stored after its
+    // slot, and read by the scan thread before it takes any slot, so that
+    // `taken_` never passes a request it did not see (C++ on PR 703).
+    std::atomic<std::uint64_t> posted_{0};
     std::atomic<std::uint64_t> shutdown_requested_{0};
     std::atomic<std::uint64_t> generation_requested_{0};
     std::atomic<std::uint64_t> end_cancelled_{0};

@@ -34,7 +34,6 @@
 #include <cstdint>
 #include <optional>
 #include <span>
-#include <utility>
 
 namespace scada::driver::detail {
 
@@ -78,7 +77,11 @@ SCADA_RT const TagValue& shown_of(const OutputFailSafe& fail_safe,
 SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
     // The requests not yet taken, applied in the order they were asked, so
     // that an end given up and the stop that follows apply as asked (#702,
-    // D-419). A number of 0 is no request.
+    // D-419). A number of 0 is no request. What was fully posted is read
+    // first: a request posted after it may be seen and applied, but it is
+    // counted taken only by a later pass, so a pass that saw a later number
+    // and missed an earlier one answers for neither (C++ on PR 703).
+    const std::uint64_t posted = posted_.load(std::memory_order_acquire);
     std::uint64_t shutdown =
         shutdown_requested_.exchange(0, std::memory_order_acq_rel);
     std::uint64_t end = end_requested_.exchange(0, std::memory_order_acq_rel);
@@ -93,22 +96,23 @@ SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
         if (first(shutdown, end) && first(shutdown, cancel) &&
             first(shutdown, generation)) {
             take_shutdown(now);
-            taken_ = std::max(taken_, std::exchange(shutdown, 0));
+            shutdown = 0;
         } else if (first(end, cancel) && first(end, generation) &&
                    first(end, shutdown)) {
             take_end(now);
-            taken_ = std::max(taken_, std::exchange(end, 0));
+            end = 0;
         } else if (first(cancel, generation) && first(cancel, shutdown) &&
                    first(cancel, end)) {
             // What the end narrowed no longer holds: the stop that follows
             // ends every row.
             table_->clear_ending();
             ending_ = false;
-            taken_ = std::max(taken_, std::exchange(cancel, 0));
+            cancel = 0;
         } else if (generation != 0) {
             table_->generation_limit(now);
-            taken_ = std::max(taken_, std::exchange(generation, 0));
+            generation = 0;
         } else {
+            taken_ = std::max(taken_, posted);
             return;
         }
     }
@@ -149,6 +153,7 @@ std::uint64_t ScanEngine::request_channel_end(const ChannelEnd& end) noexcept {
     }
     const std::uint64_t number = next_request();
     end_requested_.store(number, std::memory_order_release);
+    posted_.store(number, std::memory_order_release);
     return number;
 }
 
