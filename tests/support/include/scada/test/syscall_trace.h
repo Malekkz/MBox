@@ -124,6 +124,8 @@ struct FollowedResult {
     // The exit code, or nothing if a signal ended the program, which
     // includes the time limit.
     std::optional<int> exit_code;
+    // The signal that ended it, 0 for none.
+    int signal = 0;
 };
 
 // Runs `command` and follows every thread it starts, as
@@ -131,7 +133,9 @@ struct FollowedResult {
 // and return, and once when the first thread ends. Its standard output is
 // the caller's own. For a test that must look at the outside world at a
 // chosen call of a process: what it holds at the entry of a `close`, for
-// one, before the kernel lets it go.
+// one, before the kernel lets it go. A program ended by SIGKILL may end
+// without the ENDING stop. Like every trace here, it is killed if the tracer
+// ends first (PTRACE_O_EXITKILL).
 [[nodiscard]] FollowedResult trace_every_call(
     std::span<const std::string> command, std::chrono::seconds limit,
     const std::function<void(int)>& on_start,

@@ -10,6 +10,7 @@
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGKILL is POSIX's, declared here
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -142,7 +144,8 @@ TEST(ThreadTrace, EveryCallIsVisitedAtItsEntryAndItsReturn) {
         probe({}), LIMIT, {},
         [&seen](const scada::test::CallStop& stop) { seen.visit(stop); });
     ASSERT_TRUE(result.traced);
-    EXPECT_EQ(result.exit_code, 7);
+    EXPECT_EQ(std::pair(result.exit_code.value_or(-1), result.signal),
+              std::pair(7, 0));
     EXPECT_EQ(seen.endings, 1U);
     EXPECT_TRUE(seen.files_open_at_the_end);
     const std::map<int, std::size_t> every{{FIRST_TRACED_FD, SEEKS},
@@ -157,6 +160,16 @@ TEST(ThreadTrace, AProgramThatDoesNotStartIsNotTraced) {
     const std::vector<std::string> command{"/nonexistent/program"};
     EXPECT_FALSE(
         scada::test::trace_named_threads(command, "traced", LIMIT).traced);
+}
+
+// The signal is told, beside the missing exit code. Whether the ENDING stop
+// comes is the kernel's: a killed program need not make it.
+TEST(ThreadTrace, TheSignalThatEndedAProgramIsTold) {
+    const scada::test::FollowedResult result = scada::test::trace_every_call(
+        probe({"--killed"}), LIMIT, {}, [](const scada::test::CallStop&) {});
+    EXPECT_TRUE(result.traced);
+    EXPECT_FALSE(result.exit_code.has_value());
+    EXPECT_EQ(result.signal, SIGKILL);
 }
 
 // One instruction of a classic BPF program (linux/filter.h), built without

@@ -11,6 +11,7 @@
 #include "iio_dummy.h"
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
+#include "line_order.h"
 #include "scada/common/fd.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
@@ -7126,6 +7127,43 @@ protected:
         return done;
     }
 
+    // Nothing done to the rule's line against the order (D-411), by the
+    // checker and the rule that gpio_sim_order_test.cpp shows to report a
+    // wrong one.
+    static void expect_in_order(const std::string& out,
+                                LineRule rule = safe_when_on(LAMP)) {
+        EXPECT_EQ(order_violations(records_of(out), rule),
+                  std::vector<std::string>{})
+            << out;
+    }
+
+    // The requests and the closes of `lines`, in the order of the records.
+    static std::vector<std::string> taken_and_given_up(
+        const std::vector<std::string>& records,
+        std::initializer_list<unsigned> lines) {
+        std::vector<std::string> done;
+        for (const std::string& each : records) {
+            std::istringstream words(each);
+            std::string what;
+            unsigned offset = 0;
+            if (words >> what >> offset &&
+                std::ranges::find(lines, offset) != lines.end() &&
+                (what == "request" || what == "close")) {
+                done.push_back(what);
+            }
+        }
+        return done;
+    }
+
+    // The tags of channel c2 of `two_channels`.
+    static ChannelTags horn_tags() {
+        return ChannelTags{.name = "c2",
+                           .tags = {},
+                           .owner = "io.scan",
+                           .bool_tags = {"d2.horn"},
+                           .typed_tags = {{"horn_cmd.failsafe", "int64"}}};
+    }
+
     // The tag of the lamp reads `value`, UNCERTAIN as every local output's.
     ::testing::AssertionResult shows_uncertain(std::uint64_t value) {
         return reads_so("d1.other", [value](const scada_value& read) {
@@ -7290,14 +7328,8 @@ std::string two_channels(unsigned d1_line, unsigned d2_line) {
 // moves its new line.
 TEST_F(IoGpioSimOutputs, TwoChannelsSwapTheirLinesWithoutAFallback) {
     more_names = {"horn_cmd"};
-    start_outputs(
-        on_chip(two_channels(LAMP, HORN)),
-        {output_tags(),
-         ChannelTags{.name = "c2",
-                     .tags = {},
-                     .owner = "io.scan",
-                     .bool_tags = {"d2.horn"},
-                     .typed_tags = {{"horn_cmd.failsafe", "int64"}}}});
+    start_outputs(on_chip(two_channels(LAMP, HORN)),
+                  {output_tags(), horn_tags()});
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(requester().write_int("horn_cmd.mode", MANUAL));
     add_active(2, ID_B, on_chip(two_channels(HORN, LAMP)));
@@ -7354,9 +7386,10 @@ TEST_F(IoGpioSimOutputs, AHeldLineIsConfiguredOnceAndLeftAtItsLevel) {
     ASSERT_TRUE(pull_lamp(true));
     EXPECT_TRUE(stops());
     EXPECT_EQ(done_to_lamp(driver().out()),
-              (std::vector<std::string>{"request as-is", "config", "set 0",
-                                        "close 0"}))
+              (std::vector<std::string>{"request as-is", "config out=1",
+                                        "set 0", "close 0"}))
         << driver().out();
+    expect_in_order(driver().out(), LineRule{.offset = LAMP, .safe = {}});
 }
 
 // A stop writes `on_shutdown`, the safe state or the release value, before
@@ -7372,9 +7405,10 @@ TEST_F(IoGpioSimOutputs, AStopWritesTheLineBeforeItIsReleased) {
     ASSERT_TRUE(watch.watching());
     EXPECT_TRUE(stops());
     EXPECT_EQ(done_to_lamp(driver().out()),
-              (std::vector<std::string>{"request as-is", "config", "set 0",
-                                        "set 1", "close 1"}))
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 0", "set 1", "close 1"}))
         << driver().out();
+    expect_in_order(driver().out());
     EXPECT_EQ(watch.wait(1),
               std::vector<std::uint32_t>{GPIO_V2_LINE_CHANGED_RELEASED});
     EXPECT_EQ(lamp(), false);  // its pull
@@ -7388,9 +7422,10 @@ TEST_F(IoGpioSimOutputs, AStopWritesTheReleaseValueBeforeTheLineIsReleased) {
     ASSERT_TRUE(writes_line(0));
     EXPECT_TRUE(stops());
     EXPECT_EQ(done_to_lamp(driver().out()),
-              (std::vector<std::string>{"request as-is", "config", "set 0",
-                                        "set 1", "close 1"}))
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 0", "set 1", "close 1"}))
         << driver().out();
+    expect_in_order(driver().out());
 }
 
 // `at_start: safe` with `active_low`: the line is requested at its safe
@@ -7412,27 +7447,79 @@ TEST_F(IoGpioSimOutputs, AnActiveLowLineIsRequestedAtItsSafeLevel) {
               (std::vector<std::string>{"request output", "set 0", "set 1",
                                         "close 0"}))
         << driver().out();
+    expect_in_order(driver().out());
 }
 
-// A reload that changes what the line's level means (`active_low`) is a
-// REPLACE (D-404): the old output ends at its `on_shutdown` before its line
-// is released, and the new one is requested by its `at_start`.
-TEST_F(IoGpioSimOutputs, AReplacedLineEndsBeforeItIsRequestedAgain) {
-    driver_command = "SCADA_IO_LINES_COMMAND";
-    ASSERT_TRUE(pull_lamp(false));
-    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+// The lamp's line with `active_low` turned on: a REPLACE (D-404), since its
+// level means the opposite. The old output ends at its `on_shutdown` before
+// its line is released, and the new one is requested by its `at_start`.
+class IoGpioSimReplace : public IoGpioSimOutputs {
+protected:
+    // The tree serving the lamp, written off, under the tracer.
+    void start_written_off() {
+        driver_command = "SCADA_IO_LINES_COMMAND";
+        ASSERT_TRUE(pull_lamp(false));
+        start_outputs(on_chip(std::string(SIM_OUTPUT)));
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(writes_line(0));
+    }
+
+    [[nodiscard]] std::string turned() const {
+        return on_chip(
+            output_with("at_start: hold", "at_start: hold, active_low: true"));
+    }
+
+    static void expect_ended_then_requested(const std::string& out) {
+        EXPECT_EQ(
+            done_to_lamp(out),
+            (std::vector<std::string>{"request as-is", "config out=0", "set 0",
+                                      "set 1", "close 1", "request as-is",
+                                      "config out=1", "set 1", "close 0"}))
+            << out;
+        expect_in_order(out);
+    }
+};
+
+TEST_F(IoGpioSimReplace, AReloadEndsTheOldLineBeforeItRequestsItAgain) {
+    start_written_off();
     ASSERT_FALSE(HasFatalFailure());
-    ASSERT_TRUE(writes_line(0));
-    add_active(2, ID_B,
-               on_chip(output_with("at_start: hold",
-                                   "at_start: hold, active_low: true")));
+    add_active(2, ID_B, turned());
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(reload_applied());
     EXPECT_TRUE(stops());
-    EXPECT_EQ(done_to_lamp(driver().out()),
-              (std::vector<std::string>{"request as-is", "config", "set 0",
-                                        "set 1", "close 1", "request as-is",
-                                        "config", "set 1", "close 0"}))
+    expect_ended_then_requested(driver().out());
+}
+
+TEST_F(IoGpioSimReplace, SoDoesAGenerationChange) {
+    start_written_off();
+    ASSERT_FALSE(HasFatalFailure());
+    new_generation(turned());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(stops());
+    expect_ended_then_requested(driver().out());
+}
+
+// Two lines that change channels at a reload: both are written safe and given
+// up before either is requested again (D-404). A request made too early would
+// be refused, and recorded as `busy`.
+TEST_F(IoGpioSimReplace, LinesThatChangeChannelsAreGivenUpBeforeTheyAreTaken) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    more_names = {"horn_cmd"};
+    start_outputs(on_chip(two_channels(LAMP, HORN)),
+                  {output_tags(), horn_tags()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, on_chip(two_channels(HORN, LAMP)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reload_applied());
+    EXPECT_TRUE(stops());
+    const std::vector<std::string> records = records_of(driver().out());
+    expect_in_order(driver().out());
+    expect_in_order(driver().out(), safe_when_on(HORN));
+    EXPECT_EQ(
+        taken_and_given_up(records, {LAMP, HORN}),
+        (std::vector<std::string>{"request", "request", "close", "close",
+                                  "request", "request", "close", "close"}))
         << driver().out();
 }
 
@@ -7454,6 +7541,7 @@ protected:
         }
         EXPECT_EQ(step->wait_for_exit(std::chrono::seconds(30)), EXIT_OK)
             << step->err();
+        expect_in_order(step->out());
         return done_to_lamp(step->out());
     }
     // `yaml` served, the lamp written 0, and scada-io killed.
@@ -7472,8 +7560,8 @@ TEST_F(IoGpioSimCrash, TheStopStepTakesTheLineToItsSafeLevel) {
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_EQ(lamp(), false);
     EXPECT_EQ(step_done_to_lamp(),
-              (std::vector<std::string>{"request as-is", "config", "set 1",
-                                        "close 1"}));
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 1", "close 1"}));
 }
 
 TEST_F(IoGpioSimCrash, TheStopStepDoesNotTouchTheLineOfAHold) {

@@ -249,7 +249,8 @@ struct Follower {
     // At a system call stop of `tid`, or, with `ending`, at the event stop of
     // its end.
     std::function<void(pid_t tid, bool ending)> stopped;
-    std::function<void(pid_t tid)> ended;
+    // `status`: its wait status.
+    std::function<void(pid_t tid, int status)> ended;
 };
 
 // Follows every thread of the traced process `pid`, stopped at its exec, to
@@ -275,7 +276,7 @@ bool follow_all(pid_t pid, const Follower& follower,
         }
         if (!WIFSTOPPED(status)) {
             seen.erase(tid);
-            follower.ended(tid);
+            follower.ended(tid, status);
             if (tid != pid) {
                 continue;
             }
@@ -301,11 +302,12 @@ void follow_threads(pid_t pid, std::string_view name,
     std::map<pid_t, Followed> threads;
     result.traced = follow_all(
         pid,
-        Follower{.stopped =
-                     [&](pid_t tid, bool /*ending*/) {
-                         record_thread_stop(tid, name, threads[tid], result);
-                     },
-                 .ended = [&](pid_t tid) { threads.erase(tid); }},
+        Follower{
+            .stopped =
+                [&](pid_t tid, bool /*ending*/) {
+                    record_thread_stop(tid, name, threads[tid], result);
+                },
+            .ended = [&](pid_t tid, int /*status*/) { threads.erase(tid); }},
         result.exit_code);
 }
 
@@ -437,7 +439,13 @@ FollowedResult trace_every_call(
                      [&](pid_t tid, bool ending) {
                          visit_stop(started->pid, tid, ending, calls, visit);
                      },
-                 .ended = [&](pid_t tid) { calls.erase(tid); }},
+                 .ended =
+                     [&](pid_t tid, int status) {
+                         calls.erase(tid);
+                         if (tid == started->pid && !WIFEXITED(status)) {
+                             result.signal = WTERMSIG(status);
+                         }
+                     }},
         result.exit_code);
     return result;
 }

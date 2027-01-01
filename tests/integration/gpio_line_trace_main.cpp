@@ -13,12 +13,19 @@
 // end of PROGRAM it writes to standard output, in the order of the calls, for
 // each line N:
 //   request N output|input|as-is   a request holds the line (the direction)
+//   busy N                         a request of it is refused: it is held
 //   config N                       its request is configured in place
 //   set N 0|1                      a value is written to it
 //   close N 0|1|?                  its request is about to be closed
 //   exit N 0|1|?                   PROGRAM ends and still holds it
-// and exits with PROGRAM's exit code, or with 125 if PROGRAM could not be
-// traced or was ended by a signal.
+// A value given with a request or a configuration follows it as `out=0|1`, as
+// does `active-low`. `set` and `out` give the value, as the program does; the
+// level at a `close` is the line's, which `active-low` turns.
+// It exits with PROGRAM's exit code, with 128 and the signal's number if a
+// signal ended it, or with 125 if PROGRAM could not be traced. After SIGKILL
+// the `exit` records may be missing: the kernel need not stop a killed
+// program for its tracer. That is no error. If the tracer itself is killed,
+// the kernel kills PROGRAM with it (PTRACE_O_EXITKILL).
 //
 // The ioctl numbers are of <linux/gpio.h>, made by the kernel's asm-generic
 // encoding, which x86-64 and ARM64 share.
@@ -31,15 +38,16 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
@@ -52,6 +60,7 @@ namespace {
 using scada::test::CallStop;
 
 constexpr int EXIT_NOT_TRACED = 125;
+constexpr int EXIT_BY_SIGNAL = 128;
 constexpr std::chrono::seconds LIMIT{120};
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): the program a signal handler passes SIGTERM to
@@ -117,8 +126,8 @@ private:
         const bool entry = stop.kind == CallStop::Kind::ENTRY;
         if (request == GPIO_V2_GET_LINE_IOCTL) {
             // The kernel fills `fd` in: at the return, if it granted it.
-            if (!entry && stop.result == 0) {
-                requested(stop.process, address);
+            if (!entry && (stop.result == 0 || stop.result == -EBUSY)) {
+                requested(stop.process, address, stop.result == 0);
             }
             return;
         }
@@ -127,8 +136,12 @@ private:
             return;
         }
         if (request == GPIO_V2_LINE_SET_CONFIG_IOCTL) {
-            for (const std::uint32_t offset : held->second) {
-                done_.push_back("config " + std::to_string(offset));
+            const auto config =
+                read_from<gpio_v2_line_config>(stop.process, address);
+            for (std::size_t line = 0; line < held->second.size(); ++line) {
+                done_.push_back(
+                    "config " + std::to_string(held->second[line]) +
+                    (config.has_value() ? given(*config, line) : ""));
             }
         } else if (request == GPIO_V2_LINE_SET_VALUES_IOCTL) {
             const auto values =
@@ -146,7 +159,35 @@ private:
         }
     }
 
-    void requested(int pid, std::uint64_t address) {
+    // The value that `config` gives to its line `line`, if any, and whether
+    // the line is `active_low`, each as a word.
+    static std::string given(const gpio_v2_line_config& config,
+                             std::size_t line) {
+        const std::uint64_t bit = std::uint64_t{1} << line;
+        std::uint64_t flags = config.flags;
+        std::string words;
+        const std::span<const gpio_v2_line_config_attribute> attributes(
+            config.attrs);
+        for (const gpio_v2_line_config_attribute& each : attributes.first(
+                 std::min<std::size_t>(config.num_attrs, attributes.size()))) {
+            if ((each.mask & bit) == 0) {
+                continue;
+            }
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-union-access): `id` says which member the program set
+            if (each.attr.id == GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES) {
+                words = (each.attr.values & bit) != 0 ? " out=1" : " out=0";
+            } else if (each.attr.id == GPIO_V2_LINE_ATTR_ID_FLAGS) {
+                flags = each.attr.flags;
+            }
+            // NOLINTEND(cppcoreguidelines-pro-type-union-access)
+        }
+        if ((flags & GPIO_V2_LINE_FLAG_ACTIVE_LOW) != 0) {
+            words += " active-low";
+        }
+        return words;
+    }
+
+    void requested(int pid, std::uint64_t address, bool granted) {
         const auto made = read_from<gpio_v2_line_request>(pid, address);
         if (!made.has_value()) {
             return;
@@ -157,16 +198,22 @@ private:
         } else if ((made->config.flags & GPIO_V2_LINE_FLAG_INPUT) != 0) {
             direction = "input";
         }
-        const std::span<const std::uint32_t> offsets(made->offsets);
-        std::vector<std::uint32_t>& held = held_[made->fd];
-        held.assign(offsets.begin(),
-                    std::next(offsets.begin(),
-                              static_cast<std::ptrdiff_t>(made->num_lines)));
-        for (const std::uint32_t offset : held) {
+        const std::span<const std::uint32_t> all(made->offsets);
+        const std::span<const std::uint32_t> offsets =
+            all.first(std::min<std::size_t>(made->num_lines, all.size()));
+        if (!granted) {
+            for (const std::uint32_t offset : offsets) {
+                done_.push_back("busy " + std::to_string(offset));
+            }
+            return;
+        }
+        held_[made->fd].assign(offsets.begin(), offsets.end());
+        for (std::size_t line = 0; line < offsets.size(); ++line) {
             std::string request = "request ";
-            request.append(std::to_string(offset))
+            request.append(std::to_string(offsets[line]))
                 .append(" ")
-                .append(direction);
+                .append(direction)
+                .append(given(made->config, line));
             done_.push_back(std::move(request));
         }
     }
@@ -223,14 +270,13 @@ int main(int argc, char** argv) {
         [](int pid) { program.store(pid, std::memory_order_relaxed); },
         [&lines](const CallStop& stop) { lines.visit(stop); });
     program.store(0, std::memory_order_relaxed);
-    if (!result.traced || !result.exit_code.has_value()) {
-        std::cerr << "scada-trace-lines: "
-                  << (result.traced ? "ended by a signal\n" : "not traced\n");
+    if (!result.traced) {
+        std::cerr << "scada-trace-lines: not traced\n";
         return EXIT_NOT_TRACED;
     }
     for (const std::string& each : lines.done()) {
         std::cout << each << '\n';
     }
     std::cout << std::flush;
-    return *result.exit_code;
+    return result.exit_code.value_or(EXIT_BY_SIGNAL + result.signal);
 }
