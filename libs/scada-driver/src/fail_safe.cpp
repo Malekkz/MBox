@@ -112,7 +112,7 @@ void FailSafeTable::attach(std::int64_t now) noexcept {
     generation_ = false;
     for (std::size_t i = 0; i < rows_.size(); ++i) {
         Row& row = rows_[i];
-        row.seen_up = false;
+        row.grace_over = false;
         row.superseded = false;
         row.lost_armed = false;
         row.first_written = false;
@@ -158,7 +158,7 @@ void FailSafeTable::generation_limit(std::int64_t now) noexcept {
 bool FailSafeTable::control_lost(Row& row, std::int64_t now,
                                  const FailSafeInput& input) const noexcept {
     if (input.control == ControlRead::UP) {
-        row.seen_up = true;
+        row.grace_over = true;
     }
     const bool down =
         input.control == ControlRead::DOWN ||
@@ -191,9 +191,10 @@ bool FailSafeTable::control_lost(Row& row, std::int64_t now,
         row.lost_armed = true;
         row.lost_since_ns = row.superseded_ns;
     }
-    // Rule 3: the grace ends at the first UP after the attach, or after
-    // `grace_ns`, whichever comes first.
-    if (!row.seen_up && now - attach_ns_ < grace_ns_) {
+    // Rule 3: the grace ends at the first UP after the attach, at the first
+    // AUTO request accepted for the output (D-380), or after `grace_ns`,
+    // whichever comes first.
+    if (!row.grace_over && now - attach_ns_ < grace_ns_) {
         return false;
     }
     if (!row.lost_armed) {
@@ -345,8 +346,11 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
     row.interval_ns = std::max<std::int64_t>(row.output->fail_safe.retry_ns, 1);
     row.next_send_ns = SEND_NOW_NS;
     row.first_written = false;
-    // One record, which says why, in place of set_state's STATE record.
+    // One record, which says why, in place of set_state's STATE record;
+    // the attempt moves as set_state's would, so that a helper's answer to a
+    // write sent before is late (D-359, D-406).
     row.state = FailSafeState::PENDING;
+    ++row.attempt;
     journal(FailSafeRecord{.mono_ns = now,
                            .row = row_index,
                            .event = FailSafeEvent::LEVEL_UNKNOWN,
@@ -356,13 +360,54 @@ void FailSafeTable::level_unknown(std::uint32_t row_index,
                            .control = row.control});
 }
 
+void FailSafeTable::carry(std::uint32_t row_index, const FailSafeTable& from,
+                          std::uint32_t old_row, std::int64_t now) noexcept {
+    if (row_index >= rows_.size() || old_row >= from.rows_.size()) {
+        return;
+    }
+    Row& row = rows_[row_index];
+    const Row& before = from.rows_[old_row];
+    const CompiledOutput* const output = row.output;  // the new keys
+    row = before;
+    row.output = output;
+    if (row.state != FailSafeState::APPLIED ||
+        row.condition == FailSafeCondition::NONE) {
+        return;
+    }
+    const OrderChoice* const was = action_of(*before.output, row.condition);
+    const OrderChoice* const now_choice = action_of(*output, row.condition);
+    const bool same =
+        (was == nullptr && now_choice == nullptr) ||
+        (was != nullptr && now_choice != nullptr &&
+         was->list == now_choice->list && was->pattern == now_choice->pattern &&
+         was->width == now_choice->width);
+    if (same) {
+        return;
+    }
+    if (now_choice == nullptr) {
+        // Now `hold`: nothing to write, the line keeps its level; the
+        // change is journalled, the row staying APPLIED.
+        journal(FailSafeRecord{.mono_ns = now,
+                               .row = row_index,
+                               .event = FailSafeEvent::STATE,
+                               .from = FailSafeState::APPLIED,
+                               .to = FailSafeState::APPLIED,
+                               .condition = row.condition,
+                               .control = row.control});
+        return;
+    }
+    // Another value: written once, as at the condition's start.
+    row.refusals = 0;
+    row.interval_ns = std::max<std::int64_t>(output->fail_safe.retry_ns, 1);
+    row.next_send_ns = SEND_NOW_NS;
+    row.first_written = false;
+    set_state(row_index, row, FailSafeState::PENDING, now);
+}
+
 void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
                              bool opened_at_safe) noexcept {
     Row& row = rows_[row_index];
-    if (row.ending) {
-        return;
-    }
-    if (row.state == FailSafeState::FAILED) {
+    if (row.state == FailSafeState::FAILED && !row.ending) {
         // Only at a reopen that succeeded, not at each failed retry (the
         // systems reviewer on #525): as a condition that starts.
         row.refusals = 0;
@@ -372,21 +417,39 @@ void FailSafeTable::reopened(std::uint32_t row_index, std::int64_t now,
         row.first_written = false;
         set_state(row_index, row, FailSafeState::PENDING, now);
     }
-    const OrderChoice* const choice = action_of(*row.output, row.condition);
-    const std::optional<OrderChoice>& safe = row.output->fail_safe.safe;
-    if (row.state != FailSafeState::PENDING || !opened_at_safe ||
-        choice == nullptr || !safe.has_value() || choice != &*safe) {
+    if (!opened_at_safe) {
         return;
     }
-    // The open's safe level is the write: a "fail-safe action taken"
-    // record, and nothing sent again at the device's return.
-    row.first_written = true;
-    row.state = FailSafeState::APPLIED;
+    const FailSafeState from = row.state;
+    const OrderChoice* const choice = action_of(*row.output, row.condition);
+    const std::optional<OrderChoice>& safe = row.output->fail_safe.safe;
+    if (from == FailSafeState::PENDING && !row.ending && choice != nullptr &&
+        safe.has_value() && choice == &*safe) {
+        // The open's safe level is the write: nothing is sent again at the
+        // device's return.
+        row.first_written = true;
+        row.state = FailSafeState::APPLIED;
+        ++row.attempt;  // as set_state's, without its STATE record (D-406)
+    }
+    // Whatever the row's state: the open moved the line, and nothing else
+    // says why (#640, D-399).
     journal(FailSafeRecord{.mono_ns = now,
                            .row = row_index,
                            .event = FailSafeEvent::REOPEN,
-                           .from = FailSafeState::PENDING,
-                           .to = FailSafeState::APPLIED,
+                           .from = from,
+                           .to = row.state,
+                           .condition = row.condition,
+                           .control = row.control});
+}
+
+void FailSafeTable::replaced(std::uint32_t row_index,
+                             std::int64_t now) noexcept {
+    const Row& row = rows_[row_index];
+    journal(FailSafeRecord{.mono_ns = now,
+                           .row = row_index,
+                           .event = FailSafeEvent::REPLACED,
+                           .from = row.state,
+                           .to = row.state,
                            .condition = row.condition,
                            .control = row.control});
 }
@@ -399,9 +462,14 @@ void FailSafeTable::limit_spent(std::uint32_t row_index,
     }
 }
 
-void FailSafeTable::order_accepted(std::uint32_t row_index,
-                                   std::int64_t now) noexcept {
+void FailSafeTable::order_accepted(std::uint32_t row_index, std::int64_t now,
+                                   std::uint8_t source) noexcept {
     Row& row = rows_[row_index];
+    if (source == SCADA_SOURCE_AUTO) {
+        // The output may now hold a level its controller set: if that
+        // controller is gone, no grace covers it (D-380).
+        row.grace_over = true;
+    }
     // Kept until rule 1 or 2 stops holding (the next `evaluate` clears it
     // if neither holds now), so that a request accepted in the cycle in
     // which control is first lost is written and the fail-safe write is not.

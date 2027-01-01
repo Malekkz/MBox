@@ -556,6 +556,9 @@ protected:
     std::string process_name = "drv-test";
     std::string driver_command = "SCADA_DRV_TEST_COMMAND";
     bool driver_heartbeat_ms = true;
+    // The driver's RLIMIT_NOFILE, soft and hard, for its next launch; 0:
+    // the test's own (#107 107-e2b).
+    std::uint64_t driver_nofile = 0;
     // The test's directory, with the tag database in it, on tmpfs
     // (/dev/shm), for a test that counts the page faults of a thread that
     // writes to the database (D-332). The test fails where /dev/shm is not
@@ -671,7 +674,8 @@ protected:
     // scada-tagd runs as `uid` through `command` (scada-test-as-user, the
     // uid and group, then scada-tagd), and the driver and the observer take
     // `uid` as scada-tagd's: a root test whose tag set names the users
-    // (the 300-device test, #108). Only start_tagd_on uses it.
+    // (the 300-device test, #108). start_tagd_on starts it so; a tag set
+    // the fixture writes names `uid` as scada-tagd's (#107 107-e2c).
     void run_tagd_as(uid_t uid, std::vector<std::string> command) {
         tagd_as_ = TagdUser{.uid = uid, .command = std::move(command)};
     }
@@ -700,8 +704,17 @@ protected:
     void start_tagd(const std::vector<ChannelTags>& channels,
                     const std::vector<std::string>& extra_tags = {}) {
         write_tag_set(channels, extra_tags);
+        if (tagd_as_.has_value()) {
+            // Readable by a scada-tagd that runs as another user.
+            std::filesystem::permissions(tag_set_path(),
+                                         std::filesystem::perms::others_read,
+                                         std::filesystem::perm_options::add);
+        }
         std::optional<RunningTagd> started =
-            scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
+            tagd_as_.has_value()
+                ? scada::test::tagd::ready_tagd_with(
+                      tagd_as_->command, tag_set_path(), base_.string())
+                : scada::test::tagd::ready_tagd(tag_set_path(), base_.string());
         if (!started.has_value()) {
             FAIL() << "scada-tagd did not start";
         }
@@ -816,7 +829,10 @@ protected:
             drv = command_from(driver_command.c_str(), all);
         }
         command.insert(command.end(), drv.begin(), drv.end());
-        auto driver = ChildProcess::start(command);
+        auto driver = ChildProcess::start(
+            command, scada::test::ChildOptions{.working_directory = {},
+                                               .descriptor_3 = -1,
+                                               .nofile = driver_nofile});
         if (!driver.has_value()) {
             ADD_FAILURE() << "the driver did not start";
         }
@@ -1276,8 +1292,8 @@ private:
                       std::to_string(HEARTBEAT_TIMEOUT.count())
                 : std::string();
         file << R"({"format": 1, "heartbeat_check_ms": 50, "processes": [)"
-             << R"({"name": "tagd", "uid": )" << uid << tagd_timeout << "}, "
-             << R"({"name": ")" << process_name << R"(", "uid": )"
+             << R"({"name": "tagd", "uid": )" << tagd_uid() << tagd_timeout
+             << "}, " << R"({"name": ")" << process_name << R"(", "uid": )"
              << (driver_user_.has_value() ? std::to_string(driver_user_->uid)
                                           : uid)
              << R"(, "heartbeat_timeout_ms": )" << HEARTBEAT_TIMEOUT.count()
@@ -1341,7 +1357,8 @@ private:
         }
         process = R"(, {"name": "cmd", "uid": )" + uid +
                   R"(, "heartbeat_timeout_ms": 600000})";
-        add_owner(owners, "cmd", false, LEAST_RING, "cmd");
+        add_owner(owners, "cmd", false, ring_for(requester_->tags.size()),
+                  "cmd");
         for (const auto& [name, type] : requester_->tags) {
             add_tag(tags, name, "cmd", type, false);
         }
@@ -1349,7 +1366,8 @@ private:
             process += R"(, {"name": "control", "uid": )" + uid +
                        R"(, "heartbeat_timeout_ms": )" +
                        std::to_string(requester_->control_timeout_ms) + "}";
-            add_owner(owners, "control", false, LEAST_RING, "control");
+            add_owner(owners, "control", false,
+                      ring_for(requester_->control_tags.size()), "control");
             for (const auto& [name, type] : requester_->control_tags) {
                 add_tag(tags, name, "control", type, false);
             }

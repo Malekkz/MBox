@@ -42,13 +42,14 @@ using detail::ProcessSignal;
 using detail::ProcessTags;
 using detail::SystemTagHandles;
 using detail::SystemTags;
+using Fault = SimBus::Fault;
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers): the times and counts are the test data
 
 constexpr std::int64_t LATENCY = MILLISECOND;
-// 11.1: at most once a second; not PERIOD_NS, so that a shorter period
-// fails the tests.
-constexpr std::int64_t PERIOD = SECOND;
+// 11.1: at most once every 10 s (D-389); not PERIOD_NS, so that a shorter
+// period fails the tests.
+constexpr std::int64_t PERIOD = 10 * SECOND;
 
 // One write a SystemTags made: the slot (its handle is its index) and the
 // value's bits, at the fake clock's time.
@@ -300,7 +301,7 @@ TEST(SystemTags, RestartsCarryTheirCount) {
     rig.bus.set(1, 0, 0, 5);
     rig.run_until(SECOND);
     rig.bus.set(1, 0, 0, 3);
-    rig.run_until(5 * SECOND);
+    rig.run_until(PERIOD + SECOND);
     const std::vector<Recorded> restarts =
         writes_of(rig.slot(DeviceSignal::RESTARTS));
     ASSERT_FALSE(restarts.empty());
@@ -310,10 +311,10 @@ TEST(SystemTags, RestartsCarryTheirCount) {
 TEST(SystemTags, ACounterIsWrittenAtMostOncePerPeriod) {
     Rig rig;
     rig.publish(true);
-    rig.run_until(5 * SECOND);
+    rig.run_until(5 * PERIOD);
     const std::vector<Recorded> requests =
         writes_of(rig.slot(DeviceSignal::REQUESTS));
-    // Five requests a second: written at 0 (9.1), then once a second.
+    // Five requests a second: written at 0 (9.1), then once a period.
     ASSERT_GE(requests.size(), 5U);
     for (std::size_t index = 1; index < requests.size(); ++index) {
         EXPECT_GE(requests[index].at_ns - requests[index - 1].at_ns, PERIOD)
@@ -336,9 +337,62 @@ TEST(SystemTags, AStateIsWrittenInTheStepThatChangedIt) {
     EXPECT_LT(states.back().at_ns, PERIOD / 10);
 }
 
+// The writes of `signal` of device 0 after `fault` from 1 s to 2 s, all
+// before the counters fall due again (D-389).
+std::vector<Recorded> written_after(Fault fault, DeviceSignal signal,
+                                    DeviceSignal held) {
+    Rig rig;
+    rig.publish(true);
+    rig.run_until(SECOND);
+    recorder().writes.clear();
+    const std::int64_t due = rig.system.next_due_ns();
+    rig.bus.fault(1, fault);
+    rig.run_until(2 * SECOND);
+    EXPECT_LT(rig.clock.monotonic_ns(), due);
+    // The counter that moved with it waits for the period.
+    EXPECT_TRUE(writes_of(rig.slot(held)).empty());
+    return writes_of(rig.slot(signal));
+}
+
+TEST(SystemTags, LastStatusIsWrittenInTheStepThatChangedIt) {
+    // D-389: it goes with the states, not with the counters. A busy
+    // answer sets it, and counts a refusal, which waits.
+    const std::vector<Recorded> status = written_after(
+        Fault::BUSY, DeviceSignal::LAST_STATUS, DeviceSignal::REFUSALS);
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_EQ(std::bit_cast<std::int64_t>(status.front().bits),
+              static_cast<std::int64_t>(BUSY_CODE));
+}
+
+TEST(SystemTags, PointsAbsentIsWrittenInTheStepThatChangedIt) {
+    // D-389: a quality state, written as it changes; the requests wait.
+    const std::vector<Recorded> absent = written_after(
+        Fault::ABSENT, DeviceSignal::POINTS_ABSENT, DeviceSignal::REQUESTS);
+    ASSERT_EQ(absent.size(), 1U);
+    EXPECT_GT(absent.front().bits, 0U);
+}
+
+TEST(SystemTags, TheCountersAndLastOkTimeWaitTenSeconds) {
+    // D-389: nothing of a counter, `last_ok_time` or an average before
+    // the period, and all of them at it.
+    Rig rig;
+    rig.publish(true);
+    recorder().writes.clear();
+    rig.run_until(PERIOD - MILLISECOND);
+    for (const DeviceSignal signal :
+         {DeviceSignal::REQUESTS, DeviceSignal::LAST_OK_TIME,
+          DeviceSignal::RESPONSE_MS}) {
+        EXPECT_TRUE(writes_of(rig.slot(signal)).empty())
+            << static_cast<int>(signal);
+    }
+    rig.run_until(PERIOD);
+    EXPECT_EQ(writes_of(rig.slot(DeviceSignal::REQUESTS)).size(), 1U);
+    EXPECT_EQ(writes_of(rig.slot(DeviceSignal::LAST_OK_TIME)).size(), 1U);
+}
+
 TEST(SystemTags, AnUnchangedValueIsNotWrittenAgain) {
     Rig rig;
-    rig.run_until(3 * SECOND);
+    rig.run_until(PERIOD);  // its last step writes the counters
     recorder().writes.clear();
     // No step: no device count, time or state changed. Only the channel's
     // rate and achieved periods, which move with the time alone, may be
@@ -382,10 +436,32 @@ TEST(SystemTags, TheStopWritesTheValuesThePeriodHeldBack) {
     const std::vector<Recorded> after = writes_of(slot);
     ASSERT_EQ(after.size(), 1U);
     EXPECT_EQ(after.front().bits, sent);
-    // No state: the engine still says CONNECTED.
+    // No state: the engine still says CONNECTED. `last_status` and
+    // `points_absent` are not held back, and did not change (D-389).
     EXPECT_TRUE(writes_of(rig.slot(DeviceSignal::STATE)).empty());
     EXPECT_TRUE(
         writes_of(static_cast<std::uint32_t>(ChannelSignal::STATE)).empty());
+}
+
+TEST(SystemTags, TheStopWritesALastStatusNoPublishSaw) {
+    // D-389: `flush` writes `last_status` and `points_absent` too, which a
+    // step after the last publish may have changed.
+    Rig rig;
+    rig.publish(true);
+    rig.run_until(SECOND);
+    rig.bus.fault(1, Fault::BUSY);
+    while (rig.engine.device_counts(0).refusals == 0) {
+        rig.clock.advance_to(rig.engine.step());
+    }
+    recorder().writes.clear();
+    recorder().now_ns = rig.clock.monotonic_ns();
+    EXPECT_TRUE(
+        rig.system.flush(rig.engine, rig.channel, rig.clock.monotonic_ns()));
+    const std::vector<Recorded> status =
+        writes_of(rig.slot(DeviceSignal::LAST_STATUS));
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_EQ(std::bit_cast<std::int64_t>(status.front().bits),
+              static_cast<std::int64_t>(BUSY_CODE));
 }
 
 TEST(SystemTags, TheStopLeavesEveryStateNotConnected) {
@@ -432,7 +508,7 @@ double last_double(std::uint32_t slot) {
 TEST(SystemTags, ThePeriodIsWrittenInTenthsAndTheStopEndsAPacingLimit) {
     Rig rig(paced_channel(), 1);
     rig.publish(true);
-    rig.run_until(3 * SECOND);
+    rig.run_until(PERIOD + SECOND);
     const std::int64_t now = rig.clock.monotonic_ns();
     ASSERT_TRUE(rig.engine.scheduler().pacing_limited(0, now));
     const std::uint32_t limited = rig.slot(DeviceSignal::PACING_LIMITED);

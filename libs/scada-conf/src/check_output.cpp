@@ -373,13 +373,14 @@ private:
     // The code of a diagnostic; a reason if refused.
     [[nodiscard]] const char* code(std::string_view text,
                                    Diagnostic& diagnostic) {
-        // A check's codes have three digits; a validation report's three or
-        // four (CF-1012).
-        const bool size_ok = text.size() == CODE_BYTES ||
-                             (report_mode_ && text.size() == CODE_BYTES + 1);
+        // Three or four digits (CF-1012 in a validation report, CW-1015 from
+        // a check); which codes are taken is decided below, for a check by
+        // `check_code_allowed`, which admits one code of four digits.
+        const bool size_ok =
+            text.size() == CODE_BYTES || text.size() == CODE_BYTES + 1;
         if (!size_ok ||
             (!text.starts_with("CF-") && !text.starts_with("CW-"))) {
-            return "a code that is not CF-NNN or CW-NNN";
+            return "a code that is not CF-NNN(N) or CW-NNN(N)";
         }
         const std::string_view digits = text.substr(3);
         std::uint16_t number = 0;
@@ -387,7 +388,7 @@ private:
             digits.data(), digits.data() + digits.size(), number);
         if (result.ec != std::errc() || digits.front() == '0' ||
             result.ptr != digits.data() + digits.size()) {
-            return "a code that is not CF-NNN or CW-NNN";
+            return "a code that is not CF-NNN(N) or CW-NNN(N)";
         }
         const bool error = text[1] == 'F';
         if (report_mode_
@@ -595,7 +596,8 @@ bool check_code_allowed(std::uint16_t code, Severity severity) noexcept {
     return severity == Severity::WARNING &&
            (code == CHECK_PACING_WARNING_CODE ||
             code == CHECK_LINE_TIME_WARNING_CODE ||
-            code == CHECK_NO_PROBE_WARNING_CODE);
+            code == CHECK_NO_PROBE_WARNING_CODE ||
+            code == CHECK_UNIT_LIMITS_WARNING_CODE);
 }
 
 std::string validation_report_lines(const Report& report) {

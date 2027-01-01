@@ -211,7 +211,7 @@ protected:
                             OWNER_READ_WRITE));
         // NOLINTEND(cppcoreguidelines-pro-type-vararg)
         const driver::SystemClock clock;
-        const IoHal hal(clock, nullptr);
+        const IoHal hal(clock, IoHal::CHECK);
         const std::vector<std::string_view> arguments{"--check"};
         Ran ran;
         ran.status = driver::run_check(
@@ -269,6 +269,36 @@ TEST_F(IoCheckMode, AChipLabelTooLongIsCf669) {
         << ran.out;
 }
 
+// `filter` and `clamp` are accepted at stage 7: CF-670 (D-405) is
+// withdrawn, since the framework applies both (D-412).
+TEST_F(IoCheckMode, AFilterAndAClampAreAccepted) {
+    for (const char* keys : {"filter: 500ms", "clamp: [0, 5]"}) {
+        SCOPED_TRACE(keys);
+        const Ran ran = check(io_tree(
+            SIM, std::string("          - { name: level, address: { channel: "
+                             "in_voltage0, ") +
+                     keys + " } }\n"));
+        EXPECT_EQ(ran.status, driver::CHECK_ACCEPTED) << ran.err << ran.out;
+        EXPECT_EQ(ran.out.find("CF-670"), std::string::npos) << ran.out;
+    }
+}
+
+// CF-672 (#664) reaches stage 7 the same way: `invert` on a scada-io line,
+// placed at the key.
+TEST_F(IoCheckMode, AnInvertedLineIsCf672) {
+    const Ran ran = check(
+        io_tree(SIM,
+                "          - { name: button, invert: true, address: { line: 3, "
+                "direction: input } }\n"));
+    EXPECT_EQ(ran.status, driver::CHECK_REFUSED) << ran.err;
+    EXPECT_TRUE(ran.out.starts_with("CF-672\tdrivers/modbus/c1.yaml\t"))
+        << ran.out;
+    EXPECT_NE(ran.out.find("button: invert is not used on scada-io lines; "
+                           "use active_low"),
+              std::string::npos)
+        << ran.out;
+}
+
 // CF-663 (B.2): an output line that no output targets.
 TEST_F(IoCheckMode, AnOutputLineNoOutputTargetsIsCf663) {
     const Ran ran = check(io_tree(
@@ -316,18 +346,24 @@ TEST_F(IoCheckMode, GpioAndIioChannelsAreCheckedWithoutTheirDevices) {
     EXPECT_EQ(iio.status, driver::CHECK_ACCEPTED) << iio.err << iio.out;
 }
 
-// A tree with a local output is accepted by the check, as R-22 requires
-// (the compile and the check mode refuse nothing for it). scada-io's start
-// accepts the simulator's too, and serves it (`IoOutputs` in
-// scada-driver-scan-integration-test); an output on a backend that is not
-// run is still refused there (`io-outputs-not-served`, D-355), which is what
-// is left of D-358's gap.
-TEST_F(IoCheckMode, ATreeWithALocalOutputIsAccepted) {
+// A tree with a simulator output is accepted by the check, as R-22
+// requires, and scada-io's start serves it (`IoOutputs` in
+// scada-driver-scan-integration-test), and so is a `gpio` one (D-411), but
+// with `scan: helper`: CF-671 at its target line (D-305), so it is not
+// committed; scada-io's start runs such a channel of an older tree as not
+// run (`io-outputs-not-served`).
+TEST_F(IoCheckMode, OutputsAreAcceptedButOnAHelperChannel) {
     const Ran simulator = check(lamp_tree(SIM, true));
     EXPECT_EQ(simulator.status, driver::CHECK_ACCEPTED)
         << simulator.err << simulator.out;
     const Ran gpio = check(lamp_tree("backend: gpio, chip: board", true));
-    EXPECT_EQ(gpio.status, driver::CHECK_ACCEPTED) << gpio.err << gpio.out;
+    EXPECT_EQ(gpio.status, SCADA_IO_GPIO_V2 != 0 ? driver::CHECK_ACCEPTED
+                                                 : driver::CHECK_REFUSED)
+        << gpio.err << gpio.out;
+    const Ran helper =
+        check(lamp_tree("backend: gpio, chip: board, scan: helper", true));
+    EXPECT_EQ(helper.status, driver::CHECK_REFUSED) << helper.err << helper.out;
+    EXPECT_TRUE(helper.out.starts_with("CF-671\t")) << helper.out;
 }
 
 // run_process takes `--check` before anything else and passes it to the
@@ -376,6 +412,30 @@ TEST_F(IoCheckMode, ScadaIoCheckReadsDescriptorThree) {
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), driver::CHECK_REFUSED);
     EXPECT_TRUE(read_whole(out_path).starts_with("CF-666\t"))
+        << read_whole(out_path);
+}
+
+// `scada-io --check` itself, through run_process, refuses a gpio output on a
+// helper channel (CF-671): its HAL is the check mode's, not the run-time one,
+// which would accept the tree and mark the channel not run (D-305).
+TEST_F(IoCheckMode, ScadaIoCheckRefusesAHelpersOutputAsCf671) {
+    const Fd source = input(expanded_text(
+        lamp_tree("backend: gpio, chip: board, scan: helper", true)));
+    ASSERT_TRUE(source.valid());
+    const fs::path out_path = dir() / "gpio-output-out";
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd out(::open(out_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC,
+                        OWNER_READ_WRITE));
+    ASSERT_TRUE(out.valid());
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        check_in_child(source.get(), out.get());
+    }
+    const int status = wait_status(child);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), driver::CHECK_REFUSED);
+    EXPECT_TRUE(read_whole(out_path).starts_with("CF-671\t"))
         << read_whole(out_path);
 }
 

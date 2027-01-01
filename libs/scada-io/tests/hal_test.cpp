@@ -256,6 +256,68 @@ TEST(IoHal, ASimulatorInputChangesAtItsDebounce) {
     EXPECT_EQ(read(exact)[0], 0);
 }
 
+// Point 0 written `ordered`, by a fail-safe write if `safe`: the level then
+// on the wire is its inverse, the line being `active_low`.
+::testing::AssertionResult wire_after(Opened& opened, bool ordered, bool safe) {
+    const driver::CompiledChannel& channel =
+        opened.compiled.config.channels.at(0);
+    const std::array<HalWrite, 1> write{
+        HalWrite{.point = 0, .value = driver::raw_bool(ordered)}};
+    std::array<HalWriteResult, 1> results{};
+    const HalStatus status =
+        safe
+            ? opened.hal->set_safe_state(channel, *opened.state, write, results)
+            : opened.hal->write_outputs(channel, *opened.state, write, results);
+    if (status != HalStatus::OK || level(opened, 0) != !ordered) {
+        return ::testing::AssertionFailure()
+               << "ordered " << ordered << (safe ? ", a fail-safe write" : "");
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// `active_low` on the simulator, as on a gpio line (#664, CS B.3): the
+// level on the wire is the inverse of what is ordered, at the open's safe
+// placement, on a write and on a fail-safe write.
+TEST(IoHal, AnActiveLowSimulatorOutputIsInvertedOnTheWire) {
+    Opened opened;
+    opened.compiled = compile_io(test::io_tree(
+        "backend: simulator",
+        "          - { name: lamp, access: rw, storage: volatile, address: { "
+        "line: 2, direction: output, at_start: safe, active_low: true } }\n",
+        "  - { name: lamp_cmd, area: a, safe_state: on, kind: single, "
+        "target: d1.lamp, no_feedback: true }\n"));
+    ASSERT_TRUE(opened.compiled.status.ok()) << opened.compiled.errors;
+    const driver::CompiledChannel& channel =
+        opened.compiled.config.channels.at(0);
+    opened.hal = std::make_unique<IoHal>(opened.clock);
+    ASSERT_EQ(opened.hal->open_channel(channel, driver::OpenKind::START,
+                                       opened.state),
+              HalStatus::OK);
+    EXPECT_EQ(level(opened, 0), false);  // safe state on: low on the wire
+    EXPECT_TRUE(wire_after(opened, true, false));
+    EXPECT_TRUE(wire_after(opened, false, false));
+    EXPECT_TRUE(wire_after(opened, true, true));  // the fail-safe write
+}
+
+// And an input: its line at 1 reads 0 where it is `active_low`.
+TEST(IoHal, AnActiveLowSimulatorInputReadsInverted) {
+    Opened opened;
+    opened.compiled = compile_io(test::io_tree(
+        "backend: simulator",
+        "          - { name: low, address: { line: 1, direction: input, "
+        "active_low: true, profile: { type: constant, value: 1 } } }\n"
+        "          - { name: plain, address: { line: 4, direction: input, "
+        "profile: { type: constant, value: 1 } } }\n"));
+    ASSERT_TRUE(opened.compiled.status.ok()) << opened.compiled.errors;
+    opened.hal = std::make_unique<IoHal>(opened.clock);
+    ASSERT_EQ(opened.hal->open_channel(opened.compiled.config.channels.at(0),
+                                       driver::OpenKind::START, opened.state),
+              HalStatus::OK);
+    const std::array<double, 4> values = read(opened);
+    EXPECT_EQ(values[0], 0.0);
+    EXPECT_EQ(values[1], 1.0);
+}
+
 TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
     Opened opened;
     open(opened);
@@ -288,11 +350,13 @@ TEST(IoHal, TheWritesOfBothCallsAreStoredOnOutputLinesOnly) {
     opened.hal->close_channel(channel, *opened.state);
 }
 
-// `iio` (107-h); the `gpio` backend's own refusals are gpio_backend_test's.
+#if !SCADA_IO_GPIO_V2
+// `gpio` where <linux/gpio.h> has no version 2 (D-345); the backend's own
+// refusals are gpio_backend_test's, the `iio` backend's iio_backend_test's.
 TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
     const IoCompiled compiled = compile_io(test::io_tree(
-        "backend: iio, device: adc0",
-        "          - { name: v, address: { channel: in_voltage0 } }\n"));
+        "backend: gpio, chip: board",
+        "          - { name: b, address: { line: 1, direction: input } }\n"));
     ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
     const TestClock clock;
     const IoHal hal(clock);
@@ -302,6 +366,7 @@ TEST(IoHal, AChannelOfABackendNotBuiltFailsToOpen) {
               HalStatus::FAILED);
     EXPECT_EQ(state, nullptr);
 }
+#endif
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 

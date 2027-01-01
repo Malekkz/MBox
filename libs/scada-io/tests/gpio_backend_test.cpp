@@ -1,20 +1,18 @@
-// The `gpio` backend, inputs only (driver interface contract 13;
+// The `gpio` backend's inputs (driver interface contract 13;
 // configuration schemas contract annex B; #107 slice 107-g, D-345), on a
 // kernel the test makes up (`gpio_fake_kernel.h`): the chip found by its
 // label, what the backend does when the kernel lacks what it needs, the
 // line requests and their settings, the read of the cycle, and the release
 // of every line.
 
+#include "gpio_backend.h"
 #include "gpio_fake_kernel.h"
+#include "gpio_fixture.h"
 #include "gpio_uapi.h"
 #include "io_fixture.h"
-#include "scada/common/log.h"
-#include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/driver/compiled.h"
-#include "scada/driver/exchange.h"
 #include "scada/driver/hal.h"
-#include "scada/driver/raw_value.h"
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
 #include "scada/io/gpio_kernel.h"
@@ -31,12 +29,12 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <ostream>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -45,130 +43,16 @@ namespace {
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 
-using driver::DeliveredSample;
 using driver::HalChannelState;
 using driver::HalStatus;
 using driver::HalWrite;
 using driver::HalWriteResult;
-using test::compile_io;
 using test::FakeChip;
 using test::FakeKernel;
-using test::IoCompiled;
-using test::TestClock;
-
-constexpr std::string_view CHANNEL = "backend: gpio, chip: board";
-
-// The records a logger delivered, each as "LEVEL|message|KEY=value|...".
-class Records {
-public:
-    void add(std::string line) {
-        const std::lock_guard<std::mutex> hold(mutex_);
-        lines_.push_back(std::move(line));
-    }
-    [[nodiscard]] std::vector<std::string> lines() const {
-        const std::lock_guard<std::mutex> hold(mutex_);
-        return lines_;
-    }
-    [[nodiscard]] std::size_t count(std::string_view part) const {
-        std::size_t found = 0;
-        for (const std::string& line : lines()) {
-            if (line.find(part) != std::string::npos) {
-                ++found;
-            }
-        }
-        return found;
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::vector<std::string> lines_;
-};
-
-class RecordsSink final : public LogSink {
-public:
-    explicit RecordsSink(Records& records) : records_(&records) {}
-    [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        try {
-            std::string line = std::to_string(static_cast<int>(record.level)) +
-                               "|" + std::string(record.message);
-            for (const LogField& field : record.fields) {
-                line.append("|").append(field.key).append("=").append(
-                    field.value);
-            }
-            records_->add(std::move(line));
-        } catch (...) {
-            return {StatusCode::RESOURCE_EXHAUSTED, "no memory"};
-        }
-        return {};
-    }
-
-private:
-    Records* records_;
-};
-
-// A whole tree, for a fixture.
-struct Tree {
-    std::string yaml;
-};
-
-// A channel of `points` on the chip `board`, compiled, and an I/O HAL on
-// the fake kernel whose records go to `records` once `logger` is reset.
-struct Fixture {
-    explicit Fixture(std::string_view points,
-                     std::string_view channel = CHANNEL)
-        : Fixture(Tree{test::io_tree(channel, points)}) {}
-
-    explicit Fixture(
-        const Tree& tree,
-        std::optional<std::int64_t> scan_period_ns = std::nullopt) {
-        compiled = compile_io(tree.yaml, scan_period_ns);
-        Result<Logger> made =
-            Logger::create(std::make_unique<RecordsSink>(records),
-                           LoggerOptions{.component = "scada-io-test",
-                                         .min_level = LogLevel::DEBUG});
-        if (made.ok()) {
-            logger.emplace(std::move(made).value());
-        }
-        hal = std::make_unique<IoHal>(clock, logger ? &*logger : nullptr,
-                                      sim::SimWriter::IO, &kernel);
-    }
-
-    [[nodiscard]] const driver::CompiledChannel& channel() const {
-        return compiled.config.channels.at(0);
-    }
-
-    HalStatus open() {
-        return hal->open_channel(channel(), driver::OpenKind::START, state);
-    }
-
-    // The samples of one read, by point index; empty on FAILED.
-    std::map<std::uint32_t, bool> read(HalStatus& status) const {
-        std::array<DeliveredSample, 256> storage{};
-        driver::SampleSink sink(storage);
-        status = hal->read_inputs(channel(), *state, sink);
-        std::map<std::uint32_t, bool> out;
-        for (const DeliveredSample& each : sink.samples()) {
-            out[each.point] = each.sample.raw.number_u != 0;
-        }
-        return out;
-    }
-
-    // Every record so far; the logger is gone afterwards.
-    std::vector<std::string> records_now() {
-        logger.reset();
-        return records.lines();
-    }
-
-    // NOLINTBEGIN(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes): a test's fixture, read and set by the test
-    TestClock clock;
-    FakeKernel kernel;
-    Records records;
-    std::optional<Logger> logger;
-    IoCompiled compiled;
-    std::unique_ptr<IoHal> hal;
-    std::unique_ptr<HalChannelState> state;
-    // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes)
-};
+using test::Fixture;
+using test::GPIO_CHANNEL;
+using test::input;
+using test::Tree;
 
 // The flags and debounce period of each of `count` lines from offset 0 of
 // the first chip, as the requests that hold them give them.
@@ -194,18 +78,6 @@ std::vector<std::uint32_t> request_sizes(const FakeKernel& kernel) {
         out.push_back(each.num_lines);
     }
     return out;
-}
-
-std::string input(std::string_view name, std::string_view line,
-                  std::string_view more = {}) {
-    std::string text = "          - { name: ";
-    text += name;
-    text += ", address: { line: ";
-    text += line;
-    text += ", direction: input";
-    text += more;
-    text += " } }\n";
-    return text;
 }
 
 std::size_t count_in(const std::vector<std::string>& lines,
@@ -248,6 +120,33 @@ TEST(GpioBackend, TheInputsOfAChipFoundByItsLabelAreRequested) {
     ASSERT_EQ(fixture.kernel.requests_made.size(), 1U);
     EXPECT_EQ(gpio::name_of(fixture.kernel.requests_made[0].consumer),
               "scada-io");
+}
+
+// A channel the gpio backend is given that is not one of its own is refused
+// for good (#675): its binding will not change while the process runs.
+TEST(GpioBackend, AChannelNotOfTheBackendIsRefused) {
+    const Fixture fixture(input("a", "1"), "backend: simulator");
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    std::unique_ptr<driver::HalChannelState> state;
+    const detail::GpioOpened opened = detail::gpio_open(
+        fixture.kernel, fixture.channel(), driver::OpenKind::START, state);
+    EXPECT_EQ(opened.status, HalStatus::REFUSED);
+    EXPECT_EQ(opened.reason, "not a gpio channel");
+    EXPECT_EQ(state, nullptr);
+}
+
+// A chip being registered lacks its `dev` for a moment: FAILED, which the
+// back-off retries, and the retry opens once every chip has it (#675).
+TEST(GpioBackend, AChipWithoutItsDeviceYetIsRetriedAndOpened) {
+    Fixture fixture(THREE_INPUTS);
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    two_chips(fixture.kernel);
+    fixture.kernel.support_is = gpio::Support::SOME_WITHOUT_CDEV;
+    EXPECT_EQ(fixture.open(), HalStatus::FAILED);
+    EXPECT_EQ(fixture.state, nullptr);
+    fixture.kernel.support_is = gpio::Support::OK;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // Its reads follow the lines, by the point's index within the channel;
@@ -466,7 +365,8 @@ class GpioOpenFails : public ::testing::TestWithParam<OpenCase> {};
 
 TEST_P(GpioOpenFails, NothingIsLeftHeldAndTheReasonIsRecorded) {
     const OpenCase& each = GetParam();
-    Fixture fixture(each.points, each.channel.empty() ? CHANNEL : each.channel);
+    Fixture fixture(each.points,
+                    each.channel.empty() ? GPIO_CHANNEL : each.channel);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     if (each.after_compile != nullptr) {
         each.after_compile(fixture.compiled.config);
@@ -486,25 +386,33 @@ INSTANTIATE_TEST_SUITE_P(
                  [](FakeKernel& kernel) {
                      kernel.support_is = gpio::Support::NO_GPIO;
                  },
-                 HalStatus::FAILED, "the kernel has no GPIO"},
+                 HalStatus::REFUSED, "the kernel has no GPIO"},
         OpenCase{"NoCharacterDevice", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      kernel.support_is = gpio::Support::NO_CDEV;
                      board_of_8(kernel);
                  },
-                 HalStatus::FAILED, "has no character device"},
+                 HalStatus::REFUSED, "has no character device"},
+        // Some chips have their `dev` and one not: one being registered,
+        // which a retry may find (#675).
+        OpenCase{"SomeChipsWithoutTheirDevice", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     kernel.support_is = gpio::Support::SOME_WITHOUT_CDEV;
+                     board_of_8(kernel);
+                 },
+                 HalStatus::FAILED, "has no character device yet"},
         OpenCase{"NoVersion2", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      board_of_8(kernel);
                      kernel.line_info_error = ENOTTY;
                  },
-                 HalStatus::FAILED, "no version 2"},
+                 HalStatus::REFUSED, "no version 2"},
         OpenCase{"NoVersion2ByName", input("a", "line1"), "",
                  [](FakeKernel& kernel) {
                      board_of_8(kernel);
                      kernel.line_info_error = EINVAL;
                  },
-                 HalStatus::FAILED, "no version 2"},
+                 HalStatus::REFUSED, "no version 2"},
         OpenCase{"NoChipOfTheLabel", input("a", "1"), "",
                  [](FakeKernel& kernel) {
                      kernel.add_chip("gpiochip0", "other", 8);
@@ -546,7 +454,7 @@ INSTANTIATE_TEST_SUITE_P(
                  input("a", "1"),
                  "",
                  board_of_8,
-                 HalStatus::FAILED,
+                 HalStatus::REFUSED,
                  "the chip label has more than 31 bytes, the kernel's limit",
                  {},
                  lengthen_chip_label},
@@ -569,6 +477,18 @@ INSTANTIATE_TEST_SUITE_P(
                  },
                  HalStatus::FAILED,
                  "may not be requested: EACCES (the device's group or "
+                 "permissions)",
+                 "a"},
+        // EPERM too: an administrator may grant it while the unit runs, so
+        // it stays FAILED (#675).
+        OpenCase{"NotPermittedByThePolicy", input("a", "1"), "",
+                 [](FakeKernel& kernel) {
+                     board_of_8(kernel);
+                     kernel.request_error = EPERM;
+                     kernel.requests_refused = 2;
+                 },
+                 HalStatus::FAILED,
+                 "may not be requested: EPERM (the device's group or "
                  "permissions)",
                  "a"},
         // A refused debounce is retried without it (D-350); a retry refused
@@ -603,24 +523,7 @@ INSTANTIATE_TEST_SUITE_P(
                      kernel.requests_refused = 2;
                  },
                  HalStatus::FAILED, "the lines could not be requested: ENXIO",
-                 "a"},
-        OpenCase{"AChipNotMemoryMapped", input("a", "1"), "",
-                 [](FakeKernel& kernel) {
-                     board_of_8(kernel);
-                     kernel.chip_model[0].placement = gpio::Placement::OTHER;
-                 },
-                 HalStatus::FAILED,
-                 "gpiochip0 is not memory-mapped, or its bus is unknown: it "
-                 "needs a helper thread (DI 13.1)"},
-        OpenCase{"AChipOfAnUnknownBus", input("a", "1"), "",
-                 [](FakeKernel& kernel) {
-                     board_of_8(kernel);
-                     kernel.chip_model[0].placement = gpio::Placement::UNKNOWN;
-                 },
-                 HalStatus::FAILED, "it needs a helper thread"},
-        OpenCase{"ScanByAHelper", input("a", "1"),
-                 "backend: gpio, chip: board, scan: helper", board_of_8,
-                 HalStatus::FAILED, "scan: helper needs a helper thread"}),
+                 "a"}),
     [](const ::testing::TestParamInfo<OpenCase>& param) {
         return param.param.name;
     });
@@ -659,15 +562,131 @@ TEST(GpioBackend, AnOpenEndsTheReason) {
     EXPECT_EQ(count_in(fixture.records_now(), "gpio channel not opened"), 2U);
 }
 
-// A chip whose lines were declared `every_cycle` is read on the scan
-// thread whatever its bus says (B.1, CW-660).
-TEST(GpioBackend, EveryCycleIsTakenAsGiven) {
-    Fixture fixture(input("a", "1"),
-                    "backend: gpio, chip: board, scan: every_cycle");
+// Placement (DI 13.1, 13.5; #107 slice 107-f3, D-407). Every channel of
+// inputs opens, whatever its `scan` and its chip's bus (one with outputs on
+// a helper is D-411's, `gpio_unserved_test.cpp`): the thread follows `scan`
+// (`every_cycle` taken as given, B.1 and CW-660; `auto` a helper unless the
+// chip and every device above it are on the platform bus), the call bound
+// follows the chip's bus, and a bus that could not be read counts as off
+// the platform. The channel reads as before.
+struct PlacementCase {
+    const char* name;
+    std::string_view channel;
+    gpio::Bus chip;
+    bool helper;
+    driver::PlacementReason reason;
+    std::int64_t call_bound_ns;
+};
+
+class GpioPlacement : public ::testing::TestWithParam<PlacementCase> {};
+
+TEST_P(GpioPlacement, FollowsTheScanAndTheChipsBus) {
+    const PlacementCase& wanted = GetParam();
+    Fixture fixture(input("a", "1"), wanted.channel);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     board_of_8(fixture.kernel);
-    fixture.kernel.chip_model[0].placement = gpio::Placement::OTHER;
-    EXPECT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.chip_model[0].bus = wanted.chip;
+    fixture.kernel.chip_model[0].lines[1].high = true;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const driver::HalPlacement placement =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_EQ(placement.helper, wanted.helper);
+    EXPECT_EQ(placement.reason, wanted.reason);
+    EXPECT_EQ(placement.call_bound_ns, wanted.call_bound_ns);
+    EXPECT_EQ(placement.bus, wanted.chip);
+    HalStatus status = HalStatus::FAILED;
+    EXPECT_EQ(fixture.read(status), (std::map<std::uint32_t, bool>{{0, true}}));
+    EXPECT_EQ(status, HalStatus::OK);
+    EXPECT_EQ(count_in(fixture.records_now(), "gpio channel not opened"), 0U);
+}
+
+constexpr std::string_view AUTO = "backend: gpio, chip: board";
+constexpr std::string_view EVERY_CYCLE =
+    "backend: gpio, chip: board, scan: every_cycle";
+constexpr std::string_view HELPER = "backend: gpio, chip: board, scan: helper";
+constexpr std::int64_t ON_BOUND = GPIO_PLATFORM_CALL_BOUND_NS;
+constexpr std::int64_t OFF_BOUND = GPIO_OFF_PLATFORM_CALL_BOUND_NS;
+using Reason = driver::PlacementReason;
+using Bus = gpio::Bus;
+
+INSTANTIATE_TEST_SUITE_P(
+    EachScanAndBus, GpioPlacement,
+    ::testing::Values(
+        PlacementCase{"AutoOnThePlatform", AUTO, Bus::PLATFORM, false,
+                      Reason::AUTO_PLATFORM, ON_BOUND},
+        PlacementCase{"AutoOnI2c", AUTO, Bus::I2C, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnSpi", AUTO, Bus::SPI, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnUsb", AUTO, Bus::USB, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnAnotherBus", AUTO, Bus::OTHER, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"AutoOnAnUnknownBus", AUTO, Bus::UNKNOWN, true,
+                      Reason::AUTO_OFF_PLATFORM, OFF_BOUND},
+        PlacementCase{"EveryCycleOnThePlatform", EVERY_CYCLE, Bus::PLATFORM,
+                      false, Reason::SCAN_EXPLICIT, ON_BOUND},
+        PlacementCase{"EveryCycleOnI2c", EVERY_CYCLE, Bus::I2C, false,
+                      Reason::SCAN_EXPLICIT, OFF_BOUND},
+        PlacementCase{"EveryCycleOnAnUnknownBus", EVERY_CYCLE, Bus::UNKNOWN,
+                      false, Reason::SCAN_EXPLICIT, OFF_BOUND},
+        PlacementCase{"HelperOnThePlatform", HELPER, Bus::PLATFORM, true,
+                      Reason::HELPER_EXPLICIT, ON_BOUND},
+        PlacementCase{"HelperOnSpi", HELPER, Bus::SPI, true,
+                      Reason::HELPER_EXPLICIT, OFF_BOUND},
+        PlacementCase{"HelperOnAnUnknownBus", HELPER, Bus::UNKNOWN, true,
+                      Reason::HELPER_EXPLICIT, OFF_BOUND}),
+    [](const ::testing::TestParamInfo<PlacementCase>& param) {
+        return std::string(param.param.name);
+    });
+
+// The open asks the kernel for the chip's bus once; `placement` answers
+// from the state, with no call of the kernel at all (13.5).
+TEST(GpioBackend, APlacementAsksTheKernelNothing) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    fixture.kernel.chip_model[0].bus = gpio::Bus::I2C;
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    // Every call of the kernel the fake counts, the bus looks first.
+    const auto calls = [&fixture] {
+        return std::tuple(fixture.kernel.buses_asked,
+                          fixture.kernel.requests_made.size(),
+                          fixture.kernel.reads, fixture.kernel.open_chips);
+    };
+    const auto at_open = calls();
+    EXPECT_EQ(std::get<0>(at_open), 1U);
+    int helpers = 0;
+    for (int each = 0; each < 3; ++each) {
+        helpers += static_cast<int>(
+            fixture.hal->placement(fixture.channel(), *fixture.state).helper);
+    }
+    EXPECT_EQ(helpers, 3);
+    EXPECT_EQ(calls(), at_open);
+}
+
+// The answer is the open's until the channel is opened again: a chip seen
+// on the platform bus stays on the scan thread, whatever a later look would
+// say; the next open looks again.
+TEST(GpioBackend, APlacementIsFixedUntilTheNextOpen) {
+    Fixture fixture(input("a", "1"));
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    board_of_8(fixture.kernel);
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    fixture.kernel.chip_model[0].bus = gpio::Bus::I2C;
+    const driver::HalPlacement first =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_FALSE(first.helper);
+    EXPECT_EQ(first.reason, driver::PlacementReason::AUTO_PLATFORM);
+    EXPECT_EQ(first.call_bound_ns, GPIO_PLATFORM_CALL_BOUND_NS);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
+    fixture.state.reset();
+    ASSERT_EQ(fixture.open(), HalStatus::OK);
+    const driver::HalPlacement again =
+        fixture.hal->placement(fixture.channel(), *fixture.state);
+    EXPECT_TRUE(again.helper);
+    EXPECT_EQ(again.reason, driver::PlacementReason::AUTO_OFF_PLATFORM);
+    EXPECT_EQ(again.call_bound_ns, GPIO_OFF_PLATFORM_CALL_BOUND_NS);
 }
 
 // A read that fails gives no sample at all, also when an earlier request
@@ -860,10 +879,10 @@ TEST(GpioBackend, ADebounceOfZeroRefusedIsAskedWithNone) {
 // of the file, and a note when a duration is shorter than it (the
 // committee's Q6).
 TEST(GpioBackend, TheRecordGivesEachDurationAndANoteBelowTheScanPeriod) {
-    Fixture fixture(
-        Tree{test::io_tree(CHANNEL, input("a", "1", ", debounce: 5ms") +
-                                        input("b", "2", ", debounce: 60ms"))},
-        50 * NS_MS);
+    Fixture fixture(Tree{test::io_tree(
+                        GPIO_CHANNEL, input("a", "1", ", debounce: 5ms") +
+                                          input("b", "2", ", debounce: 60ms"))},
+                    50 * NS_MS);
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     board_of_8(fixture.kernel);
     fixture.kernel.chip_model[0].lines[1].can_debounce = false;
@@ -1023,46 +1042,45 @@ TEST(GpioBackend, AChipUnpluggedIsGoneThenFoundAgainByItsLabel) {
     ASSERT_EQ(samples.size(), 1U);
 }
 
-// A `gpio` channel has no output in this build: a write reaches nothing.
-TEST(GpioBackend, AWriteIsRefused) {
+// A write that names an input, or no point, reaches nothing.
+TEST(GpioBackend, AWriteOfNoOutputIsRefused) {
     Fixture fixture(input("a", "1"));
     ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
     board_of_8(fixture.kernel);
     ASSERT_EQ(fixture.open(), HalStatus::OK);
-    const std::array<HalWrite, 1> writes{HalWrite{.point = 0}};
-    std::array<HalWriteResult, 1> results{};
+    const std::array<HalWrite, 2> writes{HalWrite{.point = 0},
+                                         HalWrite{.point = 9}};
+    constexpr std::array<HalWriteResult, 2> BOTH_REFUSED{
+        HalWriteResult::REFUSED, HalWriteResult::REFUSED};
+    std::array<HalWriteResult, 2> results{};
     EXPECT_EQ(fixture.hal->write_outputs(fixture.channel(), *fixture.state,
                                          writes, results),
-              HalStatus::FAILED);
+              HalStatus::OK);
+    EXPECT_EQ(results, BOTH_REFUSED);
+    results = {};
     EXPECT_EQ(fixture.hal->set_safe_state(fixture.channel(), *fixture.state,
                                           writes, results),
-              HalStatus::FAILED);
+              HalStatus::OK);
+    EXPECT_EQ(results, BOTH_REFUSED);
+    EXPECT_EQ(fixture.kernel.sets, 0U);
 }
 
-// A `gpio` channel with an output is not run until the outputs come with
-// their fail-safe rules (107-c2b; D-345): compiled, no line requested.
-TEST(GpioBackend, AChannelWithAnOutputIsNotRun) {
-    const IoCompiled compiled = compile_io(test::io_tree(
-        CHANNEL,
+// A `gpio` channel with an output is run (107-g3d-2; D-411): the compile
+// gives no reason against it, and the open requests its line.
+TEST(GpioBackend, AChannelWithAnOutputIsRunAndOpened) {
+    const std::string points =
         input("a", "1") +
-            "          - { name: lamp, access: rw, storage: volatile, "
-            "address: { line: 2, direction: output, at_start: safe } }\n",
-        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
-        "target: d1.lamp, no_feedback: true }\n"));
-    ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
-    EXPECT_NE(compiled.config.channels.at(0).not_run.find(
-                  "the gpio backend has no outputs in this build yet"),
-              std::string::npos)
-        << compiled.config.channels.at(0).not_run;
-    // A disabled channel is not run whatever it holds: no reason is kept.
-    const IoCompiled disabled = compile_io(test::io_tree(
-        "backend: gpio, chip: board, enabled: false",
         "          - { name: lamp, access: rw, storage: volatile, "
-        "address: { line: 2, direction: output, at_start: safe } }\n",
-        "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, "
-        "target: d1.lamp, no_feedback: true }\n"));
-    ASSERT_TRUE(disabled.status.ok()) << disabled.errors;
-    EXPECT_TRUE(disabled.config.channels.at(0).not_run.empty());
+        "address: { line: 2, direction: output, at_start: safe } }\n";
+    Fixture fixture(points, GPIO_CHANNEL,
+                    "  - { name: lamp_cmd, area: a, safe_state: off, kind: "
+                    "single, target: d1.lamp, no_feedback: true }\n");
+    ASSERT_TRUE(fixture.compiled.status.ok()) << fixture.compiled.errors;
+    EXPECT_EQ(fixture.channel().not_run, "");
+    EXPECT_TRUE(driver::serves_outputs(fixture.channel()));
+    fixture.kernel.add_chip("gpiochip0", "board", 8);
+    EXPECT_EQ(fixture.open(), HalStatus::OK);
+    fixture.hal->close_channel(fixture.channel(), *fixture.state);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)

@@ -90,12 +90,29 @@ SCADA_RT void call_writes(const Clock& clock, HelperMailbox& mailbox,
 SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                             HalChannelState& state, HelperMailbox& mailbox,
                             const Clock& clock, const std::atomic<bool>* stop,
-                            const std::atomic<bool>* abandoned) noexcept {
+                            const std::atomic<bool>* abandoned,
+                            std::atomic<HalChannelState*>* holder) noexcept {
     const HelperRequest* const request = mailbox.next();
     if (request == nullptr) {
         return false;
     }
     HelperResult& result = mailbox.result();
+    result.write = HelperCall{};
+    result.read = HelperCall{};
+    result.sample_count = 0;
+    result.dropped = 0;
+    // The call that answered GONE was the channel's last (13.5; D-406): no
+    // further call in this request, and the state is let go before the
+    // answer, which the scan takes and then hands the state back to the
+    // main thread. Checked only after the abandon: a helper given up on
+    // neither lets go nor answers.
+    const auto let_go = [&]() noexcept {
+        if (holder != nullptr) {
+            holder->store(nullptr, std::memory_order_release);
+        }
+        mailbox.answer();
+        return true;
+    };
     const std::span<const HalWrite> safe(request->safe.data(),
                                          request->safe_count);
     call_writes(clock, mailbox, HelperCallKind::SET_SAFE_STATE, safe,
@@ -103,10 +120,17 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                 result.safe,
                 [&](std::span<const HalWrite> writes,
                     std::span<HalWriteResult> results) noexcept {
-                    return hal.set_safe_state(channel, state, writes, results);
+                    return cycle_status(
+                        hal.set_safe_state(channel, state, writes, results));
                 });
     if (given_up(abandoned)) {
         return true;  // nothing more: no call, no answer
+    }
+    if (result.safe.made && result.safe.status == HalStatus::GONE) {
+        // The orders' call is not made: each reads as not written.
+        std::fill_n(result.write_results.begin(), request->write_count,
+                    HalWriteResult::NOT_WRITTEN);
+        return let_go();
     }
     const std::span<const HalWrite> writes(request->writes.data(),
                                            request->write_count);
@@ -115,20 +139,22 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                 result.write,
                 [&](std::span<const HalWrite> each,
                     std::span<HalWriteResult> results) noexcept {
-                    return hal.write_outputs(channel, state, each, results);
+                    return cycle_status(
+                        hal.write_outputs(channel, state, each, results));
                 });
     if (given_up(abandoned)) {
         return true;
     }
-    result.read = HelperCall{};
-    result.sample_count = 0;
-    result.dropped = 0;
+    if (result.write.made && result.write.status == HalStatus::GONE) {
+        return let_go();  // its results are the call's own, per line request
+    }
     // At a stop only the writes the stop's rows need are made (D-359).
     if (request->read && !given_up(stop)) {
         SampleSink sink{std::span<DeliveredSample>(result.samples)};
         const std::int64_t before = clock.monotonic_ns();
         mailbox.call_starts(before, HelperCallKind::READ_INPUTS);
-        result.read.status = hal.read_inputs(channel, state, sink);
+        result.read.status =
+            cycle_status(hal.read_inputs(channel, state, sink));
         mailbox.call_ends();
         if (given_up(abandoned)) {
             return true;
@@ -139,6 +165,9 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
         result.read.made = true;
         result.sample_count = sink.samples().size();
         result.dropped = sink.dropped();
+        if (result.read.status == HalStatus::GONE) {
+            return let_go();
+        }
     }
     mailbox.answer();
     return true;

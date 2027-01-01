@@ -190,6 +190,70 @@ with `SCADA_REQUIRE_GPIO_SIM=1`, which makes a missing module or chip fail
 the test instead of skipping it (decision D-348). A self-hosted runner
 must not load it.
 
+`scada-io-gpio-sim-outputs-root-test` needs the same. It runs `scada-io` and
+`scada-io-safe` with outputs on such a chip (#107 slice 107-g3d-2, D-411).
+Its tests of the stop, of a line replaced or moved to another channel, and of
+the stop step after a crash run the program under `scada-trace-lines`
+(ptrace), which a sanitizer or a cross build does not have; those tests are
+left out there. `order_violations` (`integration/line_order.h`) checks the
+records: the safe write before the line is given up, the release before the
+next request, one configuration of a held line.
+
+`scada-io-gpio-sim-order-root-test` needs the same and is the **negative
+control** of those checks. It runs `scada-gpio-line-order`, a test program that
+is never installed, which takes and gives up a line in the right order and in
+two wrong ones. The same tracer and checker must report each wrong one.
+`scada-line-order-unit-test` checks the checker on records written by hand, and
+`scada-trace-lines-test` how the tracer ends; neither needs `gpio-sim`.
+
+The `gpio-sim` tests do not run under asan-ubsan or tsan: the pipeline does not
+load the module in those jobs, so they are skipped there. The `gpio` backend's
+logic runs under both on a kernel that the unit tests make up
+(`libs/scada-io/tests/gpio_*_test.cpp`).
+
+`scada-io-gpio-board-root-test` has the labels `root` and `board` too: it
+runs `scada-io` with `scan: auto` on a real GPIO expander off the platform
+bus (I2C, SPI or USB), which `gpio-sim` cannot give, and checks that the
+channel runs on a helper thread (decision D-407). A board names the
+expander's chip label and one input line when it configures:
+`SCADA_IO_OFF_PLATFORM_CHIP=<label> SCADA_IO_OFF_PLATFORM_LINE=<offset or
+name> cmake --preset dev`, then `sudo ctest --preset root -R gpio-board`.
+Without them, or when the chip is missing or on the platform bus, it ends
+with status 77 and is reported as not run, with the reason;
+`SCADA_REQUIRE_OFF_PLATFORM_GPIO=1` at configure makes that a failure. It
+prints the kernel and the chip's device path.
+
+`scada-io-iio-dummy-root-test` has the same labels and runs `scada-io`'s
+`iio` backend against a device of the kernel's IIO dummy driver, which it
+makes in `/sys/kernel/config/iio/devices/dummy` and removes afterwards,
+also when it is killed (decision D-403). It needs the `iio_dummy` module
+(which pulls in `industrialio`, `industrialio-sw-device` and
+`industrialio-configfs`) and configfs mounted; without them it ends with
+status 77 and is reported as not run. The dummy's inputs are fixed values,
+so each value is checked against the device's own `_raw`. It holds the
+CTest resource lock `iio-dummy`. On a machine of your own: `sudo modprobe
+iio_dummy`, then `sudo ctest --preset root -R iio-dummy`. The pipeline
+loads the module on its GitHub-hosted runners only and configures with
+`SCADA_REQUIRE_IIO_DUMMY=1` (the owner's approval on #107, D-403); a
+self-hosted runner must not load it.
+
+`scada-io-unit-root-test.systemd` (label `root`) runs `scada-io` in its
+installed unit under systemd (decision D-417): it stages the install tree
+into a directory of its own, puts the rendered unit and drop-ins in
+`/run/systemd/system/` under a name of the run's own
+(`scada-io-e2c-<pid>-<random>.service`) with one test drop-in that runs it
+as nobody (65534) on the test's store, tag database and simulator in
+`/dev/shm`, and removes every file and the runtime directory afterwards.
+It covers the start under the unit's limits, an orderly stop, a `kill -9`
+and its restart, and a first configuration over the descriptor limit,
+which the unit does not restart. Where systemd is not the service manager
+it ends with status 77 and is reported as not run; the pipeline configures
+with `SCADA_REQUIRE_SYSTEMD=1`, so there it fails instead, and its step
+`scada-io unit test cleanup` removes any such unit a killed run left. It
+holds the CTest resource lock `scada-check-user`. On a machine of your
+own, with systemd: `sudo ctest --preset root -R scada-io-unit`. Its
+`.others` part checks the test drop-in's text without root or systemd.
+
 ### Performance gate
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A

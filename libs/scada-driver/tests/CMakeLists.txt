@@ -20,6 +20,29 @@ add_test(NAME scada-driver-conformance-index-check
 set_tests_properties(scada-driver-conformance-index-check PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# The scan runner's test-only seam (D-410): no source outside tests/ names
+# start_helpers_for_tests but its declaration.
+add_test(NAME scada-driver-test-only-seam
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
+set_tests_properties(scada-driver-test-only-seam PROPERTIES
+  LABELS unit TIMEOUT 60)
+# The check run on fixture trees that lie under this tests/ directory
+# (#685): each must find its fixture's use, a call and the member's
+# address, in the path relative to the tree.
+foreach(use IN ITEMS call address)
+  add_test(NAME scada-driver-test-only-seam-${use}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/seam_fixture/${use}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
+endforeach()
+set_tests_properties(scada-driver-test-only-seam-call PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: host\\.start_helpers_for_tests\\(0\\)")
+set_tests_properties(scada-driver-test-only-seam-address PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: inline constexpr auto SEAM = &Host::start_helpers_for_tests")
+
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
     compile_health_limit_test.cpp
@@ -29,6 +52,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     compile_test.cpp
     failure_test.cpp
     hal_test.cpp
+    hand_over_order_test.cpp
     fail_safe_test.cpp
     fail_safe_budget_test.cpp
     helper_mailbox_test.cpp
@@ -37,8 +61,11 @@ scada_add_test(scada-driver-unit-test KIND unit
     scan_worker_test.cpp
     scan_fail_safe_test.cpp
     scan_open_test.cpp
+    scan_slow_call_test.cpp
+    scan_move_test.cpp
     scan_health_test.cpp
     local_stop_test.cpp
+    scan_rebuild_test.cpp
     channel_end_test.cpp
     kept_lines_test.cpp
     running_config_test.cpp
@@ -49,6 +76,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     golden_write_test.cpp
     loopback.cpp
     pacing_warnings_test.cpp
+    write_list_warnings_test.cpp
     plan_test.cpp
     plan_merging_test.cpp
     reload_test.cpp
@@ -108,8 +136,13 @@ scada_add_test(scada-driver-unit-test KIND unit
   # one each for Scheduling, the heaviest of the rest (14.4 s of 36.7 s
   # under TSan), and ActiveWatchTest, which works on the file system
   # (#571, D-364), and one for the others, so that each stays well within
-  # the 60 s limit under load (the review of PR 248).
-  SUITES ChannelEngine ZoneTable TextPattern Scheduling ActiveWatchTest)
+  # the 60 s limit under load (the review of PR 248). `.others-first` takes
+  # the ten heaviest of the rest: `.others` took 30.1 s under TSan in CI,
+  # past D-270's rule for 60 s (#697, D-413).
+  SUITES ChannelEngine ZoneTable TextPattern Scheduling ActiveWatchTest
+  OTHERS_FIRST FailSafeBurstTest SlowCallRunnerTest DemotionBounds Logged
+    ScanThreadRebuild CheckMode PlanMerging ScanRunnerKeep ScanWorkerTest
+    LoadStore)
 # D-356's rule (D-364): 2.4 times the slowest TSan runner's time, rounded up
 # to 30 s, never above the 60 s of a unit test.
 set_tests_properties(scada-driver-unit-test.ActiveWatchTest PROPERTIES
@@ -329,7 +362,7 @@ if(NOT SCADA_SANITIZER)
     SOURCES
       scan_alloc_test.cpp
       test_hal.cpp
-    DEPENDS scada::driver)
+    DEPENDS scada::driver scada::test-support)
   target_include_directories(scada-driver-scan-alloc-test PRIVATE
     ${PROJECT_SOURCE_DIR}/libs/scada-driver/src)
   target_link_options(scada-driver-scan-alloc-test PRIVATE

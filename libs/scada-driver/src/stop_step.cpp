@@ -154,12 +154,14 @@ public:
                 std::to_string(report.not_opened + report.not_begun);
             // Not a failure: no line of theirs is on the unit (D-351).
             const std::string absent = std::to_string(report.absent);
+            const std::string refused = std::to_string(report.refused);
             (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
                              "stop step done",
                              {{"MESSAGE_ID", "io-safe-done"},
                               {"WRITTEN", written},
                               {"NOT_CARRIED_OUT", failed},
                               {"CHANNELS_NOT_SERVED", not_opened},
+                              {"CHANNELS_REFUSED", refused},
                               {"CHANNELS_ABSENT", absent}});
         } catch (const std::bad_alloc&) {
             return;
@@ -171,6 +173,11 @@ private:
     const Clock* clock_;
 };
 
+// The STATE of `io-safe-channel` for a channel the step could not open.
+[[nodiscard]] std::string_view state_name(HalStatus opened) noexcept {
+    return opened == HalStatus::REFUSED ? "refused" : "failed";
+}
+
 // One output to write, and the result of its last try.
 struct Planned {
     const CompiledOutput* output = nullptr;
@@ -178,15 +185,17 @@ struct Planned {
     HalWriteResult last = HalWriteResult::NOT_WRITTEN;
 };
 
-// The writes of `channel`, its skipped outputs logged and counted; every
-// output's at_start set to HOLD for the open.
+// The writes of `channel`, its skipped outputs logged and counted; each
+// output's `at_start` set for the open: HOLD for one to write; NOT_REQUESTED
+// for any other, whose line is not touched, so that an input that a reset
+// left is not made an output (13.4; CS B.4; D-411).
 void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                   StopStepReport& report, StepLog& log) {
     planned.clear();
     std::uint32_t first_point = 0;
     for (CompiledDevice& device : channel.devices) {
         for (CompiledOutput& output : device.outputs) {
-            output.fail_safe.at_start = AtStart::HOLD;
+            output.fail_safe.at_start = AtStart::NOT_REQUESTED;
             if (!device.enabled) {
                 continue;  // its lines are not in the open (D-334)
             }
@@ -206,6 +215,7 @@ void plan_channel(CompiledChannel& channel, std::vector<Planned>& planned,
                 log.skipped(output, why);
                 continue;
             }
+            output.fail_safe.at_start = AtStart::HOLD;
             planned.push_back(Planned{
                 .output = &output,
                 .write =
@@ -246,12 +256,17 @@ public:
     ChannelStep& operator=(const ChannelStep&) = delete;
     ChannelStep& operator=(ChannelStep&&) = delete;
 
+    // Nothing to write: the channel is then not opened (13.4; D-411).
+    [[nodiscard]] bool idle() const noexcept { return planned_.empty(); }
+
     // One try: the open if it is not open yet, then the writes left. True
     // when another try can still help.
     [[nodiscard]] bool attempt() noexcept {
         if (state_ == nullptr) {
             opened_ = open();
             if (opened_ != HalStatus::OK) {
+                // Only FAILED can pass later (a line still held, D-354);
+                // ABSENT and REFUSED are final (#675).
                 return opened_ == HalStatus::FAILED;
             }
         }
@@ -275,9 +290,11 @@ public:
         }
         if (state_ == nullptr && opened_ != HalStatus::OK) {
             ++report_->not_opened;
-            log_->channel(*channel_,
-                          opened_ == HalStatus::ABSENT ? "absent" : "failed",
-                          LogLevel::ERROR);
+            if (opened_ == HalStatus::REFUSED) {
+                // A failure at once (13.4; #675): no retry can help.
+                ++report_->refused;
+            }
+            log_->channel(*channel_, state_name(opened_), LogLevel::ERROR);
         }
         fail_rest();
         close();
@@ -377,6 +394,9 @@ void first_tries(const Hal& hal, CompiledConfig& config, const Clock& clock,
         ++report.channels;
         const bool late = clock.monotonic_ns() >= deadline;
         ChannelStep step(hal, channel, report, log);
+        if (step.idle()) {
+            continue;
+        }
         if (late) {
             step.not_begun();
         } else if (step.attempt()) {

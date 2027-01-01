@@ -6,6 +6,7 @@
 #include "scada/tag/types.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -194,6 +195,14 @@ Status validate_point_rules(const PointRules& rules) noexcept {
     if (is_integer_tag(rules.tag_type) && rules.raw_kind == RawKind::FLOAT &&
         !rules.has_enum && !rules.double_point.has_value()) {
         return refused("integer value type on a floating raw type (CF-504)");
+    }
+    if (rules.analog.has_value() &&
+        (rules.tag_type != tag::TagType::FLOAT64 ||
+         rules.analog->filter_ns < 0 ||
+         (rules.analog->clamp && (!std::isfinite(rules.analog->min) ||
+                                  !std::isfinite(rules.analog->max) ||
+                                  rules.analog->min > rules.analog->max)))) {
+        return refused("analog rule not valid (D-412)");
     }
     if ((rules.device_time.local && rules.device_time.zone == nullptr) ||
         (rules.companion_time.local && rules.companion_time.zone == nullptr)) {

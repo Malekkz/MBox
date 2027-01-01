@@ -383,9 +383,13 @@ void ChannelEngine::note_side_effect_lost(std::uint32_t device,
                                           End end) noexcept {
     // A side-effect read sent whole that ends without a usable answer: the
     // device may have cleared its flags, on any framing, so the loss is
-    // logged; a stream also closes on the time-out (7.3, D-322). A
+    // logged; a stream also closes on the time-out (7.3, D-322). So is a
+    // gateway's TARGET_SILENT, and a close after the whole send (D-386). A
     // gateway's UNREACHABLE is not one: its unit never got the request.
-    if (!request.side_effect || (end != End::TIMEOUT && end != End::BROKEN)) {
+    const bool lost = end == End::TIMEOUT || end == End::BROKEN ||
+                      end == End::CLOSED ||
+                      (end == End::UNREACHABLE && attempt_silent_);
+    if (!request.side_effect || !lost) {
         return;
     }
     note_event(device, DeviceEvent::SIDE_EFFECT_LOST, 0, 0, {});

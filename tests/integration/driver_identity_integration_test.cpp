@@ -209,12 +209,15 @@ TEST_F(Identity, ARestartIsCountedLoggedAndCheckedAgain) {
     if (!running.has_value()) {
         FAIL() << "no simulator or no driver";
     }
-    EXPECT_TRUE(restarts_reach(running->sim, running->driver, 1));
     EXPECT_TRUE(logs(running->driver, RESTART_RECORD));
     // Checked again, then running with the new value.
     EXPECT_TRUE(reaches("d1.v", std::int64_t{3}));
     EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
     EXPECT_TRUE(stops_cleanly(running->driver));
+    // Counted once: `restarts` as the stop wrote it (D-389).
+    EXPECT_EQ(
+        std::bit_cast<std::int64_t>(read(handle("sys.dev.d1.restarts")).value),
+        1);
 }
 
 TEST_F(Identity, TheRestartRecordsCountEveryRestart) {
@@ -313,10 +316,6 @@ TEST_F(DriverProcess, AFullWorkerQueueHoldsItsRecordsAndDropsNone) {
         FAIL() << "no driver";
     }
     observe();
-    EXPECT_TRUE(
-        eventually(handle("sys.dev.d4.restarts"), [](const scada_value& value) {
-            return value.quality == SCADA_QUALITY_GOOD && value.value == 1;
-        }));
     EXPECT_TRUE(driver->wait_for_error(
         [](std::string_view err) { return restart_counts(err) >= DEVICES; },
         WAIT_LIMIT))
@@ -325,11 +324,30 @@ TEST_F(DriverProcess, AFullWorkerQueueHoldsItsRecordsAndDropsNone) {
         dropped_none(*driver, read(handle("sys.proc.drv-test.log_dropped"))));
     EXPECT_TRUE(stops_cleanly(*driver));
     EXPECT_EQ(restart_counts(driver->err()), DEVICES);
+    // d4 counted the unit's restart: `restarts` as the stop wrote it (D-389).
+    EXPECT_EQ(read(handle("sys.dev.d4.restarts")).value, 1U);
 }
 
 // `devices` devices d1, d2, ... of unit 1 on channel line1, d1 with a
 // restart rule on `v`: a restart d1 sees is the unit's, so every device
 // restarts in the same step. The worker's log queue holds `queue` records.
+// The records in `err`: a record is a line "<time> <LEVEL>
+// scada-drv-test: ...".
+std::size_t record_lines(const std::string& err) {
+    std::size_t records = 0;
+    for (std::size_t at = 0; at < err.size();) {
+        const std::size_t end = std::min(err.find('\n', at), err.size());
+        const std::string_view line =
+            std::string_view(err).substr(at, end - at);
+        if (line.starts_with("20") &&
+            line.find(" scada-drv-test: ") != std::string_view::npos) {
+            ++records;
+        }
+        at = end + 1;
+    }
+    return records;
+}
+
 // d1 and d2 of unit 1, d1 with a restart after 20 requests, logging into a
 // slow journal that refuses every record (`--refuse-log MS` writes each to
 // standard error and reports it refused MS ms later). After the stop, the
@@ -353,24 +371,15 @@ protected:
             FAIL() << "no driver";
         }
         observe();
-        EXPECT_TRUE(eventually(
-            handle("sys.dev.d2.restarts"), [](const scada_value& value) {
-                return value.quality == SCADA_QUALITY_GOOD && value.value == 1;
-            }));
+        // The restart seen: d2 reads the unit's new value, in the step that
+        // counted it (`restarts` is checked as the stop wrote it, D-389).
+        EXPECT_TRUE(eventually(handle("d2.v"), [](const scada_value& value) {
+            return value.quality == SCADA_QUALITY_GOOD && value.value == 3;
+        }));
         EXPECT_TRUE(stops_cleanly(*driver));
+        EXPECT_EQ(read(handle("sys.dev.d2.restarts")).value, 1U);
         const std::string err = driver->err();
-        // A record is a line "<time> <LEVEL> scada-drv-test: ...".
-        std::size_t records = 0;
-        for (std::size_t at = 0; at < err.size();) {
-            const std::size_t end = std::min(err.find('\n', at), err.size());
-            const std::string_view line =
-                std::string_view(err).substr(at, end - at);
-            if (line.starts_with("20") &&
-                line.find(" scada-drv-test: ") != std::string_view::npos) {
-                ++records;
-            }
-            at = end + 1;
-        }
+        const std::size_t records = record_lines(err);
         EXPECT_GE(records, 4U) << err;  // running, two restarts, stopping
         const scada_value dropped =
             read(handle("sys.proc.drv-test.log_dropped"));
@@ -439,21 +448,26 @@ protected:
         observe();
         return Running{.sim = std::move(sim), .driver = std::move(*driver)};
     }
-    // Waits until every device's `restarts` is GOOD with `expected`; their
-    // sum.
+    // Waits until d1 reads `value` GOOD: the unit's restart that set it is
+    // counted in the same step for every device.
+    bool restarted_to(std::uint64_t value) {
+        return eventually(handle("d1.v"), [value](const scada_value& read) {
+            return read.quality == SCADA_QUALITY_GOOD && read.value == value;
+        });
+    }
+    // After the stop, which writes every counter at once (D-389): the sum
+    // of the devices' `restarts`, each of which must be `expected`.
     std::uint64_t restarts(std::size_t devices, std::int64_t expected) {
         std::uint64_t sum = 0;
         for (std::size_t index = 1; index <= devices; ++index) {
             const std::string name =
                 "sys.dev.d" + std::to_string(index) + ".restarts";
-            const bool reached =
-                eventually(handle(name), [&](const scada_value& value) {
-                    return value.quality == SCADA_QUALITY_GOOD &&
-                           std::bit_cast<std::int64_t>(value.value) == expected;
-                });
-            if (!reached) {
-                ADD_FAILURE() << name << " is not " << expected;
-                return sum;  // the others would wait as long
+            const auto value =
+                std::bit_cast<std::int64_t>(read(handle(name)).value);
+            if (value != expected) {
+                ADD_FAILURE()
+                    << name << " is " << value << ", not " << expected;
+                return sum;
             }
             sum += static_cast<std::uint64_t>(expected);
         }
@@ -474,8 +488,8 @@ TEST_F(UnitRestarts, ABurstLargerThanTheQueueLosesNoCount) {
         FAIL() << "no simulator or no driver";
     }
     ChildProcess& driver = running->driver;
-    const std::uint64_t sum = restarts(DEVICES, 1);
-    ASSERT_EQ(sum, DEVICES) << driver.err();
+    ASSERT_TRUE(restarted_to(3)) << driver.err();
+    const std::uint64_t sum = DEVICES;
     // The records beyond the queue go in batches of a queue, one batch at
     // each wake of the worker, at most a third of the channel's stall limit
     // apart: 3 s here (1 s connect time-out, DI 2.6), so 1 s (#194). That
@@ -497,6 +511,7 @@ TEST_F(UnitRestarts, ABurstLargerThanTheQueueLosesNoCount) {
     EXPECT_FALSE(has(driver.err(), "log records dropped")) << driver.err();
     EXPECT_TRUE(stops_cleanly(driver));
     EXPECT_EQ(restart_counts(driver.err()), sum);
+    EXPECT_EQ(restarts(DEVICES, 1), sum);  // as the stop wrote them
 }
 
 TEST_F(UnitRestarts, TheStopRecordCarriesEveryHeldCount) {
@@ -513,9 +528,10 @@ TEST_F(UnitRestarts, TheStopRecordCarriesEveryHeldCount) {
         FAIL() << "no simulator or no driver";
     }
     ChildProcess& driver = running->driver;
-    const std::uint64_t sum = restarts(DEVICES, 2);
-    ASSERT_EQ(sum, 2 * DEVICES) << driver.err();
+    ASSERT_TRUE(restarted_to(1)) << driver.err();  // the second restart
     EXPECT_TRUE(stops_cleanly(driver));
+    const std::uint64_t sum = restarts(DEVICES, 2);  // as the stop wrote them
+    ASSERT_EQ(sum, 2 * DEVICES) << driver.err();
     const std::string err = driver.err();
     EXPECT_EQ(restart_counts(err) + restart_counts_held_at_stop(err), sum)
         << err;

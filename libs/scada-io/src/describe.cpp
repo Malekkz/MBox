@@ -8,9 +8,11 @@
 #include "scada/conf/read.h"
 #include "scada/driver/compiled.h"
 #include "scada/driver/driver.h"
+#include "scada/driver/point_rules.h"
 #include "scada/driver/protocol.h"
 #include "scada/driver/raw_value.h"
 #include "scada/io/binding.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/io_hal.h"
 #include "scada/io/profile.h"
 
@@ -51,23 +53,11 @@ constexpr std::int64_t MAX_PERIOD_NS = 3600 * NS_PER_S;
 constexpr std::int64_t MAX_SEED = 0xFFFF'FFFF;
 constexpr unsigned ANALOG_WIDTH = 64;
 
-// Why this build does not run a channel of `backend` yet (DI 11.3). The
-// `gpio` backend reads inputs where <linux/gpio.h> has the character
-// device's version 2; outputs come with 107-c2b (D-345).
-#if SCADA_IO_GPIO_V2
-constexpr std::string_view GPIO_OUTPUTS_NOT_RUN =
-    "the gpio backend has no outputs in this build yet; they come with "
-    "their fail-safe rules (#107)";
-#else
+// Why this build runs no `gpio` channel (DI 11.3), where <linux/gpio.h> has
+// no version 2 of the character device (D-345).
 constexpr std::string_view GPIO_NOT_RUN =
     "the gpio backend is not in this build: its <linux/gpio.h> has no "
     "version 2 of the GPIO character device (Linux 5.10 or later)";
-#endif
-constexpr std::string_view HELPER_OUTPUTS_NOT_RUN =
-    "outputs on a helper thread (scan: helper) are not served in this build "
-    "yet (#107)";
-constexpr std::string_view IIO_NOT_RUN =
-    "the iio backend is not in this build yet (#107)";
 
 // The keys each profile type takes besides `type` (B.3), and which of them
 // it requires.
@@ -97,6 +87,12 @@ constexpr std::array<ProfileKeys, 5> PROFILE_KEYS{{
      {"min", "max", "period", "seed"},
      {"max", "period"}},
 }};
+
+#if SCADA_IO_GPIO_V2
+constexpr bool GPIO_IN_BUILD = true;
+#else
+constexpr bool GPIO_IN_BUILD = false;
+#endif
 
 class Describer {
 public:
@@ -512,16 +508,11 @@ void describe_channel(Describer& describer, NodeId item,
                        "channel " + channel.name +
                            ": simulated: inputs are not read from and "
                            "outputs are not written to hardware");
-    } else if (*backend == Backend::IIO && channel.enabled &&
-               channel.not_run.empty()) {
-        channel.not_run = std::string(IIO_NOT_RUN);
     }
-#if !SCADA_IO_GPIO_V2
-    if (*backend == Backend::GPIO && channel.enabled &&
+    if (!GPIO_IN_BUILD && *backend == Backend::GPIO && channel.enabled &&
         channel.not_run.empty()) {
         channel.not_run = std::string(GPIO_NOT_RUN);
     }
-#endif
     channel.protocol = std::move(binding);
 }
 
@@ -660,9 +651,65 @@ bool read_place(Describer& describer, NodeId address, Backend backend,
     return true;
 }
 
+// `invert: true` at `node` (a point, or one of its `bits`): CF-672 at the
+// key, with `name` in the message.
+void refuse_inverted(Describer& describer, NodeId node, std::string_view name) {
+    const std::optional<NodeId> invert = describer.child(node, "invert");
+    if (!invert) {
+        return;
+    }
+    const Result<bool> read = conf::to_bool(describer.document(), *invert);
+    if (read.ok() && read.value()) {
+        describer.refuse(CF_INVERT_ON_IO_LINE, *invert,
+                         std::string(name) +
+                             ": invert is not used on scada-io lines; use "
+                             "active_low");
+    }
+}
+
+// `invert: true` on a scada-io point, input or output, or on one of its
+// `bits` (CF-672, #664): the framework compiles both for every protocol
+// (CS 4.7, 5.4), but a local line's inversion is `active_low`. `invert:
+// false`, the default, changes nothing and is accepted; a value that is not
+// a bool is the framework's CF-641.
+void refuse_invert(Describer& describer, NodeId node, std::string_view name) {
+    refuse_inverted(describer, node, name);
+    const std::optional<NodeId> bits = describer.child(node, "bits");
+    if (!bits || describer.document().kind(*bits) != NodeKind::MAP) {
+        return;
+    }
+    for (const conf::Entry& bit : describer.document().entries(*bits)) {
+        if (describer.document().kind(bit.value) != NodeKind::MAP) {
+            continue;  // a bare name: no `invert`
+        }
+        const std::optional<NodeId> bit_name =
+            describer.child(bit.value, "name");
+        refuse_inverted(describer, bit.value,
+                        bit_name ? describer.scalar(*bit_name) : name);
+    }
+}
+
+// `filter` and `clamp` of an analog input (B.2): the framework's analog
+// rule, which clamps the scaled value and then filters it (DI 5.1 step 4;
+// D-412). None when the point sets neither, so that it is processed as
+// before; `filter: 0ms` is no filter.
+void analog_rule(const PointBinding& point, driver::PointRules& rules) {
+    if (point.filter_ns == 0 && !point.clamp_min.has_value()) {
+        return;
+    }
+    driver::AnalogRule rule{.filter_ns = point.filter_ns};
+    if (point.clamp_min.has_value() && point.clamp_max.has_value()) {
+        rule.clamp = true;
+        rule.min = *point.clamp_min;
+        rule.max = *point.clamp_max;
+    }
+    rules.analog = rule;
+}
+
 // One point's address (B.2, B.3), on channel `channel_name`.
 void describe_point(Describer& describer, NodeId node, Backend backend,
                     std::string_view channel_name, CompiledPoint& out) {
+    refuse_invert(describer, node, out.name);
     const std::optional<NodeId> address = describer.child(node, "address");
     if (!address) {
         describer.missing(node, "address");
@@ -707,6 +754,7 @@ void describe_point(Describer& describer, NodeId node, Backend backend,
     } else {
         out.rules.raw_kind = driver::RawKind::FLOAT;
         out.rules.raw_width = ANALOG_WIDTH;
+        analog_rule(*binding, out.rules);
     }
     out.protocol = std::move(binding);
 }
@@ -838,44 +886,37 @@ private:
     std::map<std::string, std::string> used_;
 };
 
-// A `gpio` channel with an output line is not run until the outputs and
-// their fail-safe rules come (107-c2b; D-345): none of its lines is
-// requested, so no level is driven.
-void refuse_gpio_outputs([[maybe_unused]] CompiledChannel& channel) {
-#if SCADA_IO_GPIO_V2
-    const ChannelBinding* binding = channel_binding(channel);
-    if (binding == nullptr || binding->backend != Backend::GPIO ||
-        !channel.enabled || !channel.not_run.empty()) {
-        return;
+// Why this build serves no output of a channel of `binding`; empty if it
+// does. The one rule of the check (CF-671) and of the run-time compile
+// (`not_run`), so that a tree the check refuses for its outputs never drives
+// one, and the other way round (D-411). What it cannot know is the bus of a
+// `gpio` chip: `scan: auto` off the platform bus is refused at the open.
+std::string_view outputs_not_served(const ChannelBinding& binding) noexcept {
+    if (binding.backend == Backend::IIO) {
+        return "an iio channel serves no outputs yet";
     }
-    for (const CompiledDevice& device : channel.devices) {
-        for (const CompiledPoint& point : device.points) {
-            const PointBinding* line = point_binding(point);
-            if (line != nullptr && line->direction == Direction::OUTPUT) {
-                channel.not_run = std::string(GPIO_OUTPUTS_NOT_RUN);
-                return;
-            }
-        }
+    if (binding.backend == Backend::GPIO && !GPIO_IN_BUILD) {
+        return GPIO_NOT_RUN;
     }
-#endif
+    if (binding.scan == Scan::HELPER) {
+        return "outputs on a helper channel are not served by this build "
+               "(scan: helper; D-355)";
+    }
+    return {};
 }
 
-// A simulator channel with an output on a helper thread is not run until the
-// rules for a helper's write in flight and at the stop come (D-355, D-359). A
-// `gpio` one is refused above, whatever its `scan`.
-void refuse_helper_outputs(CompiledChannel& channel) {
+// A channel whose outputs this build does not serve is not run: none of its
+// lines is requested, so no level is driven without its fail-safe rules
+// (D-305, D-355, D-359).
+void leave_unserved_out(CompiledChannel& channel) {
     const ChannelBinding* const binding = channel_binding(channel);
-    if (binding == nullptr || binding->backend != Backend::SIMULATOR ||
-        binding->scan != Scan::HELPER || !channel.enabled ||
-        !channel.not_run.empty()) {
+    if (binding == nullptr || !channel.enabled || !channel.not_run.empty() ||
+        std::ranges::all_of(channel.devices, [](const CompiledDevice& device) {
+            return device.outputs.empty();
+        })) {
         return;
     }
-    if (std::any_of(channel.devices.begin(), channel.devices.end(),
-                    [](const CompiledDevice& device) {
-                        return !device.outputs.empty();
-                    })) {
-        channel.not_run = std::string(HELPER_OUTPUTS_NOT_RUN);
-    }
+    channel.not_run = std::string(outputs_not_served(*binding));
 }
 
 // The size of a file with an output (B.5; D-355). At a generation change the
@@ -909,10 +950,79 @@ void check_size(Describer& describer, NodeId root,
     }
 }
 
+// Whether `output` of `device` has a digital output line as its target, as
+// `describe_outputs` requires: any other target is refused there, once. With
+// a place in the file for a diagnostic.
+bool on_output_line(const CompiledOutput& output, const CompiledDevice& device,
+                    std::span<const NodeId> point_nodes) {
+    if (output.point >= point_nodes.size() ||
+        output.point >= device.points.size()) {
+        return false;
+    }
+    const PointBinding* const line = point_binding(device.points[output.point]);
+    return line != nullptr && line->digital &&
+           line->direction == Direction::OUTPUT;
+}
+
+std::string output_text(const std::string& channel,
+                        const CompiledOutput& output, std::string_view text) {
+    std::string message = "channel ";
+    message.append(channel)
+        .append(": output ")
+        .append(output.name)
+        .append(": ")
+        .append(text);
+    return message;
+}
+
+// Stage 7's refusal of each output that this build does not serve, at its
+// target line (CF-671; D-305, D-355), so that such a tree is not committed.
+// A run-time compile does not refuse it: a tree active before an upgrade
+// runs with that channel not run.
+void refuse_unserved_outputs(Describer& describer, const std::string& channel,
+                             const ChannelBinding& binding,
+                             std::span<const NodeId> point_nodes,
+                             const CompiledDevice& device) {
+    const std::string_view why = outputs_not_served(binding);
+    if (why.empty()) {
+        return;
+    }
+    for (const CompiledOutput& output : device.outputs) {
+        if (on_output_line(output, device, point_nodes)) {
+            describer.refuse(CF_OUTPUT_NOT_SERVED, point_nodes[output.point],
+                             output_text(channel, output, why));
+        }
+    }
+}
+
+// Each `gpio` output of a channel with an explicit `every_cycle` (CW-673;
+// D-411): the file does not say where the chip sits, so the text is
+// conditional. `scada-io` warns at the open when the chip is off the
+// platform bus (DI 11.3, `io-outputs-bus-may-stall`).
+void warn_every_cycle_outputs(Describer& describer, const std::string& channel,
+                              const ChannelBinding& binding,
+                              std::span<const NodeId> point_nodes,
+                              const CompiledDevice& device) {
+    if (binding.backend != Backend::GPIO || binding.scan != Scan::EVERY_CYCLE) {
+        return;
+    }
+    for (const CompiledOutput& output : device.outputs) {
+        if (on_output_line(output, device, point_nodes)) {
+            describer.warn(
+                CW_OUTPUT_MAY_STALL_SCAN, point_nodes[output.point],
+                output_text(channel, output,
+                            "on an I2C, SPI or USB chip a hung bus stalls "
+                            "the scan: scada-io exits and every local output "
+                            "goes to its on_shutdown; use scan: auto unless "
+                            "the chip is memory-mapped"));
+        }
+    }
+}
+
 }  // namespace
 
 Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
-                driver::ConfigErrors& errors) {
+                driver::ConfigErrors& errors, bool checking) {
     Describer describer(*config.document, config.tree, errors);
     LineUse lines;
     std::size_t channel_index = 0;
@@ -945,12 +1055,29 @@ Status describe(const driver::DriverConfig& config, driver::CompiledConfig& out,
                             device.points[index]);
             }
             describe_outputs(describer, points, device);
+            warn_every_cycle_outputs(describer, channel.name, *binding, points,
+                                     device);
+            if (checking) {
+                refuse_unserved_outputs(describer, channel.name, *binding,
+                                        points, device);
+            }
         }
-        refuse_gpio_outputs(channel);
-        refuse_helper_outputs(channel);
+        leave_unserved_out(channel);
         ++channel_index;
     }
     check_size(describer, config.root, out);
+    if (checking) {
+        // CW-1015 (#107 107-e2b): the tree's descriptors against the limit
+        // this build installs in the unit, with the estimate the start uses.
+        const std::uint64_t needed = total(estimate_files(nullptr, out));
+        if (needed > UNIT_FILES_LIMIT) {
+            describer.warn(CW_UNIT_LIMITS, config.root,
+                           "process io needs " + std::to_string(needed) +
+                               " descriptors; its unit allows " +
+                               std::to_string(UNIT_FILES_LIMIT) +
+                               " (the limit this build installs)");
+        }
+    }
     if (!describer.ok()) {
         return {StatusCode::INVALID_ARGUMENT, "an io key is refused"};
     }

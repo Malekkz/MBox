@@ -2,14 +2,19 @@
 // make system calls at the same time, each told by the descriptor it seeks
 // on, which no process has. Two threads take the name `traced`, one after
 // the other; the main thread and a thread named `other` do not. With
-// `--killed` it ends itself by SIGKILL while they run. Exits 7.
+// `--killed` it ends itself by SIGKILL while they run. Exits 7. With `--waits`
+// it only says `waiting` and waits to be killed.
 
 #include <pthread.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGKILL is POSIX's, declared here
 #include <unistd.h>
 
 #include <barrier>
+#include <cstddef>
 #include <cstdio>
+#include <iostream>
+#include <span>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -35,7 +40,15 @@ bool name_self(const char* name) {
 
 }  // namespace
 
-int main(int argc, char** /*argv*/) {
+int main(int argc, char** argv) {
+    const std::span<char*> words(argv, static_cast<std::size_t>(argc));
+    const std::string_view mode = words.size() > 1 ? words[1] : "";
+    if (mode == "--waits") {
+        std::cout << "waiting\n" << std::flush;
+        for (;;) {
+            static_cast<void>(::pause());
+        }
+    }
     constexpr int TOGETHER = 3;
     std::barrier together(TOGETHER);
     std::thread first([&together] {
@@ -53,7 +66,7 @@ int main(int argc, char** /*argv*/) {
     });
     together.arrive_and_wait();
     seek(MAIN_FD, SEEKS);
-    if (argc > 1) {
+    if (mode == "--killed") {
         static_cast<void>(::kill(::getpid(), SIGKILL));
     }
     first.join();

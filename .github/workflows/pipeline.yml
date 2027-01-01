@@ -166,6 +166,12 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The iio_dummy test fails here rather than skip (D-403), read as the
+      # gpio-sim one is.
+      SCADA_REQUIRE_IIO_DUMMY: "1"
+      # scada-io's unit test fails here rather than skip where systemd is
+      # not the service manager (D-417), read as the gpio-sim one is.
+      SCADA_REQUIRE_SYSTEMD: "1"
       # The zero-fault tests (D-357) require the setting the step below
       # makes: read when the build is configured, into their CTest
       # environment. Only the integration share runs them.
@@ -205,6 +211,13 @@ jobs:
       - name: Probe for gpio-sim (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-gpio-sim.sh
+      # Whether the runner's kernel has the IIO dummy driver, for the iio
+      # backend's process test (#107, box 2): read only, loads nothing and
+      # never fails the job. The step `Load iio_dummy` below loads it, on the
+      # owner's approval (D-403).
+      - name: Probe for the IIO dummy driver (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-iio-dummy.sh
       # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
       # the committee's approval): loaded on GitHub-hosted runners only,
       # which are discarded after the job, so it is never unloaded. A
@@ -215,6 +228,18 @@ jobs:
         run: |
           sudo modprobe gpio-sim
           test -d /sys/kernel/config/gpio-sim
+      # The kernel's IIO dummy driver for scada-io-iio-dummy-root-test (D-403;
+      # the owner's approval, #107 issuecomment-8131777046): loaded on
+      # GitHub-hosted runners only, which are discarded after the job, so it
+      # is never unloaded; it pulls in industrialio, industrialio-sw-device
+      # and industrialio-configfs. A self-hosted runner or real hardware must
+      # not load it. The job fails if the module does not load or gives no
+      # configfs directory.
+      - name: Load iio_dummy (hosted runners only)
+        if: matrix.share == 'unit'
+        run: |
+          sudo modprobe iio_dummy
+          test -d /sys/kernel/config/iio/devices/dummy
       # Tests that become other users (label `root`): who may observe the
       # tag database (decision D-42). The runner user has sudo without a
       # password. For GitHub-hosted runners only, which are discarded after
@@ -225,13 +250,42 @@ jobs:
       # What the gpio-sim test left in configfs, for the record: nothing,
       # when its teardown removed its chips (D-348); and, from CTest's log
       # of the root tests (it prints nothing of a test that passes), the
-      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # kernel it ran on and each IoGpioSim* test's outcome and time. Fixed
       # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
         run: |
           ls -la /sys/kernel/config/gpio-sim || true
-          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] ([A-Za-z]+/)?IoGpioSim[A-Za-z]*\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # The same for the iio_dummy test (D-403): no device left in configfs,
+      # the kernel, and each IoIioDummy test's outcome and time. Never fails.
+      - name: iio_dummy devices left (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          ls -la /sys/kernel/config/iio/devices/dummy || true
+          sudo grep -E '^iio_dummy test kernel: |^\[ +(OK|FAILED) +\] IoIioDummy\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # scada-io's unit test (D-417): whatever the test left is removed here
+      # too, on GitHub-hosted runners only, which installed it under
+      # /run/systemd/system/ (the systems review's conditions): each
+      # scada-io-e2c-* unit stopped, reset, its files removed, then one
+      # daemon-reload. Then the record: the service manager (PID 1), and the
+      # test's stop figures and outcomes from CTest's log. Never fails.
+      - name: scada-io unit test cleanup and figures (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          for unit in /run/systemd/system/scada-io-e2c-*.service; do
+            [ -e "$unit" ] || continue
+            name=$(basename "$unit")
+            sudo timeout 60 systemctl stop "$name" || true
+            sudo systemctl reset-failed "$name" || true
+            sudo rm -rf "$unit" "$unit.d"
+          done
+          sudo systemctl daemon-reload || true
+          ls -d /run/systemd/system/scada-io-e2c-* /run/scada-io-e2c-* 2>/dev/null || echo "none left"
+          echo "PID 1: $(ps -o comm= -p 1)"
+          sudo grep -E '^e2c (stop|kill): |^\[ +(OK|FAILED) +\] IoUnit\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The 300-device test's figures from that run (D-338).
       - uses: ./.github/actions/rate-figures
@@ -285,6 +339,12 @@ jobs:
       # build is configured, into the test's CTest environment, since sudo
       # drops the job's.
       SCADA_REQUIRE_GPIO_SIM: "1"
+      # The iio_dummy test fails here rather than skip (D-403), read as the
+      # gpio-sim one is.
+      SCADA_REQUIRE_IIO_DUMMY: "1"
+      # scada-io's unit test fails here rather than skip where systemd is
+      # not the service manager (D-417), read as the gpio-sim one is.
+      SCADA_REQUIRE_SYSTEMD: "1"
       # The zero-fault tests (D-357) require the setting the step below
       # makes: read when the build is configured, into their CTest
       # environment. Only the integration share runs them.
@@ -324,6 +384,13 @@ jobs:
       - name: Probe for gpio-sim (read only)
         if: matrix.share == 'unit'
         run: bash scripts/probe-gpio-sim.sh
+      # Whether the runner's kernel has the IIO dummy driver, for the iio
+      # backend's process test (#107, box 2): read only, loads nothing and
+      # never fails the job. The step `Load iio_dummy` below loads it, on the
+      # owner's approval (D-403).
+      - name: Probe for the IIO dummy driver (read only)
+        if: matrix.share == 'unit'
+        run: bash scripts/probe-iio-dummy.sh
       # The kernel's GPIO simulator for scada-io-gpio-sim-root-test (D-348,
       # the committee's approval): loaded on GitHub-hosted runners only,
       # which are discarded after the job, so it is never unloaded. A
@@ -334,6 +401,18 @@ jobs:
         run: |
           sudo modprobe gpio-sim
           test -d /sys/kernel/config/gpio-sim
+      # The kernel's IIO dummy driver for scada-io-iio-dummy-root-test (D-403;
+      # the owner's approval, #107 issuecomment-8131777046): loaded on
+      # GitHub-hosted runners only, which are discarded after the job, so it
+      # is never unloaded; it pulls in industrialio, industrialio-sw-device
+      # and industrialio-configfs. A self-hosted runner or real hardware must
+      # not load it. The job fails if the module does not load or gives no
+      # configfs directory.
+      - name: Load iio_dummy (hosted runners only)
+        if: matrix.share == 'unit'
+        run: |
+          sudo modprobe iio_dummy
+          test -d /sys/kernel/config/iio/devices/dummy
       # Tests that become other users (label `root`): who may observe the
       # tag database (decision D-42). The runner user has sudo without a
       # password. For GitHub-hosted runners only, which are discarded after
@@ -344,13 +423,42 @@ jobs:
       # What the gpio-sim test left in configfs, for the record: nothing,
       # when its teardown removed its chips (D-348); and, from CTest's log
       # of the root tests (it prints nothing of a test that passes), the
-      # kernel it ran on and each IoGpioSim test's outcome and time. Fixed
+      # kernel it ran on and each IoGpioSim* test's outcome and time. Fixed
       # patterns only, as D-347's figures. Never fails.
       - name: gpio-sim devices left (record)
         if: always() && matrix.share == 'unit'
         run: |
           ls -la /sys/kernel/config/gpio-sim || true
-          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] IoGpioSim\.' \
+          sudo grep -E '^gpio-sim test kernel: |^\[ +(OK|FAILED) +\] ([A-Za-z]+/)?IoGpioSim[A-Za-z]*\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # The same for the iio_dummy test (D-403): no device left in configfs,
+      # the kernel, and each IoIioDummy test's outcome and time. Never fails.
+      - name: iio_dummy devices left (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          ls -la /sys/kernel/config/iio/devices/dummy || true
+          sudo grep -E '^iio_dummy test kernel: |^\[ +(OK|FAILED) +\] IoIioDummy\.' \
+            build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
+      # scada-io's unit test (D-417): whatever the test left is removed here
+      # too, on GitHub-hosted runners only, which installed it under
+      # /run/systemd/system/ (the systems review's conditions): each
+      # scada-io-e2c-* unit stopped, reset, its files removed, then one
+      # daemon-reload. Then the record: the service manager (PID 1), and the
+      # test's stop figures and outcomes from CTest's log. Never fails.
+      - name: scada-io unit test cleanup and figures (record)
+        if: always() && matrix.share == 'unit'
+        run: |
+          for unit in /run/systemd/system/scada-io-e2c-*.service; do
+            [ -e "$unit" ] || continue
+            name=$(basename "$unit")
+            sudo timeout 60 systemctl stop "$name" || true
+            sudo systemctl reset-failed "$name" || true
+            sudo rm -rf "$unit" "$unit.d"
+          done
+          sudo systemctl daemon-reload || true
+          ls -d /run/systemd/system/scada-io-e2c-* /run/scada-io-e2c-* 2>/dev/null || echo "none left"
+          echo "PID 1: $(ps -o comm= -p 1)"
+          sudo grep -E '^e2c (stop|kill): |^\[ +(OK|FAILED) +\] IoUnit\.' \
             build/dev/Testing/Temporary/LastTest.log || echo "not recorded"
       # The 300-device test's figures from that run (D-338).
       - uses: ./.github/actions/rate-figures

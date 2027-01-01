@@ -185,6 +185,16 @@ BANNED_RULES = [
          "-Wnull-dereference at -O2 fails the release build); read a file "
          "by its size (std::filesystem::file_size, then read) or through "
          "`out << in.rdbuf()`"),
+    # D-414: units allow 65,536 descriptors, and an fd_set holds only those
+    # below FD_SETSIZE (1,024); FD_SET on a higher one writes past it.
+    Rule("scada-banned", _uses(_ANY, "select", "pselect"),
+         "select and pselect are banned (an fd_set holds descriptors below "
+         "FD_SETSIZE only, and the units allow 65,536); use poll or ppoll"),
+    Rule("scada-banned",
+         f"typeLoc({_ANY}, loc(qualType(hasDeclaration("
+         'typedefNameDecl(hasName("::fd_set"))))))',
+         "fd_set and FD_SET are banned (an fd_set holds descriptors below "
+         "FD_SETSIZE only, and the units allow 65,536); use poll or ppoll"),
 ]
 
 # Coding standard, section 9 (D-309): the reviewed shared-memory helpers

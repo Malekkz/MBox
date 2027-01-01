@@ -532,6 +532,8 @@ void SimState::set_open_fault(std::uint32_t channel, OpenFault fault) noexcept {
         value = SIM_OPEN_FAILED;
     } else if (fault == OpenFault::ABSENT) {
         value = SIM_OPEN_ABSENT;
+    } else if (fault == OpenFault::REFUSED) {
+        value = SIM_OPEN_REFUSED;
     }
     store_shared(slot->open_fault, value, std::memory_order_relaxed);
 }
@@ -574,7 +576,10 @@ SCADA_RT OpenFault SimState::open_fault(std::uint32_t channel) const noexcept {
     if (value == SIM_OPEN_OK) {
         return OpenFault::NONE;
     }
-    return value == SIM_OPEN_ABSENT ? OpenFault::ABSENT : OpenFault::FAILED;
+    if (value == SIM_OPEN_ABSENT) {
+        return OpenFault::ABSENT;
+    }
+    return value == SIM_OPEN_REFUSED ? OpenFault::REFUSED : OpenFault::FAILED;
 }
 
 SCADA_RT bool SimState::calls_failed(std::uint32_t channel) const noexcept {
