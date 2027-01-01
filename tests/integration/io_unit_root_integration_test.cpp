@@ -82,9 +82,14 @@ constexpr std::chrono::seconds STOP_MARGIN{5};
 constexpr std::string_view MEMLOCK_BYTES = "301989888";
 constexpr std::string_view NOFILE_LIMIT = "65536";
 constexpr std::string_view RTPRIO_LIMIT = "98";
-// A descriptor limit below any configuration's estimate (28 fixed alone,
-// scada/io/files_estimate.h): the first configuration is refused.
-constexpr int SHORT_NOFILE = 20;
+// SIM_TREE's descriptor estimate (scada/io/files_estimate.h): 28 fixed, the
+// simulator's state, and for its one command source 17 queue files, 4 of
+// the command thread and one link; and one below it, a limit that lets the
+// load read the store but refuses the configuration. A far lower limit
+// (20) fails the load's own opens instead, which a load retries (the
+// pipeline's second run).
+constexpr int SIM_TREE_ESTIMATE = 51;
+constexpr int SHORT_NOFILE = SIM_TREE_ESTIMATE - 1;
 // How long a unit's state may take to change, and how often it is read.
 constexpr std::chrono::seconds UNIT_WAIT{40};
 constexpr std::chrono::milliseconds POLL{50};
@@ -985,8 +990,8 @@ TEST_F(IoUnit, AKillRunsTheStopStepBeforeTheRestart) {
     ASSERT_TRUE(started());
     const std::string killed = property("MainPID");
     ASSERT_TRUE(systemctl({"kill", "--signal=KILL", unit()}));
-    const std::string exited = journal_entry(
-        {"MESSAGE=Main process exited, code=killed, status=9/KILL"});
+    const std::string exited =
+        journal_entry({"EXIT_CODE=killed", "EXIT_STATUS=9"});
     ASSERT_FALSE(exited.empty()) << journal();
     ASSERT_TRUE(restarted_after(killed));
     EXPECT_FALSE(
@@ -1016,9 +1021,11 @@ TEST_F(IoUnit, AFirstConfigurationOverTheLimitIsNotRestarted) {
         << journal();
     EXPECT_EQ(property("ExecMainStatus"), "5");
     EXPECT_EQ(property("NRestarts"), "0");
-    EXPECT_FALSE(journal_entry({"MESSAGE_ID=io-files-short", "FIRST=yes",
-                                "LIMIT=" + std::to_string(SHORT_NOFILE)})
-                     .empty())
+    EXPECT_FALSE(
+        journal_entry({"MESSAGE_ID=io-files-short", "FIRST=yes",
+                       "LIMIT=" + std::to_string(SHORT_NOFILE),
+                       "ESTIMATE=" + std::to_string(SIM_TREE_ESTIMATE)})
+            .empty())
         << journal();
     EXPECT_EQ(step_writes(), 1U) << "the stop step did not run once";
     EXPECT_TRUE(lines_are("1"));
