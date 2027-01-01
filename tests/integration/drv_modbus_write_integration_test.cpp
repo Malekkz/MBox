@@ -34,6 +34,20 @@
 namespace scada::test::driver_it {
 namespace {
 
+// The connections the simulator accepted in `out`: the driver's connects as
+// the simulator saw them, which a test can wait on at once where the
+// driver's `connects` is written every 10 s (D-389).
+std::size_t accepts_in(std::string_view out) {
+    std::size_t count = 0;
+    for (std::size_t at = out.find("accepted "); at != std::string_view::npos;
+         at = out.find("accepted ", at + 1)) {
+        if (at == 0 || out[at - 1] == '\n') {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // The Modbus functions read holding registers, write single coil, write
 // single register, write multiple coils and write multiple registers.
 constexpr int READ_HOLDING = 3;
@@ -480,8 +494,6 @@ void ModbusWrites::write_timed_out_reset_not_resent() {
                read_again_on_a_second_connection(out, 2);
     })) << sim_out();
     EXPECT_TRUE(holds_int("sys.dev.d2.state", RUNNING));
-    EXPECT_TRUE(holds_int("sys.dev.d2.errors", 0));
-    EXPECT_TRUE(holds_int("sys.dev.d2.timeouts", 0));
     EXPECT_TRUE(reads("d2.p", UNIT_2_VALUE));
     // Every change stored since the fault: d2.p never left GOOD and d2's
     // state never left RUNNING, not only their last values.
@@ -491,6 +503,9 @@ void ModbusWrites::write_timed_out_reset_not_resent() {
     // d2 kept its identity: no identity read of it on the new connection.
     EXPECT_FALSE(identity_read_again(sim_out())) << sim_out();
     EXPECT_TRUE(stops());
+    // d2's counters as the stop wrote them (D-389).
+    EXPECT_TRUE(holds_int("sys.dev.d2.errors", 0));
+    EXPECT_TRUE(holds_int("sys.dev.d2.timeouts", 0));
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
@@ -1401,7 +1416,6 @@ TEST_F(ModbusCommands,
     ASSERT_EQ(sim("fault gw 1 delay 4000 function 3 addresses 100 100"), "ok");
     ASSERT_EQ(sim("restart gw 1 0"), "ok");
     EXPECT_TRUE(holds_int("sys.dev.d1.state", INITIALISING));
-    EXPECT_TRUE(holds_int("sys.dev.d1.restarts", 1));
     EXPECT_TRUE(holds_int("sys.dev.d1.state", RUNNING));
     EXPECT_EQ(identity_reads(sim_out()), 2U) << sim_out();
     EXPECT_TRUE(ended(post("d1.level", SCADA_OP_OPERATE, WRITTEN,
@@ -1410,6 +1424,7 @@ TEST_F(ModbusCommands,
     EXPECT_TRUE(logged(R"(MESSAGE_ID="driver-selection-ended" OUTPUT="out1" )"
                        R"(REASON="device restart")"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.dev.d1.restarts", 1));  // as the stop wrote it
     EXPECT_EQ(write_requests(sim_out()), 0U) << sim_out();
 }
 
@@ -1527,9 +1542,12 @@ TEST_F(ModbusRtuOverTcpWrites, AWriteTimeOutIsNoResponseClosesAndIsNotResent) {
     ASSERT_EQ(sim("fault gw 1 silent function 6"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
     EXPECT_TRUE(closed_for("write time-out"));
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return accepts_in(out) >= 2;
+    })) << sim_out();
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));  // as the stop wrote it
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
 }
 
@@ -1558,11 +1576,14 @@ TEST_F(ModbusRtuOverTcpWrites,
     ASSERT_EQ(sim("fault gw 1 delay 1000 function 6 times 1"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
     EXPECT_TRUE(closed_for("write time-out"));
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return accepts_in(out) >= 2;
+    })) << sim_out();
     std::uint64_t answered = 0;
     EXPECT_TRUE(answered_ok(direct("d1.level", QUEUED), answered));
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));  // as the stop wrote it
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
     EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 2");
 }
@@ -1670,9 +1691,9 @@ TEST_F(ModbusRtuWrites, ALateAnswerToAWriteIsDiscardedAndTheNextIsItsOwn) {
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
     std::uint64_t answered = 0;
     EXPECT_TRUE(answered_ok(direct("d1.level", QUEUED), answered));
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));  // as the stop wrote it
     EXPECT_EQ(write_requests(sim_out()), 2U) << sim_out();
     EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 2");
     // The late echo came before any request after the write: inside the
@@ -1695,13 +1716,12 @@ TEST_F(ModbusRtuWrites, AWriteToALineNotReadIsNoResponseAndReadLate) {
     ASSERT_TRUE(start_writing(WRITE_TIMES_OUT));
     ASSERT_EQ(sim("listener gw stop_reading 5000"), "ok");
     EXPECT_TRUE(no_response(direct("d1.level", WRITTEN)));
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
     EXPECT_TRUE(sim_says([](std::string_view out) {
         return out.find("reading gw") != std::string_view::npos;
     }));
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 1));  // as the stop wrote it
     const std::string out = sim_out();
     EXPECT_EQ(write_requests(out), 1U) << out;
     EXPECT_EQ(sim("writes gw 1 holding 2"), "writes 1");
@@ -1734,9 +1754,14 @@ TEST_F(ModbusRtuPortVanish, AWriteWhosePortVanishesIsNoResponseAndReopened) {
     EXPECT_TRUE(sim_says([](std::string_view out) {
         return out.find("vanished ") != std::string_view::npos;
     })) << sim_out();
-    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));
+    // The reopen as the simulator saw it, inside the rate limit's period of
+    // the RS-485 record below (`connects` is written every 10 s, D-389).
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return out.find("opened ") != std::string_view::npos;  // reopened
+    })) << sim_out();
     EXPECT_TRUE(reads("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(holds_int("sys.drv.c1.connects", 2));  // as the stop wrote it
     EXPECT_EQ(write_requests(sim_out()), 1U) << sim_out();
     // DI 11.3, 0.27: each open logs the port's RS-485 settings, a pty's
     // "not supported": the first open at once; the reopen, within the rate

@@ -546,6 +546,13 @@ private:
 };
 
 // a. Each input line reaches its tag, GOOD: the high line 1, the low one 0.
+// The tests of ScanProcess that must see the system tags' counters written
+// while the process runs, every 10 s (DI 11.1, D-389), or their tag stand
+// still past that period: a suite of their own, so that `.scan` is no
+// longer than on main and its part has room for their waits (D-270;
+// the lead, #697).
+class ScanCounters : public ScanProcess {};
+
 TEST_F(ScanProcess, EachInputLineReachesItsTag) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     EXPECT_TRUE(reads("d1.button", 1));
@@ -614,9 +621,10 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     EXPECT_TRUE(reads("sys.dev.d1.points_absent", 0));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
@@ -642,8 +650,9 @@ TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
@@ -726,7 +735,7 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 // it as moved, `io-channel-moved` THREAD `none` once, and the rebuilt scan's
 // opener puts it on a helper, WHY `moved`, which starts. Its state was
 // handed over once: one open, one close at the stop, no call after it.
-TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
+TEST_F(ScanCounters, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
     // Line 3 as the test sets it (`--input-file`), high to begin with.
@@ -738,8 +747,9 @@ TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
          "--slow-read-count", "3", "--hold-moves", hold.string()}));
     ASSERT_TRUE(reads("d1.button", 1));
     // MOVING: the requests stand still, so their tag, written only when it
-    // changes, ages past the second at which counters are published.
-    constexpr std::int64_t STILL_NS = 1'500'000'000;
+    // changes, ages past the 10 s at which counters are published (DI 11.1,
+    // D-389), by the 1.5 s of margin it had over the 1 s period before.
+    constexpr std::int64_t STILL_NS = 11'500'000'000;
     EXPECT_TRUE(eventually(handle("sys.dev.d1.requests"),
                            [](const scada_value& value) {
                                return value.value > 0 &&
@@ -800,7 +810,7 @@ TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
 // is counted in the device's `invalid`, and the main thread logs
 // `io-sample-kind` once for the device, however many scans follow; the
 // other input is read as usual.
-TEST_F(ScanProcess, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
+TEST_F(ScanCounters, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
     // Point 0 of c1: d1's `button`, read as a bool.
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--wrong-kind-point", "0"}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-sample-kind")"));
@@ -1071,7 +1081,7 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 // place (D-404), never the detach. The HAL reconfigures its channel (each
 // line SAME), so it counts one open, closed by the stop; the input reads
 // GOOD through the reload, and the rebuilt scan runs at the new period.
-TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
+TEST_F(ScanCounters, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same"}));
     ASSERT_TRUE(reads("d1.button", 1));
     std::size_t blips = 0;
@@ -2177,10 +2187,16 @@ std::function<bool(const scada_value&)> stored(std::uint64_t expected) {
     };
 }
 
+// The tests of IoProcess that must see the system tags' counters or
+// averages written while scada-io runs, every 10 s (DI 11.1, D-389), and
+// the 4 s helper call: a suite of their own, so that its part of the
+// CTest tests has room for their waits (D-270; the C++ review of PR 627).
+class IoCounters : public IoProcess {};
+
 // j1. The system tags of a local channel and its device (DI 11.1; #518,
 // D-344): GOOD with their values while scada-io runs, each counter within
-// a second or so of its change.
-TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
+// its period of 10 s or so of its change (D-389).
+TEST_F(IoCounters, TheSystemTagsReadGoodWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));
@@ -2196,7 +2212,7 @@ TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
 
 // j1a. The counters, times and averages move at most once a second: 10 ms
 // reads, 1 s writes.
-TEST_F(IoProcess, TheCountersMoveWhileRunning) {
+TEST_F(IoCounters, TheCountersMoveWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     EXPECT_TRUE(
@@ -2230,7 +2246,7 @@ std::function<bool(const scada_value&)> near_period(double period_ms) {
 
 // j1a2. Every group's period is the scan period, and follows a live
 // re-time (the committee's ruling on #518, condition (2)).
-TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
+TEST_F(IoCounters, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io("50ms"));
     EXPECT_TRUE(reads_so("sys.drv.c1.period.fast", near_period(50.0)));
@@ -2248,15 +2264,14 @@ TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
 TEST_F(IoProcess, TheStopLeavesTheChannelNotConnectedAndTheLastCounts) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
-    ASSERT_TRUE(
-        reads_so("sys.dev.d1.requests",
-                 good_so([](std::uint64_t value) { return value > 0; })));
-    const std::uint64_t running = read(handle("sys.dev.d1.requests")).value;
+    // Read while running: the button's value came from a read_inputs call.
+    ASSERT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(stops());
     EXPECT_TRUE(reads_so("sys.drv.c1.state", stored(0)));  // disconnected
     EXPECT_TRUE(reads_so("sys.dev.d1.state", stored(1)));  // CONNECTING
-    // Flushed at the stop: never less than what was read while running.
-    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, running);
+    // Flushed at the stop, before the 10 s period (D-389): every call
+    // counted, at least the one the button was read by.
+    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, 1U);
 }
 
 // j1c. A HAL error makes the device DEMOTED (DI 3.5, 0.36; D-344), logged
@@ -2269,9 +2284,6 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(sim({"calls", "c1", "failed"}));
     EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
     EXPECT_TRUE(reads("sys.drv.c1.state", 2));  // the channel stays open
-    EXPECT_TRUE(reads_so("sys.dev.d1.errors", good_so([](std::uint64_t value) {
-                             return value > 0;
-                         })));
     EXPECT_TRUE(
         reads_so("sys.dev.d1.last_status",
                  good_so([](std::uint64_t value) { return value != 0; })));
@@ -2281,6 +2293,8 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     EXPECT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
+    // The errors counted, as the stop wrote them (D-389).
+    EXPECT_GT(read(handle("sys.dev.d1.errors")).value, 0U);
     expect_one_episode(driver().err());
 }
 
@@ -2290,7 +2304,7 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
 // on 107-f1b, A and S2: the stall is measured per call). The inputs arrive
 // late but GOOD, the device stays RUNNING through two whole delayed calls,
 // and no `io-helper-stalled` is logged.
-TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
+TEST_F(IoCounters, AFourSecondCallOnAHelperIsNotAStall) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     std::string yaml(SIM_INPUTS);
     const std::string backend = "backend: simulator";
@@ -5087,10 +5101,11 @@ TEST_F(IoOutputCommands, WritesAreCountedInTheSystemTags) {
     ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
     ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_DEVICE_ERROR,
                         DEVICE_FAULT));
-    EXPECT_TRUE(reads("sys.dev.d1.errors", 1));
     ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
     EXPECT_TRUE(writes_line(1));
     EXPECT_TRUE(stops());
+    // The refused write's error, as the stop wrote it (D-389).
+    EXPECT_EQ(read(handle("sys.dev.d1.errors")).value, 1U);
 }
 
 // A line that refuses the write: the command is answered DEVICE_FAULT.
@@ -6574,14 +6589,21 @@ void print_lateness(const std::string& err) {
 }
 
 // The work of each cycle, and of the cycles that wrote the system tags'
-// counters (#518, D-344): once a second, all channels in one cycle, so about
-// one in a thousand here. The times are measured only: printed for the record.
+// counters (#518, D-344): every 10 s (D-389), all channels in one cycle, so
+// one or two in the 10,000 cycles of about 10 s here: at least one, and at
+// most one more than the whole periods of the run's measured time, so that
+// counters written every second again fail here too (the C++ review of
+// PR 627). The times are measured only: printed for the record.
 void print_cycle_work(const std::string& err) {
     const std::string cycle = counted_word(err, "cycle_us");
     const std::string counter = counted_word(err, "counter_us");
     EXPECT_FALSE(cycle.empty()) << err;
     EXPECT_FALSE(counter.empty()) << err;
-    EXPECT_GE(counted(err, "counter_cycles"), 5U) << err;
+    constexpr std::uint64_t COUNTER_PERIOD_MS = 10'000;
+    const std::uint64_t counters = counted(err, "counter_cycles");
+    EXPECT_GE(counters, 1U) << err;
+    EXPECT_LE(counters, 1 + (counted(err, "armed_ms") / COUNTER_PERIOD_MS))
+        << err;
     std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
               << counted_word(err, "counter_cycles")
               << " cycles that wrote counters, p50/p99/max in us: " << counter

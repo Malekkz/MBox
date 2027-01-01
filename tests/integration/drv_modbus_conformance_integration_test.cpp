@@ -170,6 +170,20 @@ std::size_t unit_requests(const std::string& out, int unit) {
     return requests_to(out, unit).size();
 }
 
+// The connections the simulator accepted in `out`: the driver's connects
+// as the simulator saw them, which a test can wait on at once where the
+// driver's `connects` is written every 10 s (D-389).
+std::size_t accepts(std::string_view out) {
+    std::size_t count = 0;
+    for (std::size_t at = out.find("accepted "); at != std::string_view::npos;
+         at = out.find("accepted ", at + 1)) {
+        if (at == 0 || out[at - 1] == '\n') {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // The functions of the requests to `unit` in `out`, each once, in order.
 std::vector<int> functions_of(const std::string& out, int unit) {
     std::vector<int> functions;
@@ -284,6 +298,33 @@ protected:
         return ::testing::AssertionFailure()
                << name << " is " << as_int(read(handle(name))) << ", under "
                << least;
+    }
+
+    // After `stops()`: the counter `name` ended at `least` or more. The stop
+    // writes every counter at once, where a running driver writes them every
+    // 10 s (DI 11.1, D-389), so a test that needs only the final count reads
+    // it here rather than wait. Once the driver is gone its tags are
+    // OWNER_DOWN, so the value alone is read.
+    ::testing::AssertionResult finally_counts(const std::string& name,
+                                              std::int64_t least) {
+        const std::int64_t value = as_int(read(handle(name)));
+        if (value >= least) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << name << " ended at " << value << ", under " << least;
+    }
+
+    // After `stops()`: the counter `name` ended at exactly `expected`; as
+    // `finally_counts`.
+    ::testing::AssertionResult finally_reaches(const std::string& name,
+                                               std::int64_t expected) {
+        const std::int64_t value = as_int(read(handle(name)));
+        if (value == expected) {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure()
+               << name << " ended at " << value << ", not " << expected;
     }
 
     // `name` reads GOOD with `value`.
@@ -453,10 +494,14 @@ void ModbusConformance::an_illegal_address_splits_a_merged_read_once() {
     EXPECT_TRUE(
         bad_with("d3.b", SCADA_FLAG_NOT_INIT | SCADA_FLAG_LOCAL_TIME, 0));
     EXPECT_TRUE(reaches("sys.dev.d3.points_absent", 1));
-    // Several polls after the split, of the 200 ms group.
-    EXPECT_TRUE(counts("sys.dev.d3.requests", 10));
+    // Several polls after the split, of the 200 ms group, as the simulator
+    // saw them (the counters are written every 10 s, D-389).
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), 3) >= 10;
+    })) << sim_out();
     EXPECT_TRUE(reaches("sys.dev.d3.state", RUNNING));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d3.requests", 10));
     EXPECT_EQ(requests_of(sim_out(), 3, 3), 1U) << sim_out();
 }
 
@@ -485,9 +530,12 @@ void ModbusConformance::illegal_function_and_illegal_value_are_absent() {
     EXPECT_TRUE(bad_with("d1.i", never_read, 0));
     EXPECT_TRUE(bad_with("d1.c", never_read, 0));
     EXPECT_TRUE(reaches("sys.dev.d1.points_absent", 2));
-    EXPECT_TRUE(counts("sys.dev.d1.requests", 10));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), 1) >= 10;
+    })) << sim_out();
     EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.requests", 10));
 }
 
 TEST_F(ModbusConformance, IllegalFunctionAndIllegalValueAreAbsent) {
@@ -506,7 +554,6 @@ void ModbusConformance::a_server_failure_is_invalid_without_comm_fail() {
     ASSERT_EQ(sim("fault gw 1 exception 4"), "ok");
     EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d1.last_status", 4));
-    EXPECT_TRUE(counts("sys.dev.d1.invalid", 1));
     // Not demoted, as for 08, and not yet REFUSING: that takes a full poll
     // period (the next test).
     EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
@@ -514,6 +561,7 @@ void ModbusConformance::a_server_failure_is_invalid_without_comm_fail() {
     ASSERT_EQ(sim("clear gw 1"), "ok");
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.invalid", 1));
 }
 
 TEST_F(ModbusConformance, AServerFailureIsInvalidWithoutCommFail) {
@@ -564,16 +612,21 @@ void ModbusConformance::another_exception_code_is_invalid_and_counted() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    const std::size_t before = unit_requests(sim_out(), 1);
     ASSERT_EQ(sim("fault gw 1 exception 8"), "ok");
     EXPECT_TRUE(bad_with("d1.p", SCADA_FLAG_LOCAL_TIME, SIM_VALUE));
-    EXPECT_TRUE(counts("sys.dev.d1.exceptions", 3));
-    EXPECT_TRUE(counts("sys.dev.d1.invalid", 3));
+    // Three answers with 08, as the simulator saw them (D-389).
+    EXPECT_TRUE(sim_says([before](std::string_view out) {
+        return unit_requests(std::string(out), 1) >= before + 4;
+    })) << sim_out();
     EXPECT_TRUE(reaches("sys.dev.d1.last_status", 8));
     EXPECT_EQ(as_int(read(handle("sys.dev.d1.state"))), RUNNING);
     // Its code's record (11.3; DI 0.28, D-306).
     EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-device-exception" )"
                             R"(CHANNEL="c1" DEVICE="d1" CODE="08" COUNT=")"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.exceptions", 3));
+    EXPECT_TRUE(finally_counts("sys.dev.d1.invalid", 3));
 }
 
 TEST_F(ModbusConformance, AnotherExceptionCodeIsInvalidAndCounted) {
@@ -587,13 +640,18 @@ void ModbusConformance::a_busy_answer_never_demotes() {
     ASSERT_TRUE(
         run([](std::uint16_t port) { return two_units(port, FAILS_FAST); }));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    const std::size_t before = unit_requests(sim_out(), 1);
     ASSERT_EQ(sim("fault gw 1 exception 6"), "ok");
-    // Far more busy answers than demote_after (2).
-    EXPECT_TRUE(counts("sys.dev.d1.refusals", 10));
+    // Far more busy answers than demote_after (2), as the simulator saw
+    // them (D-389).
+    EXPECT_TRUE(sim_says([before](std::string_view out) {
+        return unit_requests(std::string(out), 1) >= before + 11;
+    })) << sim_out();
     const scada_value state = read(handle("sys.dev.d1.state"));
     EXPECT_EQ(as_int(state), RUNNING);
     EXPECT_FALSE(comm_fail(read(handle("d1.p"))));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.refusals", 10));
 }
 
 TEST_F(ModbusConformance, ABusyAnswerNeverDemotes) {
@@ -610,8 +668,8 @@ void ModbusConformance::a_gateway_without_a_route_demotes_that_unit_only() {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(unit_2_demoted_alone("fault gw 2 exception 10"));
     EXPECT_TRUE(unit_2_demoted_alone("fault gw 2 exception 11"));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 TEST_F(ModbusConformance, AGatewayWithoutARouteDemotesThatUnitOnly) {
@@ -641,8 +699,8 @@ void ModbusConformance::silent_unit_demoted_probed_recovers() {
     ASSERT_EQ(sim("clear gw 2"), "ok");
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
     // The probes: requests to unit 2 at least 1 s apart while demoted.
     constexpr std::int64_t BACKOFF_NS = 1'000'000'000;
     EXPECT_GE(gaps_of_at_least(sim_out(), 2, BACKOFF_NS), 2U) << sim_out();
@@ -655,10 +713,10 @@ TEST_F(ModbusConformance, ASilentUnitIsDemotedProbedAtItsBackOffAndRecovers) {
 // Test 15: time-outs within startup_grace do not count. A unit silent from
 // the start, with a grace of 15 s, times out several times and is still
 // INITIALISING, not demoted; it is demoted only after the grace. Three
-// time-outs of 200 ms on the 200 ms group, and the counter's publication
-// (at most once a second), take about 2 s: the read of the state has about
-// 13 s of margin before the grace ends, for a loaded machine (the review of
-// PR 370; 10 s left about 8 s).
+// time-outs of 200 ms on the 200 ms group take about 1 s, seen in the
+// simulator's log (the counter is written every 10 s, D-389): the read of
+// the state has about 14 s of margin before the grace ends, for a loaded
+// machine (the review of PR 370; 10 s left about 8 s).
 TEST_F(ModbusConformance, TimeOutsWithinTheStartupGraceDoNotCount) {
     constexpr std::int64_t INITIALISING = 2;
     ASSERT_TRUE(run(
@@ -672,10 +730,14 @@ TEST_F(ModbusConformance, TimeOutsWithinTheStartupGraceDoNotCount) {
         },
         "fault gw 2 silent\n"));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
-    EXPECT_TRUE(counts("sys.dev.d2.timeouts", 3));
+    // The fourth request is sent once the third has timed out.
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), 2) >= 4;
+    })) << sim_out();
     EXPECT_EQ(as_int(read(handle("sys.dev.d2.state"))), INITIALISING);
     EXPECT_TRUE(reaches("sys.dev.d2.state", DEMOTED));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d2.timeouts", 3));
 }
 
 // Test 16: a lost connection sets every device of the channel BAD with
@@ -694,12 +756,17 @@ void ModbusConformance::lost_and_refused_connection() {
     EXPECT_TRUE(failed_keeping("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d1.state", CONNECTING));
     EXPECT_TRUE(reaches("sys.dev.d2.state", CONNECTING));
-    EXPECT_TRUE(counts("sys.drv.c1.refused_connects", 1));
+    // A connect refused, as the driver logged it (11.3; D-389: the counter
+    // is checked after the stop).
+    EXPECT_TRUE(
+        driver_logs(R"(MESSAGE_ID="driver-connection-refused" CHANNEL="c1")"));
     ASSERT_EQ(sim("listener gw accept"), "ok");
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
-    EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
     EXPECT_TRUE(stops());
+    // The counters, as the stop wrote them (D-389).
+    EXPECT_TRUE(finally_counts("sys.drv.c1.refused_connects", 1));
+    EXPECT_TRUE(finally_counts("sys.drv.c1.connects", 2));
 }
 
 TEST_F(ModbusConformance,
@@ -819,19 +886,16 @@ void ModbusConformance::devices_sharing_a_unit_id() {
     ASSERT_EQ(sim("fault gw 2 silent"), "ok");
     EXPECT_TRUE(reaches("sys.dev.d2.state", DEMOTED));
     EXPECT_TRUE(reaches("sys.dev.d3.state", DEMOTED));
-    // Wait until the counters show every request the simulator saw.
-    std::size_t lost = 0;
-    EXPECT_TRUE(eventually(
-        handle("sys.dev.d2.timeouts"), [&](const scada_value& value) {
-            lost = unit_requests(sim_out(), 2) - before;
-            const std::int64_t counted =
-                as_int(value) + as_int(read(handle("sys.dev.d3.timeouts")));
-            return value.quality == SCADA_QUALITY_GOOD &&
-                   counted == static_cast<std::int64_t>(lost);
-        }));
+    const std::size_t lost = unit_requests(sim_out(), 2) - before;
     EXPECT_EQ(lost, 2U) << sim_out();
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
+    // Stopped long before the first probe; the stop writes the counters
+    // (D-389), which match every request the simulator saw.
     EXPECT_TRUE(stops());
+    EXPECT_EQ(unit_requests(sim_out(), 2) - before, lost) << sim_out();
+    EXPECT_EQ(as_int(read(handle("sys.dev.d2.timeouts"))) +
+                  as_int(read(handle("sys.dev.d3.timeouts"))),
+              static_cast<std::int64_t>(lost));
 }
 
 TEST_F(ModbusConformance, DevicesSharingAUnitIdShareTheirFailureCount) {
@@ -862,11 +926,16 @@ TEST_F(ModbusConformance, ASentinelOnlyAnswerNeverDemotes) {
                (value.quality_flags &
                 (SCADA_FLAG_COMM_FAIL | SCADA_FLAG_NOT_INIT)) == 0;
     })) << driver_err();
-    EXPECT_TRUE(counts("sys.dev.d2.sentinels", 10));
+    // Ten more answers of markers, as the simulator saw them (D-389).
+    const std::size_t marked = unit_requests(sim_out(), 2);
+    EXPECT_TRUE(sim_says([marked](std::string_view out) {
+        return unit_requests(std::string(out), 2) >= marked + 10;
+    })) << sim_out();
     EXPECT_EQ(as_int(read(handle("sys.dev.d2.state"))), RUNNING);
-    EXPECT_EQ(as_int(read(handle("sys.dev.d2.timeouts"))), 0);
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d2.sentinels", 10));
+    EXPECT_TRUE(finally_reaches("sys.dev.d2.timeouts", 0));
 }
 
 // Test 19: cached values with a health rule give COMM_FAIL (CS 4.9). A
@@ -1084,9 +1153,9 @@ void ModbusGateway::one_dead_unit_demoted_alone() {
     EXPECT_TRUE(live_units_keep_their_periods(DEAD_UNIT));
     EXPECT_TRUE(others_good(DEAD_UNIT));
     EXPECT_TRUE(others_running(DEAD_UNIT));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(count_of(sim_out(), "closed "), 0U) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 TEST_P(ModbusGateway, OneDeadUnitIsDemotedAloneWithNoReconnect) {
@@ -1099,10 +1168,14 @@ TEST_P(ModbusGateway, ASilentGatewayIsReconnected) {
     ASSERT_TRUE(run_gateway());
     EXPECT_TRUE(others_good(0));
     ASSERT_EQ(sim("listener gw silent"), "ok");
-    EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
+    // The reconnect, as the simulator saw it (D-389).
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return accepts(out) >= 2;
+    })) << sim_out();
     ASSERT_EQ(sim("listener gw answer"), "ok");
     EXPECT_TRUE(others_good(0));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.drv.c1.connects", 2));
 }
 
 INSTANTIATE_TEST_SUITE_P(OfFiveAndTwenty, ModbusGateway,
@@ -1292,8 +1365,11 @@ TEST_F(ModbusScheduling, AdjacentRegistersAreOneRequestOnTheWire) {
         {"d3.r1", "d3.r2", "d3.r3", "d3.r4", "d3.r5", "d3.r6", "d3.r7",
          "d3.r8"}));
     EXPECT_TRUE(good("d3.r8", COUNT));
-    EXPECT_TRUE(counts("sys.dev.d3.requests", 5));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= 5;
+    })) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d3.requests", 5));
     const std::vector<Request> requests = requests_to(sim_out(), UNIT);
     EXPECT_GE(requests.size(), 5U);
     EXPECT_TRUE(std::ranges::all_of(requests, [](const Request& request) {
@@ -1330,8 +1406,11 @@ TEST_F(ModbusScheduling, NoReadAndExclusiveRangesAreHonouredOnTheWire) {
     EXPECT_TRUE(good("d4.a6", 6));
     EXPECT_TRUE(good("d4.b10", 10));
     EXPECT_TRUE(good("d4.b12", 12));
-    EXPECT_TRUE(counts("sys.dev.d4.requests", 8));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= 8;
+    })) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d4.requests", 8));
     const std::string out = sim_out();
     EXPECT_TRUE(covering(out, UNIT, 3, 4).empty()) << shapes(out, UNIT);
     const std::vector<Request> exclusive = covering(out, UNIT, 10, 11);
@@ -1363,8 +1442,11 @@ void ModbusConformance::
         "device gw 3\nset gw 3 holding 1 4\nset gw 3 input 1 5\n",
         {"d3.h", "d3.i"}));
     EXPECT_TRUE(good("d3.i", 5));
-    EXPECT_TRUE(counts("sys.dev.d3.requests", 8));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= 8;
+    })) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d3.requests", 8));
     EXPECT_TRUE(
         spaced_at_least(sim_out(), UNIT, 8, INTERVAL_NS - DELIVERY_JITTER_NS));
 }
@@ -1447,8 +1529,8 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
             return lost_read_read_at_the_next_poll(std::string(out), UNIT, 1);
         })) << shapes(sim_out(), UNIT);
         EXPECT_TRUE(good("d3.q", 7));
-        EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
         EXPECT_TRUE(stops());
+        EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
         // The flags may be lost: logged once, with the device and the
         // range's table and first address (7.3; D-322).
         EXPECT_EQ(count_of(driver_err(),
@@ -1459,8 +1541,8 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
             << driver_err();
         return;
     }
-    // The lost read closed the connection; a second one reads again.
-    EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
+    // The lost read closed the connection; a second one reads again (the
+    // simulator's log shows it; `connects` is checked after the stop).
     EXPECT_TRUE(good("d3.q", 7));
     EXPECT_TRUE(sim_says([](std::string_view out) {
         return lost_read_not_tried_again(std::string(out), UNIT, 1, 1);
@@ -1475,6 +1557,7 @@ void ModbusConformance::lost_side_effect_read_not_retried() {
     EXPECT_FALSE(left(changes, "d4.v", OTHER_VALUE));
     EXPECT_FALSE(left(changes, "sys.dev.d4.state", RUNNING));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.drv.c1.connects", 2));
     // Closed, and logged as lost: the request may have reached the device,
     // which then cleared its flags (D-322, round 1).
     EXPECT_EQ(
@@ -1510,7 +1593,6 @@ void ModbusConformance::broken_side_effect_answer_is_lost() {
     EXPECT_TRUE(good("d3.q", 7));
     ASSERT_EQ(sim("fault gw 3 broken addresses 1 1 times 1"), "ok");
     if (channel_type() == "tcp") {
-        EXPECT_TRUE(counts("sys.drv.c1.connects", 2));
         EXPECT_TRUE(sim_says([](std::string_view out) {
             return read_again_on_a_later_connection(std::string(out), UNIT);
         })) << shapes(sim_out(), UNIT);
@@ -1521,6 +1603,8 @@ void ModbusConformance::broken_side_effect_answer_is_lost() {
     }
     EXPECT_TRUE(good("d3.q", 7));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(
+        finally_counts("sys.drv.c1.connects", channel_type() == "tcp" ? 2 : 1));
     EXPECT_EQ(
         count_of(driver_err(), R"(MESSAGE_ID="driver-side-effect-lost" )"
                                R"(CHANNEL="c1" DEVICE="d3" TABLE="holding" )"
@@ -1601,8 +1685,11 @@ TEST_F(ModbusScheduling, AnAtomicRangeIsNeverSplitOnTheWire) {
         {"d4.a4", "d4.a5", "d4.a6", "d4.a7"}));
     EXPECT_TRUE(
         all_good({{"d4.a4", 4}, {"d4.a5", 5}, {"d4.a6", 6}, {"d4.a7", 7}}));
-    EXPECT_TRUE(counts("sys.dev.d4.requests", 9));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= 9;
+    })) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d4.requests", 9));
     const std::string out = sim_out();
     const std::vector<Request> atomic = covering(out, UNIT, 5, 6);
     EXPECT_FALSE(atomic.empty());
@@ -1669,7 +1756,9 @@ TEST_F(ModbusScheduling, ASideEffectRangeIsReadOncePerPollAndNeverByAProbe) {
         "range gw 5 side_effect holding 20 20\n",
         {"d5.p", "d5.se"}));
     EXPECT_TRUE(good("d5.p", 51));
-    EXPECT_TRUE(counts("sys.dev.d5.requests", 10));
+    EXPECT_TRUE(sim_says([](std::string_view out) {
+        return unit_requests(std::string(out), UNIT) >= 10;
+    })) << sim_out();
     const std::vector<Request> polls = covering(sim_out(), UNIT, 20, 20);
     ASSERT_GE(polls.size(), 3U);
     EXPECT_TRUE(each_apart(polls, HALF_A_POLL_NS)) << shapes(sim_out(), UNIT);
@@ -1683,6 +1772,7 @@ TEST_F(ModbusScheduling, ASideEffectRangeIsReadOncePerPollAndNeverByAProbe) {
     ASSERT_EQ(sim("clear gw 5"), "ok");
     EXPECT_TRUE(reaches("sys.dev.d5.state", RUNNING));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d5.requests", 10));
     EXPECT_TRUE(probes_skip(sim_out(), UNIT, demoted_at, cleared_at, 20));
 }
 
@@ -1708,11 +1798,11 @@ TEST_F(ModbusConformance, AnUptimeThatGoesBackIsARestart) {
     ASSERT_EQ(sim("set gw 1 holding 7 100"), "ok");
     EXPECT_TRUE(good("d1.up", 100));
     ASSERT_EQ(sim("restart gw 1 300"), "ok");
-    EXPECT_TRUE(counts("sys.dev.d1.restarts", 1));
     EXPECT_TRUE(good("d1.up", 5));
     EXPECT_TRUE(reaches("sys.dev.d1.state", RUNNING));
     EXPECT_TRUE(good("d1.p", SIM_VALUE));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.restarts", 1));
     EXPECT_GE(restart_counts(driver_err()), 1U) << driver_err();
 }
 
@@ -1871,7 +1961,9 @@ protected:
         if (step && closes(sim_out()) != 0U) {
             step = ::testing::AssertionFailure() << "a connection closed";
         }
-        return step ? reaches("sys.drv.c1.connects", 1) : step << sim_out();
+        // One connection throughout: the caller checks `connects` after the
+        // stop, which writes it at once (D-389).
+        return step ? step : step << sim_out();
     }
 };
 
@@ -1882,9 +1974,9 @@ TEST_F(ModbusRtuOverTcp, TwoUnitsReadThroughTheGatewayInRtuFraming) {
         return two_units_over_rtu(port, FAILS_FAST);
     }));
     EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // Acceptance item 2 (DI 7.1, annex A "Timeout, broken frame"): an answer
@@ -1899,6 +1991,7 @@ TEST_F(ModbusRtuOverTcp, ABadCrcIsRetriedThenCommFailWithoutAClose) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 broken"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // The same for a noise byte before the answer: the frame that follows is
@@ -1910,6 +2003,7 @@ TEST_F(ModbusRtuOverTcp, ANoiseByteIsRetriedThenCommFailWithoutAClose) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // The round trip of each read function (#106, r-3b): the driver's RTU
@@ -1931,6 +2025,7 @@ TEST_F(ModbusRtuOverTcp, TheRequestedUnitWithAWrongFunctionIsABrokenAnswer) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1 2"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // A time-out is the same: retried, then COMM_FAIL and demoted.
@@ -1941,6 +2036,7 @@ TEST_F(ModbusRtuOverTcp, ATimeOutIsRetriedThenCommFailWithoutAClose) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 silent"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // Test 42, the read time-out (DI 7.3): with the whole gateway silent, both
@@ -1964,9 +2060,9 @@ TEST_F(ModbusRtuOverTcp, ReadTimeOutsNeverCloseTheConnection) {
     })) << sim_out();
     ASSERT_EQ(sim("listener gw answer"), "ok");
     EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // Test 42, another unit's answer (DI 7.3): every answer to unit 1 names
@@ -1988,15 +2084,16 @@ TEST_F(ModbusRtuOverTcp, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
                             R"(DEVICE="d1" EXPECTED_UNIT="1" )"
                             R"(RECEIVED_UNIT="2" COUNT=")"));
     // d2's counts once the drops have happened: after the record, and after
-    // d1's second time-out, which waited through d2's turns.
-    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 2));
+    // d1's demotion, its second time-out, which waited through d2's turns;
+    // read as the stop wrote them (D-389).
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
-    EXPECT_TRUE(reaches("sys.dev.d2.errors", 0));
-    EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(closes(sim_out()), 0U) << sim_out();
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.timeouts", 2));
+    EXPECT_TRUE(finally_reaches("sys.dev.d2.errors", 0));
+    EXPECT_TRUE(finally_reaches("sys.dev.d2.timeouts", 0));
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // --- rtu on a serial line (#106, slice r-3c) ------------------------------
@@ -2080,8 +2177,8 @@ TEST_F(ModbusRtu, TwoUnitsReadOnTheLine) {
         return two_units_on_the_line(port, FAILS_FAST);
     }));
     EXPECT_TRUE(all_good({{"d1.p", SIM_VALUE}, {"d2.p", UNIT_2_VALUE}}));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // Functions 1 to 4 on the line: the driver's request, the simulator's
@@ -2100,6 +2197,7 @@ TEST_F(ModbusRtu, ABadCrcIsRetriedThenCommFail) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 broken"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // A noise byte before the answer: the same.
@@ -2110,6 +2208,7 @@ TEST_F(ModbusRtu, ANoiseByteIsRetriedThenCommFail) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 noise 1"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // A time-out: the same.
@@ -2120,6 +2219,7 @@ TEST_F(ModbusRtu, ATimeOutIsRetriedThenCommFail) {
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(retried_then_comm_fail("fault gw 2 silent"));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // DI 11.3, 0.27: the open of the port logs its RS-485 settings, which a
@@ -2151,14 +2251,14 @@ TEST_F(ModbusRtu, AnAnswerOfAnotherUnitIsDroppedAndCountsAgainstNone) {
     EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-stale-frame" CHANNEL="c1" )"
                             R"(DEVICE="d1" EXPECTED_UNIT="1" )"
                             R"(RECEIVED_UNIT="2" COUNT=")"));
-    // d2's counts once the drops have happened.
-    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 2));
+    // d2's counts once the drops have happened, as the stop wrote them.
     EXPECT_TRUE(good("d2.p", UNIT_2_VALUE));
     EXPECT_TRUE(reaches("sys.dev.d2.state", RUNNING));
-    EXPECT_TRUE(reaches("sys.dev.d2.errors", 0));
-    EXPECT_TRUE(reaches("sys.dev.d2.timeouts", 0));
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.timeouts", 2));
+    EXPECT_TRUE(finally_reaches("sys.dev.d2.errors", 0));
+    EXPECT_TRUE(finally_reaches("sys.dev.d2.timeouts", 0));
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
 }
 
 // --- The conformance tests in every framing (#106, r-4) --------------------
@@ -2597,9 +2697,9 @@ TEST_F(ModbusRtuLateAnswer, ALateAnswerAfterATimeOutIsDiscarded) {
         << as_int(read(handle("d1.p")));
     EXPECT_TRUE(good_with(read(handle("d1.q")), Q_VALUE))
         << as_int(read(handle("d1.q")));
-    EXPECT_TRUE(counts("sys.dev.d1.timeouts", 1)) << "\n" << sim_out();
-    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
     EXPECT_TRUE(stops());
+    EXPECT_TRUE(finally_counts("sys.dev.d1.timeouts", 1)) << "\n" << sim_out();
+    EXPECT_TRUE(finally_reaches("sys.drv.c1.connects", 1));
     EXPECT_EQ(count_of(driver_err(), R"(MESSAGE_ID="driver-stale-frame")"), 0U)
         << driver_err();
 }
@@ -2819,8 +2919,25 @@ protected:
         }
         EXPECT_TRUE(
             reaches("sys.dev." + device.name + ".requests_per_scan", planned));
-        EXPECT_TRUE(counts("sys.dev." + device.name + ".requests",
-                           planned * (MERGE_CYCLES + 1)));
+        // The polls as the simulator saw them; `requests` is checked after
+        // the stop, which writes it at once (D-389).
+        const auto made =
+            static_cast<std::size_t>(planned * (MERGE_CYCLES + 1));
+        EXPECT_TRUE(sim_says([&device, made](std::string_view out) {
+            return unit_requests(std::string(out), device.unit) >= made;
+        })) << sim_out();
+    }
+
+    // After the stop: `device`'s counters as the stop wrote them (D-389):
+    // every poll counted, no invalid and no sentinel sample.
+    void check_counted(const Merged& device) {
+        SCOPED_TRACE(device.name);
+        const std::string prefix = "sys.dev." + device.name;
+        EXPECT_TRUE(
+            finally_counts(prefix + ".requests",
+                           planned_requests(device) * (MERGE_CYCLES + 1)));
+        EXPECT_TRUE(finally_reaches(prefix + ".invalid", 0));
+        EXPECT_TRUE(finally_reaches(prefix + ".sentinels", 0));
     }
 
     // Every point of `device` delivered at every poll (SCADA's review of
@@ -2833,10 +2950,15 @@ protected:
         constexpr std::int64_t WINDOW_POLLS = 2;
         const std::vector<std::uint32_t> changes = change_counts(device);
         const std::int64_t started = monotonic_ns();
-        const std::string requests = "sys.dev." + device.name + ".requests";
-        const std::int64_t sent = as_int(read(handle(requests)));
-        ASSERT_TRUE(
-            counts(requests, sent + (planned_requests(device) * WINDOW_POLLS)));
+        // WINDOW_POLLS polls answered: the simulator has seen the requests
+        // of one poll more (D-389: `requests` is written every 10 s).
+        const std::size_t sent = unit_requests(sim_out(), device.unit);
+        const auto window = static_cast<std::size_t>(planned_requests(device) *
+                                                     (WINDOW_POLLS + 1));
+        ASSERT_TRUE(sim_says([&device, sent, window](std::string_view out) {
+            return unit_requests(std::string(out), device.unit) >=
+                   sent + window;
+        })) << sim_out();
         for (int point = 0; point < MERGE_POINTS; ++point) {
             EXPECT_TRUE(
                 written_unchanged(device, point, started,
@@ -2868,6 +2990,7 @@ TEST_F(ModbusMerging, EachPollReadsThePlannersBlocksAndNothingElse) {
     for (const Merged& device : merged_devices()) {
         EXPECT_TRUE(reads_exactly_its_blocks(out, device))
             << shapes(out, device.unit);
+        check_counted(device);
     }
     const auto& devices = merged_devices();
     std::cout << "merging: " << MERGE_POINTS << " points " << MERGE_SPACING

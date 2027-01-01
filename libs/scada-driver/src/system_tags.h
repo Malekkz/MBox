@@ -227,24 +227,29 @@ struct LocalChannel {
 
 class SystemTags {
 public:
-    // How often counters, times and averages are written at most (11.1).
-    static constexpr std::int64_t PERIOD_NS = 1'000'000'000;
+    // How often counters, `last_ok_time` and averages are written at most
+    // (11.1, D-389): 300 devices would otherwise write about 1,000 changes a
+    // second to the change rings. `last_status`, `points_absent` and
+    // `requests_per_scan` go with the states, as they change.
+    static constexpr std::int64_t PERIOD_NS = 10'000'000'000;
 
     // `ctx` is borrowed and used only from the worker's thread; the tags
     // are written by `handles.write`.
     SystemTags(scada_ctx* ctx, SystemTagHandles handles) noexcept;
 
-    // Writes what changed: the states at every call, the other signals at
-    // most once every PERIOD_NS of `now_ns`; with `all`, every signal at
-    // once, changed or not (9.1: "Diagnostic tags are written with their
-    // current values"). Returns true when it wrote anything. Not real-time:
-    // a worker is not (DI 2.5).
+    // Writes what changed: the states, `last_status`, `points_absent` and
+    // `requests_per_scan` at every call, the counters, `last_ok_time` and
+    // averages at most once every PERIOD_NS of `now_ns`; with `all`, every
+    // signal at once, changed or not (9.1: "Diagnostic tags are written with
+    // their current values"). Returns true when it wrote anything. Not
+    // real-time: a worker is not (DI 2.5).
     bool publish(ChannelEngine& engine, const CompiledChannel& channel,
                  std::int64_t now_ns, bool all) noexcept;
 
     // Writes the counters, times and averages that changed since they were
     // last written, whatever the period: their last values, at the stop,
-    // once the connection is closed and nothing more is counted (D-146).
+    // once the connection is closed and nothing more is counted (D-146);
+    // `last_status`, `points_absent` and `requests_per_scan` too (D-389).
     // The states are not written: the stop writes the channel's own. Returns
     // true when it wrote anything. Not real-time.
     bool flush(ChannelEngine& engine, const CompiledChannel& channel,
@@ -277,9 +282,10 @@ public:
     SCADA_RT bool device_state(std::size_t device, DeviceStatus state) noexcept;
 
     // The system tags of a local channel that runs (#518, D-344), from
-    // `local`: the channel's states at every call, its counters, times and
-    // averages at most once every PERIOD_NS of `now_ns`, or at once with
-    // `counters_now`; with `all`, every signal, changed or not (9.1). The
+    // `local`: the channel's states and each device's `last_status`,
+    // `points_absent` and `requests_per_scan` at every call, its counters,
+    // times and averages at most once every PERIOD_NS of `now_ns`, or at once
+    // with `counters_now`; with `all`, every signal, changed or not (9.1). The
     // devices' `state` is written by `device_state` when it changes, and
     // here only with `all`. A device the configuration disables is left to
     // `publish_idle_device`; a disabled channel writes nothing. True when it
@@ -316,6 +322,11 @@ private:
                     std::int64_t now_ns, bool all) noexcept;
     bool put_counters(ChannelEngine& engine, const CompiledChannel& channel,
                       std::int64_t now_ns, bool all) noexcept;
+    // `last_status`, `points_absent` and `requests_per_scan` of `device`,
+    // written with the states as they change, not with the counters
+    // (11.1, D-389); true if it wrote.
+    bool put_device_now(ChannelEngine& engine, const CompiledChannel& channel,
+                        std::size_t device, bool all) noexcept;
     [[nodiscard]] SCADA_RT std::size_t device_slot(
         std::size_t device, DeviceSignal signal) const noexcept;
 

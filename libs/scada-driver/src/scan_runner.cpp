@@ -515,7 +515,7 @@ void ScanThread::publish_stopped() noexcept {
 SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
     auto* const thread = static_cast<ScanThread*>(self);
     // The system tags, before the cycle's wake (#509), so that it covers
-    // them: states as they change, counters once a second (11.1; #518).
+    // them: states as they change, counters every 10 s (11.1; #518, D-389).
     thread->publish_system(false, false);
     // Every cycle, whether it wrote or not (DI 2.5, D-331): the consumers of
     // the rings written wake now, not at their wait's 100 ms cap, and a
