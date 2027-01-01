@@ -225,6 +225,7 @@ protected:
     void no_two_requests_to_a_device_are_closer_than_its_interval();
     void lost_side_effect_read_not_retried();
     void broken_side_effect_answer_is_lost();
+    void a_silent_target_loses_a_side_effect_read();
 
     // scada-tagd with d1.p and d2.p of c1, the simulator with unit 2 and
     // the map lines `more`, the tree `yaml_of(port)` active and the driver
@@ -1528,12 +1529,51 @@ void ModbusConformance::broken_side_effect_answer_is_lost() {
         << driver_err();
 }
 
+// Test 14, DI 0.78 (D-386): a gateway's 0x0B (target failed to respond)
+// to the side-effect read is logged once as lost: the unit may have read
+// and cleared its flags. The connection is kept (R-19), and d3.q, read by
+// another request, stays GOOD.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): a test body moved out of TEST_F; the count is GoogleTest's assertion macros, not checked in a TEST_F (D-288)
+void ModbusConformance::a_silent_target_loses_a_side_effect_read() {
+    constexpr int UNIT = 3;
+    ASSERT_TRUE(run(
+        [](std::uint16_t port) {
+            return tree(
+                port,
+                {device("d3", UNIT,
+                        std::string(FAILS_FAST) +
+                            "        read: { ranges: [ { kind: "
+                            "side_effect, table: holding, first: 1, "
+                            "last: 1 } ] }\n",
+                        {point("s", "holding", 1), point("q", "holding", 2)})});
+        },
+        "device gw 3\nset gw 3 holding 1 4 7\nrange gw 3 side_effect holding 1 "
+        "1\n",
+        {"d3.s", "d3.q"}));
+    EXPECT_TRUE(good("d3.q", 7));
+    ASSERT_EQ(sim("fault gw 3 exception 11 addresses 1 1 times 1"), "ok");
+    EXPECT_TRUE(driver_logs(R"(MESSAGE_ID="driver-side-effect-lost" )"
+                            R"(CHANNEL="c1" DEVICE="d3" TABLE="holding" )"
+                            R"(FIRST="1" )"))
+        << driver_err();
+    EXPECT_TRUE(good("d3.q", 7));
+    EXPECT_TRUE(reaches("sys.drv.c1.connects", 1));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(
+        count_of(driver_err(), R"(MESSAGE_ID="driver-side-effect-lost" )"), 1U)
+        << driver_err();
+}
+
 TEST_F(ModbusScheduling, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
     lost_side_effect_read_not_retried();
 }
 
 TEST_F(ModbusScheduling, ABrokenSideEffectAnswerIsLoggedAsLost) {
     broken_side_effect_answer_is_lost();
+}
+
+TEST_F(ModbusScheduling, ASilentTargetLosesASideEffectRead) {
+    a_silent_target_loses_a_side_effect_read();
 }
 
 // --- Reads on the wire (tests 10, 14, 20, 39; slice e-2a-2b-2) ------------
@@ -2168,6 +2208,10 @@ TEST_F(ModbusRtuOverTcp, ALostSideEffectReadIsNeverReadAgainOnItsConnection) {
 
 TEST_F(ModbusRtuOverTcp, ABrokenSideEffectAnswerIsLoggedAsLost) {
     broken_side_effect_answer_is_lost();
+}
+
+TEST_F(ModbusRtuOverTcp, ASilentTargetLosesASideEffectRead) {
+    a_silent_target_loses_a_side_effect_read();
 }
 
 TEST_F(ModbusRtu, AnIllegalAddressSplitsAMergedReadOnce) {

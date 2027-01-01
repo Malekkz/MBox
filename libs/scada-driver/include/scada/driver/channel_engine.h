@@ -947,8 +947,10 @@ private:
                                      const WriteEcho& echo) noexcept;
     // Counts a SIDE_EFFECT_LOST of `device` if `request` reads a
     // `side_effect` range and `end` lost its answer: a time-out after it
-    // was sent whole, or a broken answer, on any framing (7.3, D-322).
-    // Nothing for any other request or end.
+    // was sent whole, a broken answer, a gateway's TARGET_SILENT (the last
+    // attempt's `attempt_silent_`) or a close after it was sent whole, on
+    // any framing (7.3, D-322, D-386). Nothing for any other request or
+    // end; the caller checks that a CLOSED request was sent whole.
     SCADA_RT void note_side_effect_lost(std::uint32_t device,
                                         const Request& request,
                                         End end) noexcept;
@@ -1047,6 +1049,9 @@ private:
     bool discard_before_send_ = false;
     // A byte of the last `attempt` left (its send was OK or PARTIAL).
     bool attempt_sent_ = false;
+    // The last `attempt` ended in a gateway's TARGET_SILENT, which reads
+    // take as UNREACHABLE (7.4) but log as a side-effect loss (7.3, D-386).
+    bool attempt_silent_ = false;
     // Quiet times keep finding bytes since `noisy_since_ns_`; `jammed_` once
     // that lasted JAM_NS.
     bool noisy_ = false;
