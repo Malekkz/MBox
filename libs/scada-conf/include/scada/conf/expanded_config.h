@@ -92,6 +92,9 @@ struct ExpandedFileLimits {
 // 0s to 10m, given for `safe` and `release`, empty or given for `hold`.
 // `release` is for a setpoint only. `failsafe_retry` is a duration from 1s
 // to 60s, `failsafe_max_refusals` a whole number from 1 to 10.
+// The fail-safe latch of `on_control_loss` (7.2; D-401): `latch_after` a
+// whole number from 0 to 100, 0 for a `hold` action; `latch_window` a
+// duration from 1m to 24h; `latch_clear_after` a duration from 0s to 24h.
 struct FailSafeActions {
     std::string output;
     std::string on_shutdown;
@@ -100,6 +103,9 @@ struct FailSafeActions {
     std::string on_generation_change;
     std::string failsafe_retry;
     std::string failsafe_max_refusals;
+    std::string latch_after;
+    std::string latch_window;
+    std::string latch_clear_after;
 
     friend bool operator==(const FailSafeActions&,
                            const FailSafeActions&) = default;

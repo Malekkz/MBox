@@ -36,7 +36,7 @@ tag ps1.m1.flow drv-modbus.line1 int64
 tag ps1.m1.run drv-modbus.line1 bool
 tag ps1.m1.run_cmd drv-modbus.line1 bool retain writable
 tag ps1.m1.trip drv-modbus.line1 bool retain
-tag ps1.pump.failsafe drv-modbus.line1 int64
+tag ps1.pump.failsafe drv-modbus.line1 int64 retain retain_now
 tag ps1.pump.mode cmd int64 retain retain_now
 tag ps1.pump.req_auto control.normal bool
 tag ps1.pump.req_manual cmd bool retain

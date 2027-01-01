@@ -101,10 +101,12 @@ std::string word_of(driver::AtStart at_start) {
 
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 constexpr std::int64_t NS_PER_S = 1'000'000'000;
+constexpr std::int64_t NS_PER_MIN = 60 * NS_PER_S;
+constexpr std::int64_t NS_PER_H = 60 * NS_PER_MIN;
 constexpr std::int64_t DECIMAL = 10;
 
 // A duration of the expanded file, in the forms its writer uses ("0s",
-// "5s", "250ms"); empty is none, 0.
+// "5s", "250ms", "10m", "24h"); empty is none, 0.
 std::optional<std::int64_t> nanoseconds(std::string_view text) {
     if (text.empty()) {
         return 0;
@@ -115,6 +117,12 @@ std::optional<std::int64_t> nanoseconds(std::string_view text) {
         text.remove_suffix(2);
     } else if (text.ends_with('s')) {
         unit = NS_PER_S;
+        text.remove_suffix(1);
+    } else if (text.ends_with('m')) {
+        unit = NS_PER_MIN;
+        text.remove_suffix(1);
+    } else if (text.ends_with('h')) {
+        unit = NS_PER_H;
         text.remove_suffix(1);
     } else {
         return std::nullopt;
@@ -235,6 +243,10 @@ void expect_same_limits(const conf::FailSafeActions& row,
     EXPECT_EQ(nanoseconds(row.failsafe_retry), compiled_row.retry_ns);
     EXPECT_EQ(std::to_string(compiled_row.max_refusals),
               row.failsafe_max_refusals);
+    EXPECT_EQ(std::to_string(compiled_row.latch_after), row.latch_after);
+    EXPECT_EQ(nanoseconds(row.latch_window), compiled_row.latch_window_ns);
+    EXPECT_EQ(nanoseconds(row.latch_clear_after),
+              compiled_row.latch_clear_after_ns);
 }
 
 // Compiles `file` with the I/O HAL into `compiled`; false, with the

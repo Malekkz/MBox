@@ -133,11 +133,13 @@ constexpr std::string_view OUTPUTS =
     "  - { name: ps1.i, area: ps1, kind: single, target: ps1.m1.c5, "
     "no_feedback: true, interlocks: [], safe_state: off, "
     "on_generation_change: safe }\n"
-    // `release` and `safe` written on a setpoint, and the retry keys.
+    // `release` and `safe` written on a setpoint, the retry keys and the
+    // latch's (D-401).
     "  - { name: ps1.k, area: ps1, kind: setpoint, target: ps1.m1.sp3, "
     "no_feedback: true, safe_state: { value: 0 }, limits: { release: { "
     "value: 1 } }, on_shutdown: release, on_control_loss: { action: safe, "
-    "after: 10s }, failsafe_retry: 10s, failsafe_max_refusals: 5 }\n"
+    "after: 10s, latch_after: 7, latch_window: 1h, latch_clear_after: 0s }, "
+    "failsafe_retry: 10s, failsafe_max_refusals: 5 }\n"
     // On scada-io, whose default is safe: a dangerous target, a pulse and a
     // trigger hold, whatever the protocol. (A step needs a number, which no
     // line of scada-io is.)
@@ -312,13 +314,27 @@ FailSafeActions actions(std::string name, std::string shutdown,
                         std::string loss, std::string after,
                         std::string generation = "hold",
                         std::string retry = "5s", std::string refusals = "3") {
+    // The latch's defaults (D-401): 3 for a safe or release control-loss
+    // action, 0 for hold.
+    std::string latch = loss == "hold" ? "0" : "3";
     return {.output = std::move(name),
             .on_shutdown = std::move(shutdown),
             .on_control_loss = std::move(loss),
             .control_loss_after = std::move(after),
             .on_generation_change = std::move(generation),
             .failsafe_retry = std::move(retry),
-            .failsafe_max_refusals = std::move(refusals)};
+            .failsafe_max_refusals = std::move(refusals),
+            .latch_after = std::move(latch),
+            .latch_window = "10m",
+            .latch_clear_after = "30m"};
+}
+// `entry` with its latch as written (D-401).
+FailSafeActions latched(FailSafeActions entry, std::string after,
+                        std::string window, std::string clear) {
+    entry.latch_after = std::move(after);
+    entry.latch_window = std::move(window);
+    entry.latch_clear_after = std::move(clear);
+    return entry;
 }
 // A remote switching output (O-12): safe after 30 s, hold at a stop.
 FailSafeActions remote(std::string name) {
@@ -406,23 +422,24 @@ TEST(ExpandedFiles, TheFailSafeDefaultsOfAProtocolDriver) {
     const Expanded expanded = expanded_of(test_tree());
     const ExpandedConfig* modbus = config_of(expanded, "drv-modbus");
     ASSERT_NE(modbus, nullptr);
-    EXPECT_EQ(
-        modbus->fail_safe,
-        (std::vector<FailSafeActions>{
-            // A remote single with safe_state off.
-            remote("ps1.a"),
-            // safe_state hold; a dangerous target; a setpoint.
-            held("ps1.b"), held("ps1.c"), held("ps1.d"),
-            // hold written on control loss, as written.
-            held("ps1.f"),
-            // safe_state on, and an on-only output with it.
-            remote("ps1.h"), remote("ps1.j"),
-            // safe written on a generation change, the rest default.
-            actions("ps1.i", "hold", "safe", "30s", "safe"),
-            // release and safe written on a setpoint, and the retry.
-            actions("ps1.k", "release", "safe", "10s", "hold", "10s", "5"),
-            // A double with safe_state off.
-            remote("ps1.g")}));
+    EXPECT_EQ(modbus->fail_safe,
+              (std::vector<FailSafeActions>{
+                  // A remote single with safe_state off.
+                  remote("ps1.a"),
+                  // safe_state hold; a dangerous target; a setpoint.
+                  held("ps1.b"), held("ps1.c"), held("ps1.d"),
+                  // hold written on control loss, as written.
+                  held("ps1.f"),
+                  // safe_state on, and an on-only output with it.
+                  remote("ps1.h"), remote("ps1.j"),
+                  // safe written on a generation change, the rest default.
+                  actions("ps1.i", "hold", "safe", "30s", "safe"),
+                  // release and safe written on a setpoint, and the retry.
+                  latched(actions("ps1.k", "release", "safe", "10s", "hold",
+                                  "10s", "5"),
+                          "7", "1h", "0s"),
+                  // A double with safe_state off.
+                  remote("ps1.g")}));
 }
 
 TEST(ExpandedFiles, TheFailSafeDefaultsOfScadaIo) {
@@ -679,9 +696,9 @@ std::string changed(std::string text, std::string_view from,
 
 // The fail-safe entries of ps1.e and ps1.l in small_file().
 constexpr std::string_view LAMP =
-    R"(["ps1.e","safe","safe","0s","hold","5s","3"])";
+    R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m","30m"])";
 constexpr std::string_view HORN =
-    R"(["ps1.l","hold","hold","","hold","5s","3"])";
+    R"(["ps1.l","hold","hold","","hold","5s","3","0","10m","30m"])";
 
 StatusCode refusal(std::string_view text) {
     const Result<ExpandedConfig> loaded = load_expanded_config(text, "io");
@@ -720,10 +737,13 @@ TEST(ExpandedLoader, RefusesAFileOutsideTheFormat) {
         {R"("files":[")", R"("files":["../x.yaml",")"},
         // A fail-safe action that does not exist; a table of another
         // length than `outputs`; an `after` that is no duration.
-        {LAMP, R"(["ps1.e","stop","safe","0s","hold","5s","3"])"},
-        {LAMP, R"(["ps1.e","safe","safe","0s","hold","5s","3"],)"
-               R"(["ps1.e","safe","safe","0s","hold","5s","3"])"},
-        {LAMP, R"(["ps1.e","safe","safe","zero","hold","5s","3"])"},
+        {LAMP,
+         R"(["ps1.e","stop","safe","0s","hold","5s","3","3","10m","30m"])"},
+        {LAMP,
+         R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m","30m"],)"
+         R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m","30m"])"},
+        {LAMP,
+         R"(["ps1.e","safe","safe","zero","hold","5s","3","3","10m","30m"])"},
         // A position outside the file table, an instance outside its table.
         {R"("mf0:1.1")", R"("mf99:1.1")"},
         {R"("mf0:1.1")", R"("mf0:i7:1.1")"},
@@ -953,41 +973,58 @@ TEST(ExpandedLoader, RefusesAFailSafeEntryOutsideItsRules) {
     const std::string text = small_file();
     ASSERT_EQ(recounted(text), text);
     const std::vector<std::string_view> accepted{
-        R"(["ps1.e","safe","safe","10m","hold","5s","3"])",
-        R"(["ps1.e","safe","safe","600s","hold","1s","1"])",
-        R"(["ps1.e","hold","safe","0s","safe","60s","10"])",
+        R"(["ps1.e","safe","safe","10m","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","600s","hold","1s","1","3","10m","30m"])",
+        R"(["ps1.e","hold","safe","0s","safe","60s","10","3","10m","30m"])",
         // `after` given with hold.
-        R"(["ps1.e","hold","hold","5s","hold","5s","3"])",
+        R"(["ps1.e","hold","hold","5s","hold","5s","3","0","10m","30m"])",
+        // The latch at its edges (D-401): 0 to 100 actions, a window of 1m
+        // to 24h, a clear of 0s to 24h.
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","0","1m","0s"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","100","24h","24h"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","1","60s","1440m"])",
     };
     for (const std::string_view entry : accepted) {
         EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::OK) << entry;
     }
     const std::vector<std::string_view> refused{
         // safe without its delay, or a delay past 10 minutes.
-        R"(["ps1.e","safe","safe","","hold","5s","3"])",
-        R"(["ps1.e","safe","safe","601s","hold","5s","3"])",
-        R"(["ps1.e","safe","safe","10m1s","hold","5s","3"])",
+        R"(["ps1.e","safe","safe","","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","601s","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","10m1s","hold","5s","3","3","10m","30m"])",
         // release of a switching output, on a stop or on control loss.
-        R"(["ps1.e","release","safe","0s","hold","5s","3"])",
-        R"(["ps1.e","safe","release","0s","hold","5s","3"])",
+        R"(["ps1.e","release","safe","0s","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","release","0s","hold","5s","3","3","10m","30m"])",
         // Actions that do not exist; release on a generation change.
-        R"(["ps1.e","safe","stop","0s","hold","5s","3"])",
-        R"(["ps1.e","stop","safe","0s","hold","5s","3"])",
-        R"(["ps1.e","safe","safe","0s","release","5s","3"])",
-        R"(["ps1.e","safe","safe","0s","stop","5s","3"])",
+        R"(["ps1.e","safe","stop","0s","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","stop","safe","0s","hold","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","release","5s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","stop","5s","3","3","10m","30m"])",
         // A retry out of 1s to 60s, refusals out of 1 to 10.
-        R"(["ps1.e","safe","safe","0s","hold","999ms","3"])",
-        R"(["ps1.e","safe","safe","0s","hold","61s","3"])",
-        R"(["ps1.e","safe","safe","0s","hold","","3"])",
-        R"(["ps1.e","safe","safe","0s","hold","5s","0"])",
-        R"(["ps1.e","safe","safe","0s","hold","5s","11"])",
-        R"(["ps1.e","safe","safe","0s","hold","5s","03"])",
+        R"(["ps1.e","safe","safe","0s","hold","999ms","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","61s","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","","3","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","0","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","11","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","03","3","10m","30m"])",
+        // The latch (D-401): a count out of 0 to 100 or not a decimal, a
+        // count above 0 on a hold, a window out of 1m to 24h, a clear past
+        // 24h, a field empty.
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","101","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","03","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","","10m","30m"])",
+        R"(["ps1.e","safe","hold","","hold","5s","3","1","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","59s","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","1441m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m","1441m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m",""])",
         // Another output's name, or none.
-        R"(["ps1.x","safe","safe","0s","hold","5s","3"])",
+        R"(["ps1.x","safe","safe","0s","hold","5s","3","3","10m","30m"])",
         R"(["","safe","safe","0s","hold","5s","3"])",
         // A field missing, a field more.
-        R"(["ps1.e","safe","safe","0s","hold","5s"])",
-        R"(["ps1.e","safe","safe","0s","hold","5s","3","x"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","10m","30m"])",
+        R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m","30m","x"])",
     };
     for (const std::string_view entry : refused) {
         EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::DATA_CORRUPT)
@@ -1250,12 +1287,14 @@ TEST(ExpandedLoader, RefusesWhatOnlyItsOwnCheckFinds) {
     EXPECT_EQ(refusal(recounted(none)), StatusCode::OK);
     // A release of a switching output, and an entry of another output.
     EXPECT_EQ(
-        refusal(changed(text, LAMP,
-                        R"(["ps1.e","release","safe","0s","hold","5s","3"])")),
+        refusal(changed(
+            text, LAMP,
+            R"(["ps1.e","release","safe","0s","hold","5s","3","3","10m","30m"])")),
         StatusCode::DATA_CORRUPT);
     EXPECT_EQ(
-        refusal(changed(text, LAMP,
-                        R"(["ps1.l","safe","safe","0s","hold","5s","3"])")),
+        refusal(changed(
+            text, LAMP,
+            R"(["ps1.l","safe","safe","0s","hold","5s","3","3","10m","30m"])")),
         StatusCode::DATA_CORRUPT);
 }
 
@@ -1528,15 +1567,17 @@ TEST(ExpandedLoader, RefusesFewerOrMoreNodesThanCounted) {
 // 10 minutes, the retry from 1 s to 60 s.
 TEST(ExpandedLoader, AFailSafeEntryOnePastEachEdge) {
     const std::string text = small_file();
-    for (const std::string_view entry :
-         {R"(["ps1.e","safe","safe","600000ms","hold","5s","3"])",
-          R"(["ps1.e","safe","safe","0s","hold","1000ms","3"])",
-          R"(["ps1.e","safe","safe","0s","hold","60000ms","3"])"}) {
+    for (
+        const std::string_view entry :
+        {R"(["ps1.e","safe","safe","600000ms","hold","5s","3","3","10m","30m"])",
+         R"(["ps1.e","safe","safe","0s","hold","1000ms","3","3","10m","30m"])",
+         R"(["ps1.e","safe","safe","0s","hold","60000ms","3","3","10m","30m"])"}) {
         EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::OK) << entry;
     }
-    for (const std::string_view entry :
-         {R"(["ps1.e","safe","safe","600001ms","hold","5s","3"])",
-          R"(["ps1.e","safe","safe","0s","hold","60001ms","3"])"}) {
+    for (
+        const std::string_view entry :
+        {R"(["ps1.e","safe","safe","600001ms","hold","5s","3","3","10m","30m"])",
+         R"(["ps1.e","safe","safe","0s","hold","60001ms","3","3","10m","30m"])"}) {
         EXPECT_EQ(refusal(changed(text, LAMP, entry)), StatusCode::DATA_CORRUPT)
             << entry;
     }

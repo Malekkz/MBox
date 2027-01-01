@@ -121,7 +121,10 @@
           "type": "object",
           "properties": {
             "action": { "type": "string", "enum": ["hold", "safe", "release"] },
-            "after": { "type": "string", "x-scada-type": "duration", "x-scada-min": "0s", "x-scada-max": "10m" }
+            "after": { "type": "string", "x-scada-type": "duration", "x-scada-min": "0s", "x-scada-max": "10m" },
+            "latch_after": { "description": "Default 3 for a safe or release action, 0 (off) for hold; above 0 only for safe or release (CF-726)", "type": "integer", "x-scada-type": "integer", "minimum": 0, "maximum": 100 },
+            "latch_window": { "description": "Default 10m", "type": "string", "x-scada-type": "duration", "x-scada-min": "1m", "x-scada-max": "24h" },
+            "latch_clear_after": { "description": "Default 30m; 0s never clears by itself", "type": "string", "x-scada-type": "duration", "x-scada-min": "0s", "x-scada-max": "24h" }
           },
           "required": ["action"],
           "unevaluatedProperties": false

@@ -412,6 +412,9 @@ RowDigest Digester::output(NodeId output, std::optional<NodeId> point,
         hasher.bytes('F', fail_safe->on_generation_change);
         hasher.bytes('F', fail_safe->failsafe_retry);
         hasher.bytes('F', fail_safe->failsafe_max_refusals);
+        hasher.bytes('F', fail_safe->latch_after);
+        hasher.bytes('F', fail_safe->latch_window);
+        hasher.bytes('F', fail_safe->latch_clear_after);
     } else {
         hasher.bytes('N', "fail_safe");
     }

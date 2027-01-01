@@ -652,13 +652,14 @@ TEST(CompileOutputs, FeedbackOnBitTagsReadsBackTheirWord) {
 }
 
 // The fail-safe data (CS 7.2, 7.4; DI 8.13): the actions of the table's
-// entry, the delay, retry and refusals, and the order `safe` sends,
-// computed as a request's: an inverted coil's off writes 1.
+// entry, the delay, retry, refusals and latch (D-401), and the order `safe`
+// sends, computed as a request's: an inverted coil's off writes 1.
 TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
     const Compiled compiled = compile_yaml(with_outputs(
         "  - { name: a, area: a, safe_state: off, kind: single, target: "
         "d1.run, no_feedback: true, on_shutdown: safe, on_control_loss: { "
-        "action: safe, after: 30s }, failsafe_retry: 2s, "
+        "action: safe, after: 30s, latch_after: 5, latch_window: 1h, "
+        "latch_clear_after: 0s }, failsafe_retry: 2s, "
         "failsafe_max_refusals: 7 }\n"
         "  - { name: b, area: a, safe_state: on, kind: single, target: "
         "d1.inverted, no_feedback: true, on_generation_change: safe }\n"
@@ -677,6 +678,9 @@ TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
     EXPECT_EQ(first.control_loss_after_ns, 30 * SECOND_NS);
     EXPECT_EQ(first.retry_ns, 2 * SECOND_NS);
     EXPECT_EQ(first.max_refusals, 7U);
+    EXPECT_EQ(first.latch_after, 5U);
+    EXPECT_EQ(first.latch_window_ns, 3'600 * SECOND_NS);
+    EXPECT_EQ(first.latch_clear_after_ns, 0);
     ASSERT_TRUE(first.safe.has_value());
     EXPECT_EQ(first.safe.value_or(OrderChoice{}).list, OrderList::VALUE);
     EXPECT_EQ(first.safe.value_or(OrderChoice{.pattern = 9}).pattern, 0U);
@@ -693,6 +697,9 @@ TEST(CompileOutputs, TheFailSafeDataOfAnOutput) {
     EXPECT_EQ(third.on_control_loss, FailSafeAction::HOLD);
     EXPECT_EQ(third.retry_ns, 5 * SECOND_NS);
     EXPECT_EQ(third.max_refusals, 3U);
+    EXPECT_EQ(third.latch_after, 0U);
+    EXPECT_EQ(third.latch_window_ns, 600 * SECOND_NS);
+    EXPECT_EQ(third.latch_clear_after_ns, 1'800 * SECOND_NS);
     EXPECT_EQ(third.refresh_ns, 0);
 }
 
@@ -1139,6 +1146,31 @@ TEST(CompileOutputs, TheFailSafeTablePairsByName) {
                       entry.failsafe_max_refusals = "3x";
                   }),
                   "outside the contract"},
+             // The latch (D-401).
+             Case{"a latch after 101 actions", changed([](auto& entry) {
+                      entry.on_control_loss = "safe";
+                      entry.control_loss_after = "0s";
+                      entry.latch_after = "101";
+                  }),
+                  "outside the contract"},
+             Case{"a latch on a hold", changed([](auto& entry) {
+                      entry.on_control_loss = "hold";
+                      entry.latch_after = "1";
+                  }),
+                  "outside the contract"},
+             Case{"a latch count not a number",
+                  changed([](auto& entry) { entry.latch_after = ""; }),
+                  "outside the contract"},
+             Case{"a latch window under 1m",
+                  changed([](auto& entry) { entry.latch_window = "59s"; }),
+                  "outside the contract"},
+             Case{"a latch window past 24h",
+                  changed([](auto& entry) { entry.latch_window = "1441m"; }),
+                  "outside the contract"},
+             Case{"a latch clear past 24h", changed([](auto& entry) {
+                      entry.latch_clear_after = "1441m";
+                  }),
+                  "outside the contract"},
          }) {
         file->fail_safe = each.table;
         const std::string lines = refusal(*file);
@@ -1151,6 +1183,9 @@ TEST(CompileOutputs, TheFailSafeTablePairsByName) {
         entry.control_loss_after = "10m";
         entry.failsafe_retry = "60s";
         entry.failsafe_max_refusals = "10";
+        entry.latch_after = "100";
+        entry.latch_window = "24h";
+        entry.latch_clear_after = "24h";
     });
     EXPECT_EQ(refusal(*file), "accepted");
     file->fail_safe = changed([](auto& entry) {
@@ -1158,8 +1193,46 @@ TEST(CompileOutputs, TheFailSafeTablePairsByName) {
         entry.control_loss_after = "0s";
         entry.failsafe_retry = "1s";
         entry.failsafe_max_refusals = "1";
+        entry.latch_after = "0";
+        entry.latch_window = "1m";
+        entry.latch_clear_after = "0s";
     });
     EXPECT_EQ(refusal(*file), "accepted");
+}
+
+// The output's reload digest covers each latch field of its fail-safe
+// entry (D-401): a change of one there alone, with the same outputs file,
+// is a change of the output (row 3), so a reload ends its selection.
+TEST(CompileOutputs, TheDigestCoversTheLatch) {
+    std::optional<conf::ExpandedConfig> file = test::expanded_of(with_outputs(
+        "  - { name: o, area: a, safe_state: off, kind: single, target: "
+        "d1.run, no_feedback: true }\n"));
+    if (!file) {
+        FAIL();
+    }
+    const auto digest_of = [](const conf::ExpandedConfig& config) {
+        const test::TestProtocol protocol;
+        CompiledConfig out;
+        conf::Diagnostics errors;
+        EXPECT_TRUE(compile_config(CompileSource{.file = &config}, protocol,
+                                   out, errors)
+                        .ok())
+            << joined(test::lines_of(errors));
+        return out.channels.at(0).devices.at(0).outputs.at(0).digest;
+    };
+    file->fail_safe.at(0).on_control_loss = "safe";
+    file->fail_safe.at(0).control_loss_after = "0s";
+    const RowDigest base = digest_of(*file);
+    for (const auto change :
+         {+[](conf::FailSafeActions& entry) { entry.latch_after = "4"; },
+          +[](conf::FailSafeActions& entry) { entry.latch_window = "11m"; },
+          +[](conf::FailSafeActions& entry) {
+              entry.latch_clear_after = "31m";
+          }}) {
+        conf::ExpandedConfig other = *file;
+        change(other.fail_safe.at(0));
+        EXPECT_NE(digest_of(other), base);
+    }
 }
 
 // The area authority comes from the `authority` table (CS 13.3), which

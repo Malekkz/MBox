@@ -74,6 +74,13 @@ inline constexpr std::int64_t FEEDBACK_TIMEOUT_NS = 10 * SECOND;
 // the validator resolves them, D-192, and a driver reads the result).
 inline constexpr std::string_view FAILSAFE_RETRY = "5s";
 inline constexpr std::string_view FAILSAFE_MAX_REFUSALS = "3";
+// The fail-safe latch of control lost (D-401), in the same form:
+// `latch_after` for a `safe` or `release` control-loss action (0, off, for
+// `hold`), `latch_window` and `latch_clear_after`.
+inline constexpr std::string_view LATCH_AFTER = "3";
+inline constexpr std::string_view LATCH_AFTER_OFF = "0";
+inline constexpr std::string_view LATCH_WINDOW = "10m";
+inline constexpr std::string_view LATCH_CLEAR_AFTER = "30m";
 
 // --- Area (7.1) ------------------------------------------------------------
 

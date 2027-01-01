@@ -41,12 +41,12 @@ tag a.m2.run_cmd drv-modbus.field_-f68d1b62 bool retain writable
 tag a.m2.run_cmd2 drv-modbus.field_-f68d1b62 bool writable
 tag a.m2.run_cmd3 drv-modbus.field_-f68d1b62 bool
 tag a.m2.trip drv-modbus.field_-f68d1b62 bool retain
-tag a.pump_n.failsafe drv-modbus.field_-f68d1b62 int64
+tag a.pump_n.failsafe drv-modbus.field_-f68d1b62 int64 retain retain_now
 tag a.pump_n.mode cmd int64 retain retain_now
 tag a.pump_n.req_auto control.normal bool
 tag a.pump_n.req_manual cmd bool retain
 tag a.pump_n.status cmd int64
-tag a.pump_p.failsafe drv-modbus.field_-f68d1b62 int64
+tag a.pump_p.failsafe drv-modbus.field_-f68d1b62 int64 retain retain_now
 tag a.pump_p.mode cmd int64 retain retain_now
 tag a.pump_p.req_auto control.pre-5ec5849d bool
 tag a.pump_p.req_manual cmd bool retain

@@ -317,6 +317,47 @@ TEST(OutputRules, Refresh) {
             "dangerous: it cannot be refreshed"}));
 }
 
+// --- CF-726 and the ranges of the fail-safe latch (D-401) ---------------
+
+// `latch_after` counts actions that move the output, so it is refused
+// above 0 with a hold; 0 with a hold, and any count with safe or release,
+// pass.
+TEST(OutputRules, ALatchNeedsAnActionThatMoves) {
+    EXPECT_EQ(
+        errors_with_interlock(
+            output("ps1.a", "single", "ps1.m1.c1",
+                   ", on_control_loss: { action: hold, latch_after: 2 }") +
+            output("ps1.b", "single", "ps1.m1.c2",
+                   ", on_control_loss: { action: hold, latch_after: 0 }") +
+            output("ps1.c", "setpoint", "ps1.m1.sp",
+                   ", limits: { release: { value: 0 } }, on_control_loss: { "
+                   "action: release, after: 1s, latch_after: 100, "
+                   "latch_window: 24h, latch_clear_after: 0s }")),
+        (Lines{"outputs/ps1.yaml:4:169: error CF-726: output \"ps1.a\": "
+               "latch_after needs an on_control_loss action other than "
+               "hold"}));
+}
+
+// The schema bounds each key (CF-204): 0 to 100 actions, a window of 1m to
+// 24h, a clear of 0s to 24h.
+TEST(OutputRules, TheLatchKeysAreBounded) {
+    EXPECT_EQ(
+        errors_with_interlock(
+            output("ps1.d", "setpoint", "ps1.m1.sp2",
+                   ", limits: { release: { value: 0 } }, on_control_loss: { "
+                   "action: release, after: 1s, latch_after: 101, "
+                   "latch_window: 59s, latch_clear_after: 1441m }")),
+        (Lines{"outputs/ps1.yaml:4:221: error CF-204: "
+               "outputs[0].on_control_loss.latch_after must be between 0 and "
+               "100",
+               "outputs/ps1.yaml:4:240: error CF-204: "
+               "outputs[0].on_control_loss.latch_window must be between 1m "
+               "and 24h",
+               "outputs/ps1.yaml:4:264: error CF-204: "
+               "outputs[0].on_control_loss.latch_clear_after must be between "
+               "0s and 24h"}));
+}
+
 // --- CF-705, CF-719, CF-722, CF-723, CF-714: safe states -------------
 
 // A dangerous output holds in every key; a step, pulse or trigger has no

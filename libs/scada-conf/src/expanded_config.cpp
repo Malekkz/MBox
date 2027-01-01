@@ -40,7 +40,8 @@
 //   string, or null offline), secrets [names], counts [nodes, text bytes,
 //   sequence items, map entries], files [paths], instances [[file, line,
 //   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
-//   on_generation_change, failsafe_retry, failsafe_max_refusals]],
+//   on_generation_change, failsafe_retry, failsafe_max_refusals,
+//   latch_after, latch_window, latch_clear_after]],
 //   authority [{output, area, local_blocks_auto, panel_input,
 //   panel_active, at "<file>:<line>.<column>"}], sources [names],
 //   process_settings {generation_change_limit, control_attach_grace, cpus
@@ -84,12 +85,17 @@ constexpr std::size_t MIN_NODE_BYTES = 8;
 
 constexpr std::size_t HEX_ID_LENGTH = 64;
 // The bounds of a fail-safe entry (7.2, 7.4): a tag name, `after` up to
-// 10 minutes, the retry from 1 s to 60 s, 1 to 10 refusals.
+// 10 minutes, the retry from 1 s to 60 s, 1 to 10 refusals; the latch
+// (D-401) after 0 to 100 actions, its window from 1 min to 24 h, its clear
+// from 0 s to 24 h.
 constexpr std::size_t MAX_OUTPUT_NAME = 127;
 constexpr std::uint64_t MAX_LOSS_AFTER_MS = 10ULL * 60 * 1000;
 constexpr std::uint64_t MIN_RETRY_MS = 1000;
 constexpr std::uint64_t MAX_RETRY_MS = 60'000;
 constexpr std::uint64_t MAX_REFUSALS = 10;
+constexpr std::uint64_t MAX_LATCH_AFTER = 100;
+constexpr std::uint64_t DAY_MS = 24ULL * 60 * 60 * 1000;
+constexpr std::uint64_t MIN_LATCH_WINDOW_MS = 60'000;
 // The bounds of `process_settings` (section 3): the generation change
 // limit from 1 s to 60 s, the attach grace from 0 s to 600 s, CPU numbers
 // up to 4095, the I/O priority from 2 to 98.
@@ -193,7 +199,9 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
 
 // The rules of one fail-safe entry on its own (FailSafeActions; 7.2, 7.4):
 // the actions that exist; `after` from 0s to 10m, given for `safe` and
-// `release`; the retry from 1s to 60s and 1 to 10 refusals.
+// `release`; the retry from 1s to 60s and 1 to 10 refusals; the latch
+// (D-401) after 0 to 100 actions, 0 for `hold` (CF-726), its window from
+// 1m to 24h, its clear from 0s to 24h.
 [[nodiscard]] bool valid_fail_safe(const FailSafeActions& actions) {
     if (actions.output.empty() || actions.output.size() > MAX_OUTPUT_NAME ||
         !is_action(actions.on_shutdown, true) ||
@@ -208,9 +216,14 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     }
     const std::optional<std::uint64_t> refusals =
         read_decimal(actions.failsafe_max_refusals, MAX_REFUSALS);
+    const std::optional<std::uint64_t> latch =
+        read_decimal(actions.latch_after, MAX_LATCH_AFTER);
     return duration_within(actions.failsafe_retry, MIN_RETRY_MS,
                            MAX_RETRY_MS) &&
-           refusals.has_value() && *refusals >= 1;
+           refusals.has_value() && *refusals >= 1 && latch.has_value() &&
+           (timed || *latch == 0) &&
+           duration_within(actions.latch_window, MIN_LATCH_WINDOW_MS, DAY_MS) &&
+           duration_within(actions.latch_clear_after, 0, DAY_MS);
 }
 
 // An integer of the schema's form from `low` to `high`, or nothing.
@@ -532,7 +545,8 @@ public:
                  {&actions.output, &actions.on_shutdown,
                   &actions.on_control_loss, &actions.control_loss_after,
                   &actions.on_generation_change, &actions.failsafe_retry,
-                  &actions.failsafe_max_refusals}) {
+                  &actions.failsafe_max_refusals, &actions.latch_after,
+                  &actions.latch_window, &actions.latch_clear_after}) {
                 writer_.string(*field);
             }
             writer_.end_array();
@@ -1271,6 +1285,8 @@ private:
                 !string(actions.on_generation_change) ||
                 !string(actions.failsafe_retry) ||
                 !string(actions.failsafe_max_refusals) ||
+                !string(actions.latch_after) || !string(actions.latch_window) ||
+                !string(actions.latch_clear_after) ||
                 !expect(json::Token::END_ARRAY)) {
                 return false;
             }

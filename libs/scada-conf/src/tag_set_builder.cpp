@@ -3,6 +3,7 @@
 
 #include "tag_set_builder.h"
 
+#include "output_rules.h"
 #include "scada/common/result.h"
 #include "scada/common/status.h"
 #include "scada/conf/diagnostic.h"
@@ -107,12 +108,14 @@ struct Channel {
 };
 
 // An output of an outputs file: its target, its `task` as written, and its
-// name, where stage 5 made each of its tags (`TagNames`, 12.5).
+// name, where stage 5 made each of its tags (`TagNames`, 12.5); `node` is
+// the output's map in the document of `place`.
 struct Output {
     std::string_view target;
     std::string_view task;
     Place place;
     Place task_place;  // its `task`, when it has one
+    NodeId node = 0;
 };
 
 // The suffixes of the tags of an output (12.5).
@@ -412,7 +415,8 @@ private:
                                               file.document->root())},
                            .task_place = Place{.document = file.document,
                                                .node = task_node.value_or(
-                                                   file.document->root())}});
+                                                   file.document->root())},
+                           .node = output});
             }
             for (const NodeId interlock :
                  reader.items(file.document->root(), "interlocks")) {
@@ -963,17 +967,37 @@ private:
             // The thread that writes the target (12.5).
             const std::optional<TagInfo> target =
                 names_.find(output->second.target);
-            const auto channel = target ? device_channel_.find(target->device)
-                                        : device_channel_.end();
+            if (!target) {
+                return false;
+            }
+            const auto channel = device_channel_.find(target->device);
             if (channel == device_channel_.end()) {
                 return false;
             }
             const Channel& owner = channels_.at(channel->second);
+            // `.failsafe` carries the fail-safe latch, retained at once
+            // (12.5; D-401).
+            const bool retained =
+                suffix == FAILSAFE && retains_latch(output->second, *target);
             add_generated(name, info, owner.owner, process_of(owner.protocol),
-                          false, false);
+                          retained, retained);
             return true;
         }
         return false;
+    }
+
+    // True if `output`'s control-loss action, written or by its default, is
+    // `safe` or `release` (`retains_failsafe`). A target is dangerous as
+    // stage 5 reads it when it makes the tag: a point's own tag with
+    // `dangerous: true`.
+    [[nodiscard]] bool retains_latch(const Output& output,
+                                     const TagInfo& target) const {
+        const bool dangerous =
+            target.point != 0 &&
+            expanded_.text_of(target.point, "dangerous") == "true";
+        const Reader reader(*output.place.document);
+        return retains_failsafe(
+            fail_safe_actions(reader, output.node, target.protocol, dangerous));
     }
 
     // A tag of a task's thread: `task`, or `normal` when it is empty. Stage

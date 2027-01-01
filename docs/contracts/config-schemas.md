@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Contract version | 0.63 |
+| Contract version | 0.NN |
 | Tree format | 1 (section 11) |
 | Status | Accepted for phase 2 implementation; becomes 1.0 when phase 2 passes its acceptance tests (issue #98, P2-01). Its rulings were made by the product owner on 2026-11-23 (section 15). |
 | Implements | Reference architecture 1.2, sections 12, 7.3, 7.4, 7.6, 8, 9.1, 10.1, and the configuration lines of 4.3, 6, 14.4 and 17.7 |
@@ -1012,7 +1012,7 @@ contract cites them and gives no default of its own.
 | `read` (ranges, limits) | template, device | Annex A.4 | Driver interface, block planning and side effects |
 | `scale`, `exponent_from`, `invalid_values`, `on_invalid`, `raw_range`, `quality_from`, `source_time_from`, `bits`, `enum`, `counter`, `states`, `invert` | point | section 4.7 | Driver interface, samples (the framework applies them after decode) |
 | `access`, `storage`, `write_limits`, `dangerous` | point | `ro`; required; none; `false` | Section 7.2 here; driver interface, write requests |
-| Output keys (`kind`, `sbo`, `select_timeout`, `native_select`, `limits`, `refresh`, `on_shutdown`, `on_control_loss`, `on_generation_change`, `safe_state`, `failsafe_retry`, `failsafe_max_refusals`, `feedback`, `termination_timeout`) | output | section 7.2 | Driver interface, write requests; reference 8 (`scada-cmd`, phase 5) |
+| Output keys (`kind`, `sbo`, `select_timeout`, `native_select`, `limits`, `refresh`, `on_shutdown`, `on_control_loss` with its `latch_*` keys, `on_generation_change`, `safe_state`, `failsafe_retry`, `failsafe_max_refusals`, `feedback`, `termination_timeout`) | output | section 7.2 | Driver interface, write requests; reference 8 (`scada-cmd`, phase 5) |
 | `change_ring_capacity` | channel | computed | Section 12.3 |
 | `enabled` | channel, device | `true` | Driver interface, reload |
 
@@ -1579,7 +1579,10 @@ An output is the configured controllable point of reference 8.1. Keys:
 | `failsafe_retry` | duration, `1s` to `60s` | `5s` | The first interval at which a fail-safe write that was not confirmed is repeated while its condition holds; it doubles after each time-out, up to 60 s (driver interface contract 8.13.4, section 7.4) |
 | `failsafe_max_refusals` | 1 to 10 | 3 | After this many refusals of the fail-safe write (as the driver interface contract 8.13.4 counts them), the repeats stop, `<output>.failsafe` becomes 3 and an alarm is raised; they also stop when a write limit is spent; a new condition starts them again (8.13.3, 8.13.4) |
 | `on_shutdown` | `hold`, `safe`, `release` | `safe` for a `single`, `double` or `setpoint` output on `scada-io` (reference 6.5); `hold` otherwise: remote switching outputs (below), a `step`, `pulse` or `trigger` on every protocol, and a dangerous target | Section 7.4 |
-| `on_control_loss` | `{ action: hold \| safe \| release, after }` | `{ action: safe, after: 0s }` for a `single`, `double` or `setpoint` output on `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise, a `step`, `pulse` or `trigger` and a dangerous target included | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m` |
+| `on_control_loss` | `{ action: hold \| safe \| release, after, latch_after, latch_window, latch_clear_after }` | `{ action: safe, after: 0s }` for a `single`, `double` or `setpoint` output on `scada-io`; `{ action: safe, after: 30s }` for a remote switching output (below); `{ action: hold }` otherwise, a `step`, `pulse` or `trigger` and a dangerous target included | Section 7.4: `scada-control` down while the output is in AUTO; `after` from `0s` to `10m`. The three `latch_*` keys are the fail-safe latch (below; D-401) |
+| `on_control_loss.latch_after` | 0 to 100 | 3 when the control-loss action is `safe` or `release`; 0 when it is `hold` | The fail-safe latch (D-401): after this many control-loss actions that moved the output within `latch_window`, the output stays at its safe value and AUTO and REMOTE requests are refused until the latch is cleared. 0 turns it off. Above 0 with a `hold` action is CF-726 |
+| `on_control_loss.latch_window` | duration, `1m` to `24h` | `10m` | The window in which `latch_after` actions latch the output |
+| `on_control_loss.latch_clear_after` | duration, `0s` to `24h` | `30m` | The latch clears once the AUTO owner has read as UP without a break for this long; `0s` means it never clears by itself. Clearing does not move the output |
 | `on_generation_change` | `hold`, `safe` | `hold` | During a coordinated restart of the data plane (reference 5.5, 19.2: "each output's behaviour during the restart" is a setting). Both values hold the output while the restart runs, and both send it safe once the restart exceeds its limit, measured by its writer (driver interface contract 8.13.1 and 8.13.2; section 13.5, G6). `safe` does not act at the start of the restart. In this version the two values behave the same; the key is kept for compatibility (D-367; follow-up #593). The one difference is interim: until a protocol driver carries out 8.13, it refuses orders to an output with `safe` (driver interface contract 8.13, R-22) |
 | `task` | task reference | the task of the program that drives it, else `normal` | Owner of the AUTO request tag |
 | `termination_timeout` | duration | reserved | For two-phase results of phase 9 (driver interface contract) |
@@ -1695,6 +1698,36 @@ Rules (each has its code in section 10):
   table written in one request) in this version (ruling O-15).
 - `release` in `on_shutdown` or `on_control_loss` needs `limits.release`
   (CF-714), and is only for a `setpoint` (CF-723).
+- **The fail-safe latch** (D-401; #613). A control that restarts again and
+  again would move the output at each life and send it to its control-loss
+  action at each death, cycling the plant. The `latch_*` keys of
+  `on_control_loss` stop that:
+  - Only control-loss actions that moved the output count, one per
+    condition: a repeat of the same write (driver interface contract
+    8.13.4) does not count again. The writes of a reopen, of `on_shutdown`
+    and of `on_generation_change` never count.
+  - After `latch_after` of them within `latch_window`, the output is
+    latched: it stays at its safe value, AUTO and REMOTE requests are
+    refused (REJECTED `FAILSAFE_LATCHED`), and OPERATOR requests are carried
+    out without clearing the latch. `<output>.failsafe` shows it (section
+    12.5).
+  - The latch clears when the AUTO owner has read as UP without a break for
+    `latch_clear_after`, or, once phase 5's command path exists, by an
+    operator's command. Clearing does not move the output.
+  - The latch outlives a reload, a generation change, a restart of its
+    writer and a power cut: `<output>.failsafe` is retained at once for an
+    output whose control-loss action is `safe` or `release`.
+  - `latch_after` above 0 with a `hold` action is CF-726: a hold moves
+    nothing. 0 turns the latch off.
+  - Scope: carried out for local outputs from D-401; for protocol drivers
+    with phase 5's fail-safe (driver interface contract 8.13). Until then a
+    protocol driver accepts the keys and does not act on them, as it does
+    `on_control_loss` itself.
+  - In this version the keys are validated, resolved with their defaults,
+    compiled and compared at a reload, and `scada-io` does not act on them
+    yet: the latch is carried out, with its persistence, by the driver
+    interface contract version that adds it (D-401). A latch is never live
+    without its persistence.
 - An output whose target is on a channel whose protocol has no write for the
   target's address shape is CF-708.
 
@@ -2198,6 +2231,7 @@ runtime diagnostics only.
 | CF-723 | `release` in a fail-safe key of an output that is not a `setpoint` (a release value has a meaning only for a setpoint, driver interface contract 8.3) | `output {name}: release is only for setpoints` |
 | CF-722 | `safe` in `on_shutdown`, `on_control_loss` or `on_generation_change` while `safe_state` is `hold` | `output {name}: action safe needs a safe_state other than hold` |
 | CF-724 | `limits.rate` on an output whose target is `wo` (section 7.2). #136 | `output {name}: limits.rate needs a reference value, and none exists for a write-only target` |
+| CF-726 | `on_control_loss.latch_after` above 0 on an output whose control-loss action is `hold` (section 7.2; D-401): a hold moves nothing, so there is nothing to count | `output {name}: latch_after needs an on_control_loss action other than hold` |
 | CW-725 | A `step`, `pulse` or `trigger` output on `scada-io`, not `dangerous`, without `on_shutdown` or without `on_control_loss`'s `action` (section 7.2; #136 c44.T4, D-367) | `output {name}: a {kind} on scada-io holds on shutdown and on control loss; write {keys} to say so`, where `{keys}` names what is missing: `on_shutdown`, `on_control_loss.action`, or both |
 | CW-721 | A `single` or `double` output on a protocol driver, not `dangerous`, with `safe_state` `off` or `on`, whose `on_control_loss` is set explicitly so that it holds on control loss (section 7.2, ruling O-12) | `output {name} holds on control loss although its safe_state is {state}` |
 
@@ -2491,7 +2525,7 @@ Decision D-79. Every generated tag name is checked against the 127-byte limit
 | `<output>.req_manual` | `cmd` | the target's type | RETAIN | The value last requested in MANUAL |
 | `<output>.req_auto` | `control.<T(task)>` | the target's type | none | The value last requested by logic |
 | `<output>.refresh` | the target's channel owner | INT64 | none | Outputs with `refresh` only: 0 none, 1 active, 2 ended other than by a newer request executed OK, 3 active on an older value after a refused request (section 7.2) |
-| `<output>.failsafe` | the thread that writes the target: the channel owner `drv-<protocol>.<C>` for a remote output, `io.scan` for a local one | INT64 | none | Outputs with a `safe` or `release` fail-safe key: 0 no fail-safe action, 1 the action was written and answered OK, 2 the action is due and not yet confirmed, still being tried (it may not have reached the device), 3 the writer gave up (after `failsafe_max_refusals` refusals or a spent write limit; ruling R-11 as changed by the product owner). It returns to 0 when the condition ends (driver interface contract 8.13.3) |
+| `<output>.failsafe` | the thread that writes the target: the channel owner `drv-<protocol>.<C>` for a remote output, `io.scan` for a local one | INT64 | `retain`, `retain_now` for an output whose control-loss action is `safe` or `release`; none otherwise | Outputs with a `safe` or `release` fail-safe key. Bits 0 and 1 are the state of its fail-safe action: 0 no fail-safe action, 1 the action was written and answered OK, 2 the action is due and not yet confirmed, still being tried (it may not have reached the device), 3 the writer gave up (after `failsafe_max_refusals` refusals or a spent write limit; ruling R-11 as changed by the product owner). The state returns to 0 when the condition ends (driver interface contract 8.13.3). Bit 2 (value 4) is LATCHED, the fail-safe latch (section 7.2; D-401): 4 latched with no action, 5 latched and applied, 6 latched and pending, 7 latched and failed. A reader masks the bits: `value & 3` is the state, `value & 4` the latch. It is retained so that the latch outlives a restart; it depends on the action, not on `latch_after`, so turning the latch on or off does not change the tag set. Until the driver interface contract version that carries out the latch, bit 2 is never set |
 | `<output>.device_selected` | the target's channel owner | BOOL | none | Only for a target whose protocol declares a native select (none in phase 2): the device holds a selection |
 | `sys.area.<area>.authority` | `cmd` | INT64 | RETAIN, RETAIN_NOW | 1 LOCAL_PANEL, 2 CLI, 3 WEB, 4 API, 5 MASTER (phase 11) |
 | Interlock `<name>` | `control.<T(task)>` | BOOL | none | Section 7.3 |
@@ -3208,9 +3242,11 @@ library type of `libscada-conf`, `ExpandedConfig`, and by nothing else.
   4). Each output's fail-safe actions, resolved from its keys or their
   defaults (section 7.4, ruling O-12), stand in a table beside the outputs,
   one entry per output with its name, its four actions, the `after` of its
-  control-loss action, and its `failsafe_retry` and
-  `failsafe_max_refusals`, so that a driver defaults none of them itself
-  (D-192).
+  control-loss action, its `failsafe_retry` and `failsafe_max_refusals`,
+  and the latch's `latch_after`, `latch_window` and `latch_clear_after`
+  (D-401), so that a driver defaults none of them itself (D-192). The
+  latch's three fields are required in format 1 from 0.NN, as `authority`
+  is from 0.11.
 - **Process settings.** A driver loads only its own expanded file, so the
   settings of `system.yaml` that a process acts on are in it, resolved:
   `process_settings` holds `data_plane.generation_change_limit`, the
@@ -4261,6 +4297,7 @@ the reference finds it.
 | 0.61 | 2026-12-31 | Ruled by the committee under the product owner's delegation (#136 batch 2, D-6 option A, https://github.com/Malekkz/MBox/issues/136#issuecomment-8073319365; #591, D-384; driver interface contract 0.71). A.6: CF-650 also covers, at the plan, the points of a `side_effect` or `exclusive` range that one request cannot read and a value whose companions read two `side_effect` ranges, which the Modbus driver gave as CF-641. **Migration:** no tree changes from accepted to refused or back; such a tree's code at stage 7 is CF-650, not CF-641. **Action:** a tool or test that matched CF-641 for such a tree matches CF-650. |
 | 0.62 | 2026-12-31 | Ruled by the committee on 107-e2's plan (#107, slice 107-e2a, D-414). CW-1015's file, `unit-limits.json`, gains `nofile`, the descriptors a unit allows (`LimitNOFILE`), beside `rtprio` and `memlock_bytes`: `scada-io`'s and every driver's unit set it. **Migration:** format 1 stays: the key is added, and a reader takes an absent key as a limit the unit does not set, so a file without `nofile` reads as before. No tree, key, default, code or `config_hash` changes. |
 | 0.63 | 2026-12-26 | Ruled by the committee (SCADA) on the plan of #612 (D-380), with driver interface contract 0.73. 3: `control_attach_grace` says that the grace of an output also ends at the first AUTO request accepted for it. **Migration:** no key, range, default, file format or `config_hash` changes; the behaviour is the driver interface contract's (8.13.2). |
+| 0.NN | 2027-01-01 | Ruled by the committee under the product owner's delegation (#613, https://github.com/Malekkz/MBox/issues/613#issuecomment-8130851390; D-401), and by SCADA on the plan's Q1 and Q2. 7.2: three keys of `on_control_loss` for the fail-safe latch, `latch_after` (0 to 100; 3 for a `safe` or `release` action, 0 for `hold`), `latch_window` (1m to 24h, 10m) and `latch_clear_after` (0s to 24h, 30m; 0s never), with what the latch does; carried out for local outputs from D-401, for protocol drivers with phase 5's fail-safe (driver interface contract 8.13). 10.7: **CF-726**, `latch_after` above 0 with a `hold` action. 12.5: `<output>.failsafe` keeps its state in bits 0 and 1 and shows LATCHED in bit 2 (4 to 7), and is `retain` and `retain_now` for an output whose control-loss action is `safe` or `release`. 13.3: each fail-safe entry carries the three keys, required in format 1. 4.10: the key list. **Migration:** the latch is on by default for every output whose control-loss action is `safe` or `release`, from the driver interface contract version that carries it out (D-401); in this version the keys are validated, resolved and compiled, and nothing acts on them. A consumer of `<output>.failsafe` must mask it: a reader testing `== 3` for FAILED would miss 7. The tag becomes retained for those outputs, so `config_hash` changes for every tree with one: one generation change at the first start after the upgrade. The expanded format stays 1, and its fail-safe entries now have 10 fields: a stored version's expanded files are refused by a driver of this build. No released build has run a driver, so the action is to commit the tree again with `scadactl config commit` before installing this build (as for 0.26 and D-317). A tree with `latch_after` above 0 on a `hold` output is refused (CF-726); no tree this software accepted before writes the key. |
 ## Annex A. The Modbus protocol schema
 
 The protocol keys of `drivers/modbus/*.yaml` and of templates with
