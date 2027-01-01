@@ -164,35 +164,23 @@ TEST(FilesEstimate, DistinctDebouncePeriodsSplitARequestPastTenAttributes) {
               3U);
 }
 
-// The channel as it will be once gpio outputs are served: not run sets it
-// disabled too (DI 11.3).
-void serve_outputs(IoCompiled& compiled) {
-    compiled.config.channels.at(0).not_run.clear();
-    compiled.config.channels.at(0).enabled = true;
-}
-
 TEST(FilesEstimate, EachOutputHasARequestOfItsOwn) {
     const Outputs three = outputs(3, 10);
-    IoCompiled channel =
+    const IoCompiled channel =
         compiled(GPIO, inputs(2) + three.points, three.outputs);
-    // In this build a gpio channel with outputs is not run (D-305 as amended
-    // by 107-e2's Q5): it holds nothing.
-    ASSERT_FALSE(channel.config.channels.at(0).not_run.empty());
-    EXPECT_EQ(estimate_files(nullptr, channel.config).channels, 0U);
-    // Once its outputs are served: one input request, three output lines,
-    // the chip.
-    serve_outputs(channel);
+    // A gpio channel's outputs are served (D-411): it runs, and holds one
+    // input request, three output lines and the chip.
+    ASSERT_TRUE(channel.config.channels.at(0).not_run.empty());
     EXPECT_EQ(estimate_files(nullptr, channel.config).channels, 5U);
 }
 
 TEST(FilesEstimate, AReloadCountsEachChannelAtItsLargerCount) {
     const Outputs five = outputs(5, 100);
     const Outputs two = outputs(2, 100);
-    IoCompiled before = compiled(GPIO, inputs(1) + five.points, five.outputs);
-    IoCompiled after = compiled(GPIO, inputs(70) + two.points, two.outputs);
-    // As if their outputs were served (see above).
-    serve_outputs(before);
-    serve_outputs(after);
+    const IoCompiled before =
+        compiled(GPIO, inputs(1) + five.points, five.outputs);
+    const IoCompiled after =
+        compiled(GPIO, inputs(70) + two.points, two.outputs);
     // Before: 1 + 5 + 1 = 7; after: 2 + 2 + 1 = 5; the larger, 7.
     EXPECT_EQ(estimate_files(nullptr, before.config).channels, 7U);
     EXPECT_EQ(estimate_files(nullptr, after.config).channels, 5U);
