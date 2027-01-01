@@ -95,6 +95,10 @@ constexpr std::chrono::seconds UNIT_WAIT{40};
 constexpr std::chrono::milliseconds POLL{50};
 constexpr std::chrono::seconds TOOL_WAIT{20};
 constexpr std::int64_t NS_PER_US = 1000;
+// systemd's catalog ids of a unit's stop job begun and done (sd-messages.h,
+// SD_MESSAGE_UNIT_STOPPING and SD_MESSAGE_UNIT_STOPPED).
+constexpr std::string_view UNIT_STOPPING = "de5b426a63be47a7b6ac3eaac82e2f6f";
+constexpr std::string_view UNIT_STOPPED = "9d1aaa27d60140bd96365438aad20286";
 // The journal fields the test reads (journal(); the pipeline's third run).
 constexpr std::string_view JOURNAL_FIELDS =
     "SYSLOG_IDENTIFIER,MESSAGE,MESSAGE_ID,CHANNEL,SOURCE,EXIT_CODE,EXIT_STATUS,"
@@ -991,23 +995,31 @@ TEST_F(IoUnit, AnOrderlyStopWritesTheSafeOutputWithinItsWindow) {
     const auto whole = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - before);
     EXPECT_EQ(property("Result"), "success") << journal();
-    const std::chrono::milliseconds main(
-        (stamp_ns("ExecMainExitTimestampMonotonic") -
-         stamp_ns("ActiveExitTimestampMonotonic")) /
-        NS_PER_MS);
-    const std::chrono::milliseconds post(
-        (stamp_ns("InactiveEnterTimestampMonotonic") -
-         stamp_ns("ExecMainExitTimestampMonotonic")) /
-        NS_PER_MS);
+    // The windows from the journal's CLOCK_MONOTONIC stamps, not from the
+    // unit's properties: once stopped and unreferenced, systemd unloads the
+    // unit, and `systemctl show` reads a fresh one whose stamps are 0 (the
+    // pipeline's third run printed 0 and 0). From systemd's "Stopping" to
+    // the stop step's first record: the main process's stop (an upper
+    // bound); from there to systemd's "Stopped": the stop step's.
+    const std::int64_t stopping_ns = monotonic_of(
+        journal_entry({"MESSAGE_ID=" + std::string(UNIT_STOPPING)}));
+    const std::int64_t step_ns =
+        monotonic_of(journal_entry({"SYSLOG_IDENTIFIER=scada-io-safe"}));
+    const std::int64_t stopped_ns = monotonic_of(
+        journal_entry({"MESSAGE_ID=" + std::string(UNIT_STOPPED)}));
+    ASSERT_TRUE(stopping_ns > 0 && step_ns > stopping_ns &&
+                stopped_ns > step_ns)
+        << stopping_ns << " " << step_ns << " " << stopped_ns << "\n"
+        << journal();
+    const std::chrono::milliseconds main((step_ns - stopping_ns) / NS_PER_MS);
+    const std::chrono::milliseconds post((stopped_ns - step_ns) / NS_PER_MS);
     // The figures D-417 records (case 5).
     std::cout << "e2c stop: whole_ms=" << whole.count()
               << " main_ms=" << main.count() << " stop_post_ms=" << post.count()
               << '\n';
     EXPECT_LT(whole, STOP_WINDOW - STOP_MARGIN);
-    EXPECT_TRUE(main.count() >= 0 && main < STOP_WINDOW - STOP_MARGIN)
-        << main.count();
-    EXPECT_TRUE(post.count() >= 0 && post < STOP_WINDOW - STOP_MARGIN)
-        << post.count();
+    EXPECT_LT(main, STOP_WINDOW - STOP_MARGIN);
+    EXPECT_LT(post, STOP_WINDOW - STOP_MARGIN);
     EXPECT_TRUE(lines_are("1"));
 }
 
