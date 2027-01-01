@@ -5,7 +5,11 @@
 # carries fault code; this check keeps any production source from using
 # the seam. Run as a CTest test:
 #
-#   cmake -DSOURCE_DIR=<source dir> -P test_only_seam_check.cmake
+#   cmake -DSOURCE_DIR=<source dir> [-DSEAM=<name>] -P test_only_seam_check.cmake
+#
+# SEAM names another test-only member checked the same way, whose
+# declaration is `void <name>(`: `scada::io::IoHal`'s descriptor limit for
+# tests (D-415; C++'s condition on PR 693). Without it, the scan runner's.
 #
 # Fails, naming each file and line, when a C or C++ source outside every
 # `tests/` directory names the seam on any line but its one declaration
@@ -13,7 +17,11 @@
 # comment alike (#685). A `tests/` directory is matched in the path
 # relative to SOURCE_DIR, so a checkout under a directory of that name is
 # still checked (#685).
-set(seam "start_helpers_for_tests")
+if(DEFINED SEAM)
+  set(seam "${SEAM}")
+else()
+  set(seam "start_helpers_for_tests")
+endif()
 file(GLOB_RECURSE sources
   "${SOURCE_DIR}/libs/*.h" "${SOURCE_DIR}/libs/*.hpp"
   "${SOURCE_DIR}/libs/*.c" "${SOURCE_DIR}/libs/*.cc"
@@ -45,10 +53,10 @@ endforeach()
 if(seen EQUAL 0)
   # The declaration at least: a check that cannot see the seam fails too.
   message(FATAL_ERROR "no source outside tests/ names ${seam}: the check "
-    "sees nothing (D-410)")
+    "sees nothing (D-410, D-415)")
 endif()
 if(found)
   list(JOIN found "\n  " text)
   message(FATAL_ERROR "${seam}, a test-only seam, is named outside "
-    "tests/ (D-410):\n  ${text}")
+    "tests/ (D-410, D-415):\n  ${text}")
 endif()

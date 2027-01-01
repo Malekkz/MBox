@@ -176,6 +176,25 @@ TEST(CheckOutput, TheTwinsAndNeighboursOfCW606AndCW608AreRefused) {
     }
 }
 
+// CW-1015 from scada-io's check (CS 0.65; #107 107-e2b, D-415): read as a
+// warning; its CF twin and its neighbours stay outside.
+TEST(CheckOutput, CW1015IsReadAsAWarning) {
+    const CheckParse read = parse("CW-1015\t\t0\t0\tm\n", 0);
+    ASSERT_TRUE(read.ok) << read.reason;
+    ASSERT_EQ(read.output.diagnostics.size(), 1U);
+    EXPECT_EQ(read.output.diagnostics.front().severity, Severity::WARNING);
+    EXPECT_TRUE(check_code_allowed(1015, Severity::WARNING));
+    EXPECT_FALSE(check_code_allowed(1015, Severity::ERROR));
+}
+
+TEST(CheckOutput, TheNeighboursOfCW1015AreRefused) {
+    for (const std::string_view code : {"CF-1015", "CW-1014", "CW-1016"}) {
+        const std::string text = std::string(code) + "\t\t0\t0\tm\n";
+        EXPECT_TRUE(refused(text, 0)) << code;
+        EXPECT_TRUE(refused(text, 1)) << code;
+    }
+}
+
 TEST(CheckOutput, CheckCodeAllowedNamesTwoWarnings) {
     EXPECT_TRUE(check_code_allowed(606, Severity::WARNING));
     EXPECT_TRUE(check_code_allowed(608, Severity::WARNING));

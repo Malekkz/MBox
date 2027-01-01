@@ -36,3 +36,19 @@ function(scada_serial_group_dropin group template out_file)
   set(SCADA_SERIAL_GROUP "${group}")
   configure_file("${template}" "${out_file}" @ONLY)
 endfunction()
+
+# The device groups of scada-io (#107 107-e2b; the committee's ruling on
+# 107-e2's Q4): SCADA_GPIO_GROUP and SCADA_IIO_GROUP name the groups that own
+# the target's GPIO character devices (/dev/gpiochip*) and IIO devices; when
+# one is set, scada-io.service gets it as a supplementary group through its
+# own drop-in. The same name rule as the serial group's.
+# Writes the drop-in for `group` to `out_file` from `template`, whose
+# @SCADA_IO_DEVICE_GROUP@ it fills; `option` names the option in a refusal.
+function(scada_device_group_dropin option group template out_file)
+  scada_serial_group_problem("${group}" problem)
+  if(problem)
+    message(FATAL_ERROR "${option}=\"${group}\": ${problem}")
+  endif()
+  set(SCADA_IO_DEVICE_GROUP "${group}")
+  configure_file("${template}" "${out_file}" @ONLY)
+endfunction()

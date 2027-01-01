@@ -7,6 +7,7 @@
 // block in poll() until the process writes output or exits.
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -55,6 +56,10 @@ struct ChildOptions {
     // descriptor 3 (the input of a validation or check child, 13.1); -1 for
     // none. The test keeps its own copy.
     int descriptor_3 = -1;
+    // The child's RLIMIT_NOFILE, soft and hard alike, set between fork and
+    // exec; 0 for the test's own (#107 107-e2b: a start or a reload over the
+    // limit). The test keeps its own limit.
+    std::uint64_t nofile = 0;
 };
 
 // A child process whose standard output and standard error are captured.

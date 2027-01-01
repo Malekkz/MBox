@@ -127,6 +127,20 @@ struct GpioOpened {
 // Main thread: releases the lines of a state `gpio_open` set.
 void gpio_close(driver::HalChannelState& state) noexcept;
 
+// The descriptors an open of `channel` holds at once, from its bindings
+// alone (no chip is opened; #107 107-e2b): one for each input line request
+// `gpio_open` would make (the same packing: at most 64 lines and 10
+// attributes each, D-345), one for each output line it would request
+// (never shared, D-411), and the chip's, held while the open or a
+// hand-over runs. A channel `gpio_open` would not open has none.
+struct GpioDescriptors {
+    std::size_t input_requests = 0;
+    std::size_t output_lines = 0;
+    std::size_t chip = 0;
+};
+[[nodiscard]] GpioDescriptors gpio_descriptors(
+    const driver::CompiledChannel& channel);
+
 // Scan thread. One `get values` call per line request, then one sample per
 // input line, by the point's index within the channel; a line debounced in
 // the decode gives its debounced level (D-350), with one read of `clock`

@@ -1377,6 +1377,40 @@ GpioOpened request_released(GpioChannel& held) {
 
 }  // namespace
 
+GpioDescriptors gpio_descriptors(const CompiledChannel& channel) {
+    GpioDescriptors out;
+    // The input lines in the order `wanted_lines` takes them: their offsets
+    // decide nothing in the packing, their flags and debounce periods do.
+    std::vector<Wanted> inputs;
+    std::uint32_t index = 0;
+    for (const CompiledDevice& device : channel.devices) {
+        for (std::uint32_t at = 0; at < device.points.size(); ++at) {
+            const CompiledPoint& point = device.points[at];
+            const std::uint32_t this_point = index++;
+            const PointBinding* binding = point_binding(point);
+            if (!device.enabled || binding == nullptr || !binding->digital ||
+                driver::leaves_line_out(device, at)) {
+                continue;
+            }
+            if (binding->direction == Direction::OUTPUT) {
+                ++out.output_lines;
+                continue;
+            }
+            inputs.push_back(Wanted{
+                .offset = this_point,
+                .flags = line_flags(*binding) | GPIO_V2_LINE_FLAG_INPUT,
+                .debounce_us = static_cast<std::uint32_t>(binding->debounce_ns /
+                                                          NS_PER_US),
+                .debounce_ns = binding->debounce_ns,
+                .point = this_point,
+                .name = {}});
+        }
+    }
+    out.input_requests = pack(inputs).size();
+    out.chip = (out.input_requests + out.output_lines) > 0 ? 1 : 0;
+    return out;
+}
+
 std::span<const driver::LineLevel> gpio_found(
     const HalChannelState& state) noexcept {
     const auto* const lines = dynamic_cast<const GpioChannel*>(&state);

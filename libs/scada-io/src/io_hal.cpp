@@ -21,6 +21,7 @@
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
 #include "scada/io/debounce.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/iio_sysfs.h"
 #include "scada/io/profile.h"
@@ -28,10 +29,13 @@
 #include "scada/io/sim_state.h"
 #include "simulator.h"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -57,6 +61,8 @@ using driver::HalWriteResult;
 // A point with no line in the shared state: an output never written, an
 // input never overridden.
 constexpr std::uint32_t NO_LINE = UINT32_MAX;
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t NO_RLIMIT = ~rlim_t{0};
 constexpr std::int64_t NS_PER_MS = 1'000'000;
 // The REMEDY of a record of an open answered REFUSED (13.5; #675).
 constexpr std::string_view REFUSED_REMEDY =
@@ -516,6 +522,48 @@ IoHal::IoHal(const driver::Clock& clock, Logger* logger, sim::SimWriter writer,
 IoHal::IoHal(const driver::Clock& clock, CheckMode /*check*/) noexcept
     : IoHal(clock, nullptr) {
     checking_ = true;
+}
+
+Status IoHal::admit(const driver::CompiledConfig* running,
+                    const driver::CompiledConfig& next) const noexcept {
+    std::uint64_t limit = files_limit_;
+    if (limit == 0) {
+        rlimit files{};
+        limit = ::getrlimit(RLIMIT_NOFILE, &files) == 0 &&
+                        files.rlim_cur != NO_RLIMIT
+                    ? static_cast<std::uint64_t>(files.rlim_cur)
+                    : std::numeric_limits<std::uint64_t>::max();
+    }
+    try {
+        const std::uint64_t needed = total(estimate_files(running, next));
+        if (needed <= limit) {
+            return {};
+        }
+        const std::string estimate = std::to_string(needed);
+        const std::string allowed = std::to_string(limit);
+        if (logger_ != nullptr) {
+            logger_->log(LogLevel::ERROR,
+                         "the configuration needs more file descriptors than "
+                         "the process may hold",
+                         {{"MESSAGE_ID", "io-files-short"},
+                          {"ESTIMATE", estimate},
+                          {"LIMIT", allowed},
+                          {"FIRST", running == nullptr ? "yes" : "no"}});
+        }
+        // ESTIMATE and LIMIT are in the record above; the refusal's reason
+        // names it.
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "io-files-short: the configuration needs more file "
+                "descriptors than the limit"};
+    } catch (const std::bad_alloc&) {
+        if (logger_ != nullptr) {
+            logger_->log(LogLevel::WARNING,
+                         "the file descriptors were not estimated: out of "
+                         "memory",
+                         {{"MESSAGE_ID", "io-files-not-estimated"}});
+        }
+        return {};
+    }
 }
 
 Status IoHal::describe_channels(const driver::DriverConfig& config,

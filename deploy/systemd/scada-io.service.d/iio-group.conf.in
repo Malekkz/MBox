@@ -1,0 +1,7 @@
+# Installed only when the build sets SCADA_IIO_GROUP (#107 107-e2b; the
+# committee's ruling on 107-e2's Q4): scada-io gets the group that owns the
+# target's IIO devices, besides its own groups. Do not edit the installed
+# file: build with another SCADA_IIO_GROUP, or add a drop-in under
+# /etc/systemd/system/scada-io.service.d/.
+[Service]
+SupplementaryGroups=@SCADA_IO_DEVICE_GROUP@

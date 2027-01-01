@@ -10,15 +10,34 @@ add_test(NAME scada-io-conformance-index
 set_tests_properties(scada-io-conformance-index PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# IoHal's test-only descriptor limit (D-415; C++'s condition on PR 693): no
+# source outside tests/ names limit_files_for_test but its declaration. The
+# same source check as the scan runner's seam (D-410), given the name; its
+# fixture tree, under this tests/ directory, must be reported.
+set(seam_check "${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/test_only_seam_check.cmake")
+add_test(NAME scada-io-test-only-seam
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -DSEAM=limit_files_for_test -P "${seam_check}")
+add_test(NAME scada-io-test-only-seam-call
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/seam_fixture"
+    -DSEAM=limit_files_for_test -P "${seam_check}")
+set_tests_properties(scada-io-test-only-seam PROPERTIES LABELS unit TIMEOUT 60)
+set_tests_properties(scada-io-test-only-seam-call PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: hal\\.limit_files_for_test\\(1\\)")
+
 scada_add_test(scada-io-unit-test KIND unit
   SOURCES
     check_mode_test.cpp
     corpus_test.cpp
     debounce_test.cpp
     describe_test.cpp
+    files_estimate_test.cpp
     hal_test.cpp
     handover_test.cpp
     iio_backend_test.cpp
+    lock_watch_test.cpp
     process_test.cpp
     profile_test.cpp
     sim_command_test.cpp

@@ -50,6 +50,7 @@ function(check_tree label group_given expect_pass)
       "-DIO_MEMLOCK=${IO_MEMLOCK}" "-DNOFILE_FLOOR=${NOFILE_FLOOR}"
       "-DIO_LOG_INTERVAL=${IO_LOG_INTERVAL}" "-DIO_LOG_BURST=${IO_LOG_BURST}"
       "-DSYSCTL=${SYSCTL}" "-DSYSCTLDIR=${SYSCTLDIR}"
+      "-DGPIO_GROUP=${GPIO_GROUP}" "-DIIO_GROUP=${IIO_GROUP}"
       -P "${CMAKE_CURRENT_LIST_DIR}/check_layout.cmake"
     RESULT_VARIABLE result
     OUTPUT_VARIABLE output

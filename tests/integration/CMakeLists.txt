@@ -559,7 +559,7 @@ endif()
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
-    scada::driver scada::conf scada::confstore
+    scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
     scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
