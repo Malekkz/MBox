@@ -1327,9 +1327,9 @@ TEST_F(ScanFailSafeTest, ADisabledDeviceHasNoRow) {
     host_.set(true, ControlRead::DOWN);
     clock_.advance(GRACE_NS + SECOND_NS);
     engine().scan();
-    engine().request_fail_safe_shutdown();
+    const std::uint64_t stop = engine().request_fail_safe_shutdown();
     engine().scan();
-    EXPECT_TRUE(engine().stop_settled());
+    EXPECT_TRUE(engine().stop_done(stop));
     EXPECT_EQ(safe_writes(), 0U);
     EXPECT_TRUE(tags_.fail_safe_writes().empty());
 }

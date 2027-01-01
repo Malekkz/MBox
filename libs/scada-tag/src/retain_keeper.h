@@ -142,6 +142,9 @@ private:
     };
 
     void run(const std::stop_token& stop);
+    // Under `mutex_`: keeps `done` for take_done, or counts it lost when it
+    // cannot be kept or the file calls say so (RetainFileOps::result_lost).
+    void record(Done done) noexcept;
     [[nodiscard]] Done remove_files(const std::vector<std::string>& names);
 
     int dir_fd_;
@@ -323,6 +326,18 @@ public:
     std::uint64_t refusals(std::vector<RegionRefusal>& procs,
                            RegionRefusal& latest_tags);
 
+    // Whether the retained values of `owner` reach the disk (tag database
+    // 12; D-402): `failing` from a failed write of its newest file, or a
+    // write whose result the writer lost, until a write of it succeeds; and
+    // those writes since this keeper was opened. Nothing failed for an
+    // owner never written. Without a retain directory nothing reaches a
+    // disk: `failing` always, with no write counted.
+    struct Health {
+        bool failing = false;
+        std::uint64_t write_failures = 0;
+    };
+    [[nodiscard]] Health health(std::string_view owner) const;
+
 private:
     struct RetainedTag {
         std::string name;
@@ -407,7 +422,8 @@ private:
         bool has_file = false;         // a valid file of it is on disk
         std::uint64_t token = 0;       // of the last file submitted
         std::uint64_t done_token = 0;  // of the last file the writer finished
-        bool failing = false;          // the last write failed and was reported
+        std::uint64_t write_failures = 0;  // every write that failed (D-402)
+        bool failing = false;  // the last write failed and was reported
         // At the last read: the `tags` region of the owner in the current
         // generation was mapped, and it held a value restored BAD under an
         // age bound that this keeper keeps on file (decision D-171).
@@ -535,6 +551,8 @@ private:
                                std::int64_t now_mono_ns) noexcept;
     // Applies what the writer did.
     void collect(std::int64_t now_mono_ns, CheckReport& report);
+    // What `collect` does when the writer lost results since the last look.
+    void note_lost_results(CheckReport& report);
     // A file the writer wrote: the state of its owner, and the report.
     static void note_written(const RetainWriter::Done& done, OwnerState& state,
                              CheckReport& report);
@@ -638,6 +656,8 @@ private:
     AliveTable alive_;
     BootId alive_loaded_boot_{};  // of the alive file found at start
     bool alive_pending_ = false;  // handed to the writer, no result yet
+    // The record that no retain directory was given, said once (D-402).
+    bool not_kept_reported_ = false;
     bool alive_failing_ = false;  // the last write failed and was reported
     std::uint64_t alive_failures_ = 0;
     // The processes the last check stamped, for the stamp at a stop.

@@ -1826,10 +1826,9 @@ TEST_F(ScanGoneOutputTest, AStopWhileGoneLeavesTheRowsToTheStopStep) {
     clock_.advance(1);
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
-    engine_->request_fail_safe_shutdown();
+    const std::uint64_t stop = engine_->request_fail_safe_shutdown();
     engine_->scan();
-    ASSERT_GT(engine_->stop_cycles(), 0U);
-    EXPECT_TRUE(engine_->stop_settled());
+    EXPECT_TRUE(engine_->stop_done(stop));
     EXPECT_EQ(lines_hal_.lines[LAMP_LINE].safe_writes, 1U);
     EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);
 }
@@ -1845,10 +1844,9 @@ TEST_F(ScanGoneOutputTest, AReloadEndWhileGoneIsNotAppliedAndNotFailed) {
     engine_->scan();
     ASSERT_EQ(engine_->counts(0).gone, 1U);
     const detail::ChannelEnd every{.every = true, .gone = {}, .handovers = {}};
-    engine_->request_channel_end(every);
+    const std::uint64_t end = engine_->request_channel_end(every);
     engine_->scan();
-    ASSERT_GT(engine_->stop_cycles(), 0U);
-    EXPECT_TRUE(engine_->stop_settled());
+    EXPECT_TRUE(engine_->stop_done(end));
     EXPECT_EQ(engine_->fail_safe_state(LAMP_ROW), FailSafeState::PENDING);
     EXPECT_EQ(engine_->fail_safe_failures(), 0U);
     EXPECT_EQ(engine_->journal_not_applied(clock_.monotonic_ns()), 2U);

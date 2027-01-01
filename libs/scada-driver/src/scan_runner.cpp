@@ -515,7 +515,7 @@ void ScanThread::publish_stopped() noexcept {
 SCADA_RT void ScanThread::after_cycle(void* self) noexcept {
     auto* const thread = static_cast<ScanThread*>(self);
     // The system tags, before the cycle's wake (#509), so that it covers
-    // them: states as they change, counters once a second (11.1; #518).
+    // them: states as they change, counters every 10 s (11.1; #518, D-389).
     thread->publish_system(false, false);
     // Every cycle, whether it wrote or not (DI 2.5, D-331): the consumers of
     // the rings written wake now, not at their wait's 100 ms cap, and a
@@ -1395,6 +1395,11 @@ bool ScanRunner::step_end(std::int64_t now) noexcept {
 void ScanRunner::abandon_end() noexcept {
     if (ending_.has_value()) {
         drain_journal(true);
+        // The engine gives up the end too: its request, or what the scan
+        // already took of it, no longer narrows the stop (#702, D-419).
+        if (scan_ != nullptr && scan_->engine() != nullptr) {
+            (void)scan_->engine()->cancel_channel_end();
+        }
         ending_.reset();
     }
 }
@@ -1420,7 +1425,8 @@ std::size_t ScanRunner::finish_reload_end() noexcept {
 
 void ScanRunner::generation_limit() noexcept {
     if (scan_ != nullptr && scan_->engine() != nullptr) {
-        scan_->engine()->request_generation_limit();
+        // Nothing waits for it: each row goes safe at the next cycle.
+        (void)scan_->engine()->request_generation_limit();
     }
 }
 

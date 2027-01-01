@@ -237,6 +237,23 @@ loads the module on its GitHub-hosted runners only and configures with
 `SCADA_REQUIRE_IIO_DUMMY=1` (the owner's approval on #107, D-403); a
 self-hosted runner must not load it.
 
+`scada-io-unit-root-test.systemd` (label `root`) runs `scada-io` in its
+installed unit under systemd (decision D-417): it stages the install tree
+into a directory of its own, puts the rendered unit and drop-ins in
+`/run/systemd/system/` under a name of the run's own
+(`scada-io-e2c-<pid>-<random>.service`) with one test drop-in that runs it
+as nobody (65534) on the test's store, tag database and simulator in
+`/dev/shm`, and removes every file and the runtime directory afterwards.
+It covers the start under the unit's limits, an orderly stop, a `kill -9`
+and its restart, and a first configuration over the descriptor limit,
+which the unit does not restart. Where systemd is not the service manager
+it ends with status 77 and is reported as not run; the pipeline configures
+with `SCADA_REQUIRE_SYSTEMD=1`, so there it fails instead, and its step
+`scada-io unit test cleanup` removes any such unit a killed run left. It
+holds the CTest resource lock `scada-check-user`. On a machine of your
+own, with systemd: `sudo ctest --preset root -R scada-io-unit`. Its
+`.others` part checks the test drop-in's text without root or systemd.
+
 ### Performance gate
 
 `ctest --preset perf` is the gate of the pipeline (decision D-57). A

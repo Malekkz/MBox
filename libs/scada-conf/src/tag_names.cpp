@@ -69,6 +69,13 @@ struct Signal {
     std::string_view type;
 };
 
+// Per process, written by `scada-tagd`: whether the retained values of the
+// process's owners reach the disk (12.5, tag database 12; D-402).
+constexpr std::array<Signal, 2> RETAIN_SIGNALS = {{
+    {"failing", "bool"},
+    {"write_failures", "uint64"},
+}};
+
 // Driver interface contract 11.1: per driver process, channel and device.
 constexpr std::array<Signal, 8> PROCESS_SIGNALS = {{
     {"realtime", "bool"},
@@ -486,6 +493,7 @@ private:
             // The regions of other processes it cannot map (12.5, D-271).
             add_generated(dotted({"sys.proc", service, "regions_refused"}),
                           "uint64", TagOrigin::GENERATED, none);
+            add_retain_signals(service, none);
         }
         // The processes left on a generation of another layout version,
         // which scada-tagd alone sees (12.5; D-300, D-304).
@@ -502,6 +510,17 @@ private:
                 add_generated(dotted({"sys.proc", process, signal.name}),
                               signal.type, TagOrigin::GENERATED, none);
             }
+            add_retain_signals(process, none);
+        }
+    }
+
+    // `sys.proc.tagd.retain.<process>.*`: owned by `scada-tagd`, which
+    // alone knows whether a retained file was written (D-402).
+    void add_retain_signals(std::string_view process, const Cause& cause) {
+        for (const Signal& signal : RETAIN_SIGNALS) {
+            add_generated(
+                dotted({"sys.proc.tagd.retain", process, signal.name}),
+                signal.type, TagOrigin::GENERATED, cause);
         }
     }
 

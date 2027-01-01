@@ -560,24 +560,35 @@ endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
 endif()
-# Four CTest tests of a few suites each and `.shares`, which checks that
+# Nine CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
-# executable as one test took 293 to 296 s of its 300 in CI. Each part's
-# limit is D-270's rule (2.4 times its longest CI time, rounded up to
-# 30 s, at least 120 s), from its time in the run of #676 (D-413). A new
-# suite lands in `.others`; the suites compiled only in some builds
+# executable as one test took 293 to 296 s of its 300 in CI. D-270 sets
+# each part's limit by its rule: 2.4 times its longest CI time, rounded up
+# to 30 s, at least 120 s, from its times in the run of #697 (D-413). No
+# limit is set above the rule's value without a reason recorded there. A
+# new suite lands in `.others`; the suites compiled only in some builds
 # (Counted, Traced, Timed) are there too, so that no part is empty.
+# `.scan-counters` and `.io-counters` hold the tests that wait for the
+# system tags' 10 s counters (D-389). `.io-control` and `.io-held` came out
+# of `.io-process`, `.io-outputs` and `.others` when main's new tests took
+# those three past the rule (#697, D-413): a part that comes near its rule
+# again is split again, by suite.
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
     scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
-    scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
-    io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
-    io-outputs "IoOutputCommands:IoOutputChange:IoOutputs:IoCommands" 180
+    scan "ScanProcess" 150
+    scan-counters "ScanCounters" 120
+    scan-commands "ScanCommandsProcess:ScanOutputChange" 120
+    io-process "IoProcess:IoDisabledProcess" 120
+    io-control "IoControlLost" 180
+    io-counters "IoCounters" 150
+    io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 150
+    io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 150
   EXCLUDE ${scan_own_tests}
-  TIMEOUT 240)
+  TIMEOUT 210)
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
@@ -779,6 +790,49 @@ endif()
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# scada-io in its installed unit under systemd (#107 107-e2c, D-417): the
+# staged tree's unit and drop-ins under a name of the run's own in
+# /run/systemd/system/, run as nobody. Label `root` and the lock the nobody
+# root tests share; it stages the install tree itself, in a directory of
+# its own, so that root leaves nothing in the install tests' tree. Where
+# systemd is not the service manager its program ends with 77 before any
+# test (D-348's rule); where the configure step's environment has
+# SCADA_REQUIRE_SYSTEMD=1 (the pipeline's hosted runners) it fails there
+# instead, read into the test's own environment since `sudo ctest` drops
+# the caller's. The drop-in's own text is checked without root or systemd
+# by a test of its own.
+scada_add_test(scada-io-unit-root-test KIND integration
+  SOURCES io_unit_root_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore scada::io
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_IO_COMMAND=${io_command}"
+    "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}"
+    "SCADA_CMAKE_COMMAND=${CMAKE_COMMAND}"
+    "SCADA_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  # `.systemd` is the root test; `.others` holds the drop-in's text test,
+  # which needs neither root nor systemd. `.systemd`'s limit by D-270's rule,
+  # max(120, 2.4 x the longest CI time), rounded up to 30 s: 9.04 s
+  # (ARM64) and 8.97 s (x86-64) in PR 695's CI give 21.7 s, so 120 s.
+  SHARES
+    systemd "IoUnit" 120
+  TIMEOUT 60)
+target_include_directories(scada-io-unit-root-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+set_tests_properties(scada-io-unit-root-test.systemd PROPERTIES
+  LABELS root
+  RESOURCE_LOCK scada-check-user
+  SKIP_RETURN_CODE 77)
+if("$ENV{SCADA_REQUIRE_SYSTEMD}" STREQUAL "1")
+  set_property(TEST scada-io-unit-root-test.systemd APPEND PROPERTY
+    ENVIRONMENT "SCADA_REQUIRE_SYSTEMD=1")
+endif()
+add_dependencies(scada-io-unit-root-test
+  scada-tagd scada-io scada-io-sim scada-io-safe scada-test-as-user)
+
 # scada-io starts no child that could hold its lines after its death
 # (D-354). A sanitizer's runtime refers to such functions itself.
 if(NOT SCADA_SANITIZER)

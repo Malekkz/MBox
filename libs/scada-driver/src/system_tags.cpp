@@ -334,7 +334,13 @@ bool SystemTags::link(ChannelLink link) noexcept {
 
 bool SystemTags::flush(ChannelEngine& engine, const CompiledChannel& channel,
                        std::int64_t now_ns) noexcept {
-    return put_counters(engine, channel, now_ns, false);
+    bool wrote = put_counters(engine, channel, now_ns, false);
+    for (std::size_t device = 0;
+         device < handles_.devices && device < channel.devices.size();
+         ++device) {
+        wrote = put_device_now(engine, channel, device, false) || wrote;
+    }
+    return wrote;
 }
 
 bool SystemTags::stopped(const CompiledChannel& channel) noexcept {
@@ -377,8 +383,23 @@ bool SystemTags::put_states(ChannelEngine& engine,
         wrote = put(device_slot(device, DeviceSignal::PACING_LIMITED),
                     bits_of(limited), all) ||
                 wrote;
+        wrote = put_device_now(engine, channel, device, all) || wrote;
     }
     return put_identity(engine, channel, all) || wrote;
+}
+
+bool SystemTags::put_device_now(ChannelEngine& engine,
+                                const CompiledChannel& channel,
+                                std::size_t device, bool all) noexcept {
+    const auto index = static_cast<std::uint32_t>(device);
+    bool wrote = put(device_slot(device, DeviceSignal::LAST_STATUS),
+                     bits_of(engine.device_counts(index).last_status), all);
+    wrote = put(device_slot(device, DeviceSignal::POINTS_ABSENT),
+                engine.points_absent(index), all) ||
+            wrote;
+    return put(device_slot(device, DeviceSignal::REQUESTS_PER_SCAN),
+               requests_per_scan(channel.devices[device].plan), all) ||
+           wrote;
 }
 
 bool SystemTags::put_counters(ChannelEngine& engine,
@@ -420,21 +441,12 @@ bool SystemTags::put_counters(ChannelEngine& engine,
         wrote = put(slot(DeviceSignal::RESPONSE_MS),
                     bits_of(rounded_ms(engine.response_ms(index))), all) ||
                 wrote;
-        wrote = put(slot(DeviceSignal::REQUESTS_PER_SCAN),
-                    requests_per_scan(channel.devices[device].plan), all) ||
-                wrote;
-        wrote = put(slot(DeviceSignal::LAST_STATUS), bits_of(diag.last_status),
-                    all) ||
-                wrote;
         wrote =
             put(slot(DeviceSignal::EXCEPTIONS), diag.exceptions, all) || wrote;
         wrote = put(slot(DeviceSignal::REFUSALS), diag.refusals, all) || wrote;
         wrote =
             put(slot(DeviceSignal::SENTINELS), diag.sentinels, all) || wrote;
         wrote = put(slot(DeviceSignal::INVALID), diag.invalid, all) || wrote;
-        wrote = put(slot(DeviceSignal::POINTS_ABSENT),
-                    engine.points_absent(index), all) ||
-                wrote;
         wrote =
             put(slot(DeviceSignal::RESTARTS), engine.restarts(index), all) ||
             wrote;
@@ -531,20 +543,11 @@ SCADA_RT bool SystemTags::put_local_counters(LocalChannel& local,
         wrote = put(slot(DeviceSignal::RESPONSE_MS),
                     bits_of(rounded_ms(each.response.average_ms())), all) ||
                 wrote;
-        wrote = put(slot(DeviceSignal::REQUESTS_PER_SCAN),
-                    each.requests_per_scan, all) ||
-                wrote;
-        wrote = put(slot(DeviceSignal::LAST_STATUS), bits_of(diag.last_status),
-                    all) ||
-                wrote;
         wrote = put(slot(DeviceSignal::EXCEPTIONS), 0, all) || wrote;
         wrote = put(slot(DeviceSignal::REFUSALS), 0, all) || wrote;
         wrote =
             put(slot(DeviceSignal::SENTINELS), diag.sentinels, all) || wrote;
         wrote = put(slot(DeviceSignal::INVALID), diag.invalid, all) || wrote;
-        wrote =
-            put(slot(DeviceSignal::POINTS_ABSENT), each.points_absent, all) ||
-            wrote;
         wrote = put(slot(DeviceSignal::RESTARTS), 0, all) || wrote;
     }
     return wrote;
@@ -576,6 +579,16 @@ SCADA_RT bool SystemTags::publish_local(LocalChannel& local,
         // The scan has no pacing (6.4).
         wrote = put(device_slot(device, DeviceSignal::PACING_LIMITED),
                     bits_of(false), all) ||
+                wrote;
+        // As they change, not with the counters (11.1, D-389).
+        wrote = put(device_slot(device, DeviceSignal::LAST_STATUS),
+                    bits_of(each.counts.last_status), all) ||
+                wrote;
+        wrote = put(device_slot(device, DeviceSignal::POINTS_ABSENT),
+                    each.points_absent, all) ||
+                wrote;
+        wrote = put(device_slot(device, DeviceSignal::REQUESTS_PER_SCAN),
+                    each.requests_per_scan, all) ||
                 wrote;
     }
     if (all || counters_now || now_ns >= due_ns_) {

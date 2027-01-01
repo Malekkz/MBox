@@ -5255,6 +5255,49 @@ TEST_F(AutoAcrossAReload, EachOutputIsCheckedAgainstItsOwnPanel) {
     EXPECT_TRUE(stops_cleanly());
 }
 
+// D-389: an AUTO order to a channel whose devices are idle (the 60 s
+// group) reaches the device within the worker's timed wake of 1 s, well
+// under the counters' period of 10 s, which no longer wakes the worker
+// each second. The order is sent at that wake, not at its order wake (the
+// follow-up issue of D-389): if the wake went back to the counters'
+// period, the order would wait up to 10 s and this test fails.
+TEST_F(AutoAcrossAReload, AnOrderToAnIdleChannelIsSentWithinTheWorkersWake) {
+    constexpr std::int64_t COUNTER_PERIOD_MS = 10'000;
+    with_requester({.sources = {"cmd"},
+                    .tags = {{"out1.mode", "int64"},
+                             {"out2.mode", "int64"},
+                             {"area.panel", "bool"},
+                             {"area.panel2", "bool"}}});
+    start_tagd({{.name = "c1", .tags = {"d1.p", "d2.p"}}});
+    add_version(1, ID_A, generation_hash(), idle_pair(false), {"cmd"}, "5s",
+                {{"out1", "area.panel"}, {"out2", "area.panel2"}});
+    set_active(1);
+    const std::unique_ptr<Requester> requester =
+        Requester::attach(base().string(), {"cmd"});
+    ASSERT_NE(requester, nullptr);
+    ASSERT_TRUE(requester->write_bool("area.panel", false) &&
+                requester->write_bool("area.panel2", false) &&
+                requester->write_int("out1.mode", AUTO) &&
+                requester->write_int("out2.mode", AUTO));
+    ASSERT_TRUE(launch({}) && logs(driver(), R"(MESSAGE_ID="driver-running")"));
+    observe();
+    ASSERT_TRUE(both_run());
+    constexpr std::uint64_t VALUE = 50;
+    const auto posted = SteadyClock::now();
+    ASSERT_EQ(requester->post(0, auto_write(requester->handle("d1.p"), VALUE),
+                              LONG_LIFETIME),
+              SCADA_OK);
+    ASSERT_TRUE(prints(sim(), "write 1")) << sim().out();
+    const auto took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             SteadyClock::now() - posted)
+                             .count();
+    EXPECT_LT(took_ms, COUNTER_PERIOD_MS / 2) << sim().out();
+    const std::optional<scada_write_result> result = requester->result(0);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value_or(scada_write_result{}).status, SCADA_RESULT_OK);
+    EXPECT_TRUE(stops_cleanly());
+}
+
 // D-320 (#432): a load at the start that keeps failing for a reason that
 // passes logs the WARNING `driver-load-failing` again every period (here
 // 200 ms; 10 min in production) with REASON, COUNT (the failures so far)
