@@ -538,7 +538,13 @@ endif()
 # below); the parts leave them out.
 set(scan_own_tests IoIioDummy.*)
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  list(APPEND scan_own_tests IoGpioSim.* IoGpioBoard.*)
+  # IoGpioSimReplace and IoGpioSimCrash need the tracer, so only a native
+  # build without a sanitizer has them.
+  set(gpio_outputs_tests IoGpioSimOutputs.*)
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    list(APPEND gpio_outputs_tests IoGpioSimReplace.* IoGpioSimCrash.*)
+  endif()
+  list(APPEND scan_own_tests IoGpioSim.* ${gpio_outputs_tests} IoGpioBoard.*)
 endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
@@ -553,7 +559,7 @@ endif()
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
-    scada::driver scada::conf scada::confstore
+    scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
     scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
@@ -572,7 +578,8 @@ add_dependencies(scada-driver-scan-integration-test
 # test runs (D-294), and CTest reports it as not run. Only where the gpio
 # backend is built.
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp)
+  target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp
+    line_order.cpp)
   # The board test's chip lookup and bus walk (107-f3, D-407).
   target_link_libraries(scada-driver-scan-integration-test PRIVATE scada::io)
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
@@ -598,6 +605,72 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     TIMEOUT 120
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${gpio_sim_env}"
+    SKIP_RETURN_CODE 77)
+  # scada-io and its stop step driving outputs on gpio-sim (#107 slice
+  # 107-g3d-2, D-411): the suites IoGpioSimOutputs and IoGpioSimCrash. Needs,
+  # labels and lock as above. scada-trace-lines runs the product's programs
+  # under a tracer that reads each line's level as they give it up; native
+  # builds without a sanitizer only, as every tracer's.
+  set(gpio_outputs_env "${gpio_sim_env}")
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(scada-trace-lines gpio_line_trace_main.cpp)
+    target_link_libraries(scada-trace-lines PRIVATE scada::test-support)
+    scada_target_defaults(scada-trace-lines)
+    add_dependencies(scada-driver-scan-integration-test scada-trace-lines)
+    list(APPEND gpio_outputs_env
+      "SCADA_IO_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_command}"
+      "SCADA_IO_SAFE_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_safe_command}"
+      "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
+  endif()
+  # The checker of the tracer's records, on records written by hand: every
+  # build, the sanitizers' too.
+  scada_add_test(scada-line-order-unit-test KIND unit
+    SOURCES line_order_test.cpp line_order.cpp)
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    scada_add_test(scada-trace-lines-test KIND integration
+      SOURCES trace_lines_test.cpp
+      DEPENDS scada::test-support
+      ENVIRONMENT
+        "SCADA_TRACE_LINES_DIR=/nonexistent"
+        "SCADA_TRACE_LINES=$<TARGET_FILE:scada-trace-lines>"
+        "SCADA_THREAD_TRACE_PROBE=$<TARGET_FILE:scada-thread-trace-probe>")
+    add_dependencies(scada-trace-lines-test scada-trace-lines
+      scada-thread-trace-probe)
+    # The negative control of the order assertions (the committee's review of
+    # PR 692): a program that takes and gives up a line in a wrong order, under
+    # the product tests' tracer and checker. Test targets, never installed.
+    # Needs, labels, lock and limit as the other gpio-sim tests.
+    add_executable(scada-gpio-line-order gpio_line_order_main.cpp)
+    target_link_libraries(scada-gpio-line-order PRIVATE scada::test-support)
+    scada_target_defaults(scada-gpio-line-order)
+    set(line_order_env
+      "SCADA_TRACE_LINES=$<TARGET_FILE:scada-trace-lines>"
+      "SCADA_GPIO_LINE_ORDER=$<TARGET_FILE:scada-gpio-line-order>")
+    if("$ENV{SCADA_REQUIRE_GPIO_SIM}" STREQUAL "1")
+      list(APPEND line_order_env "SCADA_REQUIRE_GPIO_SIM=1")
+    endif()
+    scada_add_test(scada-io-gpio-sim-order-root-test KIND integration
+      SOURCES gpio_sim_order_test.cpp gpio_sim.cpp line_order.cpp
+      DEPENDS scada::test-support
+      ENVIRONMENT ${line_order_env}
+      TIMEOUT 120)
+    set_tests_properties(scada-io-gpio-sim-order-root-test PROPERTIES
+      LABELS "root;board"
+      RESOURCE_LOCK gpio-sim
+      SKIP_RETURN_CODE 77)
+    add_dependencies(scada-io-gpio-sim-order-root-test scada-trace-lines
+      scada-gpio-line-order)
+  endif()
+  list(JOIN gpio_outputs_tests ":" gpio_outputs_filter)
+  add_test(NAME scada-io-gpio-sim-outputs-root-test
+    COMMAND scada-driver-scan-integration-test
+      "--gtest_filter=${gpio_outputs_filter}")
+  # Its first run in the pipeline took 23.9 s: D-270's floor of 120 s.
+  set_tests_properties(scada-io-gpio-sim-outputs-root-test PROPERTIES
+    LABELS "root;board"
+    TIMEOUT 120
+    RESOURCE_LOCK gpio-sim
+    ENVIRONMENT "${gpio_outputs_env}"
     SKIP_RETURN_CODE 77)
   # scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
   # D-407): the suite IoGpioBoard, a test of its own, labelled `root` and
@@ -676,7 +749,8 @@ set_tests_properties(scada-io-iio-dummy-root-test PROPERTIES
 if(NOT SCADA_SANITIZER)
   # Compiled only here, where this test runs it (D-413).
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
-    SCADA_IT_MEMORY_PERF=1)
+    SCADA_IT_MEMORY_PERF=1
+    SCADA_IO_LIMIT_MEMLOCK_BYTES=${SCADA_IO_LIMIT_MEMLOCK_BYTES})
   set(memory_env "${SCADA_TEST_ENVIRONMENT};${scan_base_env}")
   # As root, so that the memory lock is not refused, and with the one arena
   # that the unit of scada-io sets (D-312): the figure is its LimitMEMLOCK's.

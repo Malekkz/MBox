@@ -7,24 +7,39 @@ consumers of what it wrote with `scada_tag_notify_wake`, futex wakes only,
 so a consumer of an io tag is woken within a scan period (DI 2.5, D-331).
 With command sources in its configuration it takes requests (D-335): a
 `READ_NOW` of an input is answered after the scan's next read, and a command
-to an output is written by the scan. Outputs are served on the simulator
-backend only, on the scan thread (D-355). A channel with an output on a
-`gpio` or `iio` backend, or with `scan: helper`, is not run: it is not opened,
-its points read as a disabled channel's, its output's lines are not driven
-(`driver-channel-not-run`, and `io-outputs-not-served` at ERROR), and every
-other channel runs (D-305). The check mode refuses each such output
-(CF-671), so only a tree that was active before an upgrade has one.
+to an output is written by the scan.
 
-What becomes of an output's line (D-355):
+Outputs are served on the simulator and the `gpio` backend, on the scan
+thread only (D-355, D-411):
+- An output on an `iio` channel, or on a channel with `scan: helper`, is not
+  served. The check mode refuses it (CF-671), so only a tree that was active
+  before an upgrade has one. `scada-io` then does not run that channel: it is
+  not opened, its points read as a disabled channel's, its output's lines are
+  not driven (`driver-channel-not-run`, and `io-outputs-not-served` at ERROR),
+  and every other channel runs (D-305).
+- `scan: auto`, the default, is the safe choice for a `gpio` channel with
+  outputs. On a memory-mapped chip it runs on the scan thread. On an I2C, SPI
+  or USB chip its open is refused, with `io-outputs-not-served` at ERROR,
+  before any line is touched.
+- `scan: every_cycle` is taken as given (CW-660, CW-673). On a chip off the
+  platform bus a hung bus stalls the scan: `scada-io` exits with status 4, and
+  the stop step takes every local output to its `on_shutdown`. `scada-io`
+  warns of it at the open, `io-outputs-bus-may-stall`.
+- After an upgrade from a build that served no `gpio` output, `scada-io`
+  drives the lines of the active tree at its first start. Check their
+  `at_start`, `safe_state`, `on_shutdown` and `active_low` before it.
+
+What becomes of an output's line (D-355, D-404):
 - **At a stop** its `on_shutdown` is written before the lines are released.
-- **At a reload** of a file that differs in anything but the scan period,
-  every output goes to its `on_shutdown` and is served again, until 107-d2:
-  the line moves and comes back.
-- **At a generation change** an output that stays is not moved: its line is
-  held, closed and opened again at once at its last level. Past
-  `generation_change_limit` it goes to its safe state. One that is gone goes
-  to its `on_shutdown` first. If the new version's file cannot be read
-  within 500 ms, every output does (`io-generation-unread`).
+- **After a crash** the kernel has released every `gpio` line, and its level
+  is the board's until `scada-io-safe` writes the `on_shutdown`: a pull to the
+  safe level belongs on the board (installation guide, section 7).
+- **At a reload or a generation change** an output that stays is handed over:
+  its line is neither moved nor released. One that is gone, or whose line
+  changed, goes to its `on_shutdown` first. Past `generation_change_limit` an
+  output goes to its safe state. If a new generation's file cannot be read
+  within 500 ms, every output goes to its `on_shutdown`
+  (`io-generation-unread`).
 - **An output no longer served** whose `on_shutdown` is `hold` keeps its
   level with nothing in control of it: WARNING `io-output-uncontrolled`,
   also after a restart.
@@ -60,8 +75,8 @@ from descriptor 3, compiles it with the I/O HAL's compile and writes the
 diagnostics in the line form on standard output. It opens no device, starts
 no thread and writes no log. Exit 0: accepted; 1: refused, with at least one
 error line; 2: not run (for one, `--check` with another argument). It
-refuses only what the compile refuses: a configuration with an output on a
-`gpio` or `iio` channel passes the check while the start refuses it (D-358).
+refuses an output that this build does not serve (CF-671), which the start
+leaves out by the same rule. What it cannot know is the bus of a `gpio` chip.
 
 The scan runs every 10 ms. No option changes the period (D-312). Each
 option is given at most once; a repeated one is refused.
@@ -74,15 +89,18 @@ no line is opened while the record cannot be made.
 For the simulator backend, set `SCADA_IO_SIM_STATE` to a state made by
 `scada-io-sim` (D-307).
 
-`scada-io` is not installed yet: it has no install rule until slice 107-e2
-(D-305, the install gate).
+Installed as `/usr/bin/scada-io` with its stop step and `scada-io.service`,
+never without them (D-305, D-414); the unit and its drop-ins are described
+in `docs/install.md`, "The local I/O process".
 
 Exit status:
 - 0: stopped on request;
 - 1: could not start (memory that ran out before the run included), or
   lost the database;
 - 2: a malformed command line;
-- 4: a stalled scan.
+- 4: a stalled scan;
+- 5: the first configuration needs more file descriptors than the process
+  may hold (`io-files-short`; D-415); the unit does not restart it.
 
 ## Testing
 

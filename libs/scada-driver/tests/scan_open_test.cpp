@@ -128,7 +128,10 @@ class LinesSink final : public LogSink {
 public:
     explicit LinesSink(Lines& lines) : lines_(&lines) {}
     [[nodiscard]] Status write(const LogRecord& record) noexcept override {
-        std::string line(record.message);
+        // The level first, as "L3|" for an ERROR (log.h's numbers).
+        std::string line = "L" +
+                           std::to_string(static_cast<int>(record.level)) +
+                           "|" + std::string(record.message);
         for (const LogField& field : record.fields) {
             line.append("|").append(field.key).append("=").append(field.value);
         }
@@ -346,6 +349,38 @@ TEST_F(ScanOpenTest,
     EXPECT_EQ(count_with(logged, "MESSAGE_ID=io-channel-open"), 2U);
     EXPECT_EQ(count_with(logged, "STATE=absent"), 1U);
     EXPECT_EQ(count_with(logged, "STATE=open|WAS=absent"), 1U);
+}
+
+// A channel its configuration asks what the unit cannot serve (REFUSED,
+// #675): retried at the maximum, as ABSENT, with one ERROR naming the
+// remedy and none at the retries; opened once the cause is gone. Its points
+// read as a FAILED open's: BAD COMM_FAIL.
+TEST_F(ScanOpenTest, ARefusedOpenIsRetriedAtTheMaximumAndLoggedOnce) {
+    const std::int64_t max_ns = config_.channels[0].connection.reconnect_max_ns;
+    lines_hal_.refused = true;
+    std::int64_t now = clock_.monotonic_ns();
+    EXPECT_EQ(opener_->poll(now), now + max_ns);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::REFUSED);
+    build();
+    engine_->scan();
+    EXPECT_TRUE(tags_.has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(opener_->poll(now + max_ns - 1), now + max_ns);  // not due
+    now += max_ns;
+    EXPECT_EQ(opener_->poll(now), now + max_ns);  // not the minimum
+    EXPECT_EQ(lines_hal_.opens, 2U);
+    lines_hal_.refused = false;  // the unit was fixed
+    now += max_ns;
+    EXPECT_EQ(opener_->poll(now), NEVER_NS);
+    EXPECT_EQ(opener_->slot(0).status(), OpenStatus::OPEN);
+    const std::vector<std::string> logged = lines();
+    EXPECT_EQ(count_with(logged, "MESSAGE_ID=io-channel-open"), 2U);
+    EXPECT_EQ(count_with(logged,
+                         "L3|local channel refused by its configuration on "
+                         "this unit"),
+              1U);
+    EXPECT_EQ(count_with(logged, "then commit or restart scada-io"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=refused|WAS=not_tried"), 1U);
+    EXPECT_EQ(count_with(logged, "STATE=open|WAS=refused"), 1U);
 }
 
 // 12: a disabled channel is never connected. The opener asks for no retry

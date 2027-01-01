@@ -2,6 +2,8 @@
 # libscada-drv-modbus and libscada-driver.
 scada_add_executable(scada-drv-modbus SOURCES src/main.cpp
   DEPENDS scada::drv-modbus)
+# The unit's descriptor limit, as every driver's (D-414), comes from the
+# table in cmake/ScadaUnitLimits.cmake.
 # The unit names the version store (configuration schemas 13.5): the driver
 # runs its `active` version and follows it.
 scada_install_service(scada-drv-modbus

@@ -274,9 +274,12 @@ The compile gives the first two after the plans, per poll group, when
 the channel's pacing or, on a serial line, the line time of one period's
 requests exceeds the group's period (`pacing_warnings.h`, D-341), and
 CW-609 per enabled device that no request can probe without reading a
-`side_effect` or `exclusive` range (`probeable`, plan.h; D-366), and CW-641
+`side_effect` or `exclusive` range (`probeable`, plan.h; D-366), CW-641
 per enabled device with `keepalive` on whose plan has no keep-alive request
-(DI 6.5, 17.1; D-383). They never refuse a tree.
+(DI 6.5, 17.1; D-383), and CW-642 once a unit whose longest write list
+holds it, (n − 1) write intervals, longer than its shortest poll period,
+`idle_timeout` or `keepalive` (`write_list_warnings.h`, D-385). They never
+refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
 reads no standard input and writes no file; conformance test 22 traces its
 system calls and checks each descriptor it opens
@@ -520,7 +523,11 @@ longest group's period without a restart. When each rule is wrong:
   point and bit, each default from `scada/conf/defaults.h`; the protocol's
   `configure` reads its own binding; then each device is planned. A value
   it cannot take is refused at its file, line and column, as validation
-  places it (CF-641 to CF-644, provisional). It is pure and allocates;
+  places it (CF-641 to CF-644, provisional). A device whose plan is
+  refused is CF-641, or the protocol's `plan_refusal_code()` (650 to 699)
+  when the refusal is OUT_OF_RANGE, points that cannot be read within the
+  request limits (driver interface contract 2.2, D-384; Modbus CF-650).
+  It is pure and allocates;
   nothing compiled points into the file. It compiles the framework keys,
   the bits, the point and device rules of 4.6 to 4.9 and 5.3 to 5.5 (scaling and the
   derived tag type, markers, counters, double points, enumerations,

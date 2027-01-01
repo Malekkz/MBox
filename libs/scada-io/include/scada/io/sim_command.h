@@ -7,7 +7,8 @@
 //
 //   set CHANNEL LINE VALUE           an input's value, over its profile
 //   clear CHANNEL LINE               back to the profile
-//   open CHANNEL ok|failed|absent    how the channel's next opens answer
+//   open CHANNEL ok|failed|absent|refused
+//                                    how the channel's next opens answer
 //   calls CHANNEL ok|failed          every call FAILED (silence), or not
 //   delay CHANNEL read|write|safe MS a call takes at least MS ms
 //   writes CHANNEL LINE apply|refuse a write of the line applied or REFUSED
@@ -34,7 +35,7 @@ inline constexpr std::size_t MAX_NAME_BYTES = 31;
 inline constexpr std::uint32_t MAX_DELAY_MS = 4'000;
 
 // How a channel's opens answer (`open`).
-enum class OpenFault : std::uint8_t { NONE = 0, FAILED, ABSENT };
+enum class OpenFault : std::uint8_t { NONE = 0, FAILED, ABSENT, REFUSED };
 
 // Which call a `delay` applies to.
 enum class Call : std::uint8_t { READ = 0, WRITE, SAFE };

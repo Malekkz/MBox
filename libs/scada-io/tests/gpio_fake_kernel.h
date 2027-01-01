@@ -220,8 +220,10 @@ public:
         return 0;
     }
 
-    [[nodiscard]] gpio::Bus bus(std::string_view name) const noexcept override {
+    [[nodiscard]] gpio::Bus bus(std::string_view name,
+                                bool& read) const noexcept override {
         ++buses_asked;
+        read = !bus_unreadable;
         for (const FakeChip& chip : chip_model) {
             if (chip.device == name) {
                 return chip.bus;
@@ -436,6 +438,8 @@ public:
     // Calls of `bus`: the open asks once; `IoHal::placement` never does
     // (D-407).
     mutable std::size_t buses_asked = 0;
+    // `bus` answers as after a failed read of the system file system (#675).
+    bool bus_unreadable = false;
 
     struct Live {
         int chip = 0;

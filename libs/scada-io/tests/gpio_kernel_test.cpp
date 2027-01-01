@@ -66,6 +66,12 @@ protected:
     [[nodiscard]] Bus bus(std::string_view name) const {
         return gpio::chip_bus(root_.string(), name);
     }
+    // Whether the tree could be read for `name` (#675).
+    [[nodiscard]] bool read(std::string_view name) const {
+        bool was_read = false;
+        (void)gpio::chip_bus(root_.string(), name, was_read);
+        return was_read;
+    }
 
     [[nodiscard]] const fs::path& root() const { return root_; }
 
@@ -146,11 +152,26 @@ TEST_F(ChipPlacement, TheWalkEndsBelowTheDevicesDirectory) {
     EXPECT_EQ(bus("gpiochip6"), Bus::PLATFORM);
 }
 
-// No device above the chip has a bus: where it sits is not known.
+// No device above the chip has a bus: where it sits is not known, and it
+// was read so: final (#675).
 TEST_F(ChipPlacement, NoBusAboveIsUnknown) {
     device("virtual/gpio");
     chip("virtual/gpio", "gpiochip7");
     EXPECT_EQ(bus("gpiochip7"), Bus::UNKNOWN);
+    EXPECT_TRUE(read("gpiochip7"));
+}
+
+// A link that cannot be followed is a failed read, which a retry may get
+// past (#675); a bus read is read.
+TEST_F(ChipPlacement, ALinkThatCannotBeFollowedIsNotRead) {
+    on_bus("platform/soc", "bus/platform");
+    chip("platform/soc", "gpiochip8");
+    EXPECT_TRUE(read("gpiochip8"));
+    EXPECT_FALSE(read("gpiochip9"));  // no link
+    fs::create_directory_symlink(
+        root() / "devices" / "gone",
+        root() / "bus" / "gpio" / "devices" / "gpiochip10");
+    EXPECT_FALSE(read("gpiochip10"));
 }
 
 // A chip whose device is not under `devices` is not placed, whatever the
