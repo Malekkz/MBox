@@ -695,6 +695,48 @@ endif()
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# scada-io in its installed unit under systemd (#107 107-e2c, D-417): the
+# staged tree's unit and drop-ins under a name of the run's own in
+# /run/systemd/system/, run as nobody. Label `root` and the lock the nobody
+# root tests share; it stages the install tree itself, in a directory of
+# its own, so that root leaves nothing in the install tests' tree. Where
+# systemd is not the service manager its program ends with 77 before any
+# test (D-348's rule); where the configure step's environment has
+# SCADA_REQUIRE_SYSTEMD=1 (the pipeline's hosted runners) it fails there
+# instead, read into the test's own environment since `sudo ctest` drops
+# the caller's. The drop-in's own text is checked without root or systemd
+# by a test of its own.
+scada_add_test(scada-io-unit-root-test KIND integration
+  SOURCES io_unit_root_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore scada::io
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_IO_COMMAND=${io_command}"
+    "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}"
+    "SCADA_CMAKE_COMMAND=${CMAKE_COMMAND}"
+    "SCADA_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  # `.systemd` is the root test; `.others` holds the drop-in's text test,
+  # which needs neither root nor systemd. The limit is a first bound until
+  # the pipeline's figures set it by D-270's rule.
+  SHARES
+    systemd "IoUnit" 180
+  TIMEOUT 60)
+target_include_directories(scada-io-unit-root-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+set_tests_properties(scada-io-unit-root-test.systemd PROPERTIES
+  LABELS root
+  RESOURCE_LOCK scada-check-user
+  SKIP_RETURN_CODE 77)
+if("$ENV{SCADA_REQUIRE_SYSTEMD}" STREQUAL "1")
+  set_property(TEST scada-io-unit-root-test.systemd APPEND PROPERTY
+    ENVIRONMENT "SCADA_REQUIRE_SYSTEMD=1")
+endif()
+add_dependencies(scada-io-unit-root-test
+  scada-tagd scada-io scada-io-sim scada-io-safe scada-test-as-user)
+
 # scada-io starts no child that could hold its lines after its death
 # (D-354). A sanitizer's runtime refers to such functions itself.
 if(NOT SCADA_SANITIZER)
