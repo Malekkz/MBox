@@ -48,12 +48,18 @@ struct TestLines {
     std::array<Line, TEST_HAL_LINES> lines{};
     bool absent = false;        // open_channel answers ABSENT
     bool failing_open = false;  // open_channel answers FAILED
+    bool refused = false;       // open_channel answers REFUSED (#675)
+    // read_inputs, write_outputs and set_safe_state answer REFUSED, which
+    // 13.5 allows only from the open: the framework takes it as FAILED.
+    bool refusing_cycle = false;
     // reconfigure_channel answers FAILED (D-404's fallback); its calls.
     bool failing_reconfigure = false;
     bool not_reconfiguring = false;  // reconfigures() answers false
     // The channel, by its old name, whose release_lines or whose
     // reconfigure_channel is FAILED; the latter after its first request.
     std::string failing_release_of;
+    // The channel, by its old name, whose release_lines is REFUSED (#675).
+    std::string refused_release_of;
     std::string failing_reconfigure_of;
     // The main thread's calls "release c1", "request c1" and "close c1", in
     // the order made.

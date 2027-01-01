@@ -21,6 +21,7 @@
 #include "scada/driver/transport.h"
 #include "scada/io/binding.h"
 #include "scada/io/debounce.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/iio_sysfs.h"
 #include "scada/io/profile.h"
@@ -28,10 +29,13 @@
 #include "scada/io/sim_state.h"
 #include "simulator.h"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -57,7 +61,12 @@ using driver::HalWriteResult;
 // A point with no line in the shared state: an output never written, an
 // input never overridden.
 constexpr std::uint32_t NO_LINE = UINT32_MAX;
+// RLIM_INFINITY, which the C library defines with a C-style cast.
+constexpr rlim_t NO_RLIMIT = ~rlim_t{0};
 constexpr std::int64_t NS_PER_MS = 1'000'000;
+// The REMEDY of a record of an open answered REFUSED (13.5; #675).
+constexpr std::string_view REFUSED_REMEDY =
+    "fix the configuration or the unit, then commit or restart scada-io";
 
 // The record's note when a duration debounced in the decode is shorter than
 // the scan period (D-350, the committee's Q6).
@@ -515,6 +524,48 @@ IoHal::IoHal(const driver::Clock& clock, CheckMode /*check*/) noexcept
     checking_ = true;
 }
 
+Status IoHal::admit(const driver::CompiledConfig* running,
+                    const driver::CompiledConfig& next) const noexcept {
+    std::uint64_t limit = files_limit_;
+    if (limit == 0) {
+        rlimit files{};
+        limit = ::getrlimit(RLIMIT_NOFILE, &files) == 0 &&
+                        files.rlim_cur != NO_RLIMIT
+                    ? static_cast<std::uint64_t>(files.rlim_cur)
+                    : std::numeric_limits<std::uint64_t>::max();
+    }
+    try {
+        const std::uint64_t needed = total(estimate_files(running, next));
+        if (needed <= limit) {
+            return {};
+        }
+        const std::string estimate = std::to_string(needed);
+        const std::string allowed = std::to_string(limit);
+        if (logger_ != nullptr) {
+            logger_->log(LogLevel::ERROR,
+                         "the configuration needs more file descriptors than "
+                         "the process may hold",
+                         {{"MESSAGE_ID", "io-files-short"},
+                          {"ESTIMATE", estimate},
+                          {"LIMIT", allowed},
+                          {"FIRST", running == nullptr ? "yes" : "no"}});
+        }
+        // ESTIMATE and LIMIT are in the record above; the refusal's reason
+        // names it.
+        return {StatusCode::RESOURCE_EXHAUSTED,
+                "io-files-short: the configuration needs more file "
+                "descriptors than the limit"};
+    } catch (const std::bad_alloc&) {
+        if (logger_ != nullptr) {
+            logger_->log(LogLevel::WARNING,
+                         "the file descriptors were not estimated: out of "
+                         "memory",
+                         {{"MESSAGE_ID", "io-files-not-estimated"}});
+        }
+        return {};
+    }
+}
+
 Status IoHal::describe_channels(const driver::DriverConfig& config,
                                 driver::CompiledConfig& out,
                                 driver::ConfigErrors& errors) const noexcept {
@@ -557,21 +608,30 @@ HalStatus IoHal::open_shared(const CompiledChannel& channel,
         const std::optional<std::uint32_t> index =
             shared_->find_channel(channel.name);
         if (!index) {
+            // The configuration names what the state does not hold (#675).
             refuse(channel, "no channel of this name");
-            return HalStatus::FAILED;
+            return HalStatus::REFUSED;
         }
         if (const sim::OpenFault fault = shared_->open_fault(*index);
             fault != sim::OpenFault::NONE) {
             // The tool's doing: the opener records the open's outcome.
-            return fault == sim::OpenFault::ABSENT ? HalStatus::ABSENT
-                                                   : HalStatus::FAILED;
+            switch (fault) {
+                case sim::OpenFault::ABSENT:
+                    return HalStatus::ABSENT;
+                case sim::OpenFault::REFUSED:
+                    return HalStatus::REFUSED;  // #675
+                case sim::OpenFault::NONE:
+                case sim::OpenFault::FAILED:
+                    break;
+            }
+            return HalStatus::FAILED;
         }
         auto lines = std::make_unique<SimulatorChannel>();
         lines->shared = shared_;
         lines->shared_channel = *index;
         if (!shared_lines(channel, *lines)) {
             refuse(channel, "no line of a point's key");
-            return HalStatus::FAILED;
+            return HalStatus::REFUSED;
         }
         lines->writer = writer_;
         lines->levels.assign(lines->line_of_point.size(), 0);
@@ -670,13 +730,17 @@ void IoHal::note_unserved(const CompiledChannel& channel,
     if (!new_reason(channel, refused.reason) || logger_ == nullptr) {
         return;
     }
+    std::vector<LogField> fields{{"MESSAGE_ID", "io-outputs-not-served"},
+                                 {"OUTPUT", refused.unserved_output},
+                                 {"CHANNEL", channel.name},
+                                 {"REASON", refused.reason}};
+    if (refused.status == HalStatus::REFUSED) {
+        fields.push_back({"REMEDY", REFUSED_REMEDY});  // #675
+    }
     logger_->log(LogLevel::ERROR,
                  "an output of this channel is not served: its lines are not "
                  "driven",
-                 {{"MESSAGE_ID", "io-outputs-not-served"},
-                  {"OUTPUT", refused.unserved_output},
-                  {"CHANNEL", channel.name},
-                  {"REASON", refused.reason}});
+                 fields);
 }
 #endif
 
@@ -703,18 +767,19 @@ void IoHal::note_open(const CompiledChannel& channel, HalStatus status,
     const std::string message = std::string(backend) + " channel not opened";
     const std::string message_id =
         "io-" + std::string(backend) + "-channel-not-opened";
-    if (points.empty()) {
-        logger_->log(LogLevel::WARNING, message,
-                     {{"MESSAGE_ID", message_id},
-                      {"CHANNEL", channel.name},
-                      {"REASON", reason}});
-    } else {
-        logger_->log(LogLevel::WARNING, message,
-                     {{"MESSAGE_ID", message_id},
-                      {"CHANNEL", channel.name},
-                      {"REASON", reason},
-                      {"POINTS", points}});
+    // REFUSED (#675) is no passing trouble: an ERROR, once, with its remedy.
+    const bool refused = status == HalStatus::REFUSED;
+    const LogLevel level = refused ? LogLevel::ERROR : LogLevel::WARNING;
+    std::vector<LogField> fields{{"MESSAGE_ID", message_id},
+                                 {"CHANNEL", channel.name},
+                                 {"REASON", reason}};
+    if (!points.empty()) {
+        fields.push_back({"POINTS", points});
     }
+    if (refused) {
+        fields.push_back({"REMEDY", REFUSED_REMEDY});
+    }
+    logger_->log(level, message, fields);
 }
 
 HalStatus IoHal::open_iio(
@@ -826,9 +891,11 @@ HalStatus IoHal::note_hand_over(
             // adds no record.
             note_unserved(next, outcome);
         } catch (const std::bad_alloc&) {
-            return HalStatus::FAILED;  // the record is lost
+            return outcome.status;  // the record is lost; the outcome stands
         }
-        return HalStatus::FAILED;
+        // REFUSED (#675): no line was released, and no fallback is counted.
+        return outcome.status == HalStatus::REFUSED ? HalStatus::REFUSED
+                                                    : HalStatus::FAILED;
     }
     if (logger_ != nullptr) {
         const std::string_view message = "gpio channel not handed over";
@@ -846,8 +913,10 @@ HalStatus IoHal::note_hand_over(
                           {"POINTS", outcome.points}});
         }
     }
-    // ABSENT, a chip or a line that is not there, is a hand-over's FAILED.
-    return HalStatus::FAILED;
+    // ABSENT, a chip or a line that is not there, is a hand-over's FAILED;
+    // REFUSED stays REFUSED (13.5; #675).
+    return outcome.status == HalStatus::REFUSED ? HalStatus::REFUSED
+                                                : HalStatus::FAILED;
 }
 #endif
 
@@ -886,7 +955,10 @@ HalStatus IoHal::reconfigure_channel(
     HalChannelState& state) const noexcept {
 #if SCADA_IO_GPIO_V2
     if (on_gpio(old) && on_gpio(next)) {
-        return note_hand_over(next, detail::gpio_reconfigure(state));
+        // REFUSED is release_lines' answer only (13.5; #675).
+        const HalStatus status =
+            note_hand_over(next, detail::gpio_reconfigure(state));
+        return status == HalStatus::REFUSED ? HalStatus::FAILED : status;
     }
 #endif
     auto* const lines = dynamic_cast<SimulatorChannel*>(&state);

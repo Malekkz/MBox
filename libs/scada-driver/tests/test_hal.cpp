@@ -444,6 +444,9 @@ HalStatus TestHal::open_channel(
         --lines_->absent_left;
         return HalStatus::ABSENT;  // the chip that went is still away
     }
+    if (lines_->refused) {
+        return HalStatus::REFUSED;
+    }
     if (lines_->failing_open) {
         return HalStatus::FAILED;
     }
@@ -506,6 +509,9 @@ HalStatus TestHal::release_lines(const CompiledChannel& old,
     std::vector<const TestHalPoint*> after;
     points_of(old, before);
     points_of(next, after);
+    if (lines_->refused_release_of == old.name) {
+        return HalStatus::REFUSED;  // nothing was released
+    }
     if (lines == nullptr || lines_->failing_release_of == old.name ||
         changes.size() != after.size()) {
         return HalStatus::FAILED;  // nothing was released
@@ -604,7 +610,7 @@ SCADA_RT HalStatus TestHal::read_inputs(const CompiledChannel& channel,
     }
     if (lines_->failing_reads > 0) {
         --lines_->failing_reads;
-        return HalStatus::FAILED;
+        return lines_->refusing_cycle ? HalStatus::REFUSED : HalStatus::FAILED;
     }
     // Each sample names its point by its index within the channel (13.5).
     std::uint32_t index = 0;
@@ -658,7 +664,8 @@ TestHal::write_outputs(const CompiledChannel& channel, HalChannelState& state,
     }
     if (lines_->failing_writes > 0) {
         --lines_->failing_writes;
-        return HalStatus::FAILED;  // the results are left as they were
+        // The results are left as they were.
+        return lines_->refusing_cycle ? HalStatus::REFUSED : HalStatus::FAILED;
     }
     return write(channel, state, writes, results, false);
 }
@@ -677,7 +684,8 @@ TestHal::set_safe_state(const CompiledChannel& channel, HalChannelState& state,
     }
     if (lines_->failing_safe > 0) {
         --lines_->failing_safe;
-        return HalStatus::FAILED;  // the results are left as they were
+        // The results are left as they were.
+        return lines_->refusing_cycle ? HalStatus::REFUSED : HalStatus::FAILED;
     }
     return write(channel, state, writes, results, true);
 }

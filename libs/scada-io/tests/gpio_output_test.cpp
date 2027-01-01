@@ -4,8 +4,8 @@
 // request of its own, the level an open gives it in the request itself, a
 // held line kept at the level found, the writes of the cycle and what each
 // error of the kernel makes of them. Levels here are the line's own, before
-// `active_low`. The framework runs no such channel yet (`not_run`), so the
-// tests call the HAL.
+// `active_low`. The tests call the HAL; the processes are tested on gpio-sim
+// (`IoGpioSimOutputs`).
 
 #include "gpio_fake_kernel.h"
 #include "gpio_fixture.h"

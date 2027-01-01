@@ -244,7 +244,7 @@ SCADA_RT bool ScanEngine::fail_safe_cycle(Channel& channel,
         const Order& order = channel.pending[index];
         const std::uint32_t row = row_of(channel, order.device, order.output);
         if (row != NO_FAIL_SAFE_ROW) {
-            table_->order_accepted(row, now);
+            table_->order_accepted(row, now, order.request.source);
         }
     }
     evaluate_rows(channel, now);
@@ -265,9 +265,9 @@ SCADA_RT bool ScanEngine::send_safe_writes(Channel& channel,
     channel.safe_results.assign(channel.safe_writes.size(),
                                 HalWriteResult::NOT_WRITTEN);
     const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status =
+    const HalStatus status = cycle_status(
         hal_->set_safe_state(*channel.served.compiled, scan_state(channel),
-                             channel.safe_writes, channel.safe_results);
+                             channel.safe_writes, channel.safe_results));
     const std::int64_t last_sent = clock_->monotonic_ns();
     apply_safe(channel, status, first_sent, last_sent, last_sent - first_sent);
     // After the rows took their results: the end then finds each as the

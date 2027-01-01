@@ -25,6 +25,14 @@ Status refused(StaticString what) noexcept {
     return {StatusCode::INVALID_ARGUMENT, what};
 }
 
+// Points that cannot be read within the request limits (6.6; #136 D-6,
+// D-384): OUT_OF_RANGE, which a protocol's `plan` passes on and the compile
+// reports with the protocol's own code (2.2, 17.1). Nothing else of the
+// planner gives OUT_OF_RANGE.
+Status beyond_one_request(StaticString what) noexcept {
+    return {StatusCode::OUT_OF_RANGE, what};
+}
+
 // Where a span of units is: poll group, space and unit id.
 struct Place {
     std::uint32_t group = 0;
@@ -638,7 +646,7 @@ Status plan_group(LargeVector<Segment> segments,
     const LargeVector<Block> blocks = blocks_of(segments, rules, chained);
     for (std::vector<std::size_t> chain : chains_of(blocks)) {
         if (!order_chain(chain, blocks)) {
-            return refused(
+            return beyond_one_request(
                 "a value and its companions read two side-effect "
                 "ranges in separate requests");
         }
@@ -932,7 +940,7 @@ Status plan_blocks_throwing(std::span<const PlanPoint> points,
     for (const Segment& segment : segments) {
         if (!fits(segment.place, segment.first, segment.last,
                   segment.members.size(), rules)) {
-            return refused(
+            return beyond_one_request(
                 "points that must be read together exceed one request");
         }
     }

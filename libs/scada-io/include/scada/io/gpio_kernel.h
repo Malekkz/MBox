@@ -30,7 +30,10 @@ namespace scada::io::gpio {
 enum class Support : std::uint8_t {
     OK = 1,   // GPIO and its character device
     NO_GPIO,  // no GPIO at all (no `gpio` bus)
-    NO_CDEV   // GPIO without the character device
+    NO_CDEV,  // GPIO without the character device: no chip has its `dev`
+    // Some chips have their `dev` and some not: a chip being registered
+    // lacks it for a moment, so this may pass at a retry (#675)
+    SOME_WITHOUT_CDEV
 };
 
 // The bus of a chip (DI 13.1, `scan: auto`; D-407): PLATFORM when every
@@ -85,7 +88,11 @@ public:
         int request, gpio_v2_line_config& config) const noexcept = 0;
 
     // Main thread. The bus the chip `name` sits on (DI 13.1; D-407).
-    [[nodiscard]] virtual Bus bus(std::string_view name) const noexcept = 0;
+    // `read` is false when a read of the system file system failed, so that
+    // UNKNOWN may change at a retry; true when what was read names no bus
+    // (#675: only that UNKNOWN refuses a channel for good).
+    [[nodiscard]] virtual Bus bus(std::string_view name,
+                                  bool& read) const noexcept = 0;
 
     // Main thread. Closes a chip or a line request; the lines of a request
     // are released.
@@ -115,6 +122,12 @@ public:
 // such a bus). PLATFORM if every one that has a bus is on the platform bus,
 // and one has. UNKNOWN if the name is not a chip's, the link cannot be
 // followed, or no device above has a bus. Allocates; never throws.
+// `read` is false where a read failed (the link cannot be followed, the
+// memory ran out), true where the tree was read and names no bus, or the
+// name is not a chip's (#675).
+[[nodiscard]] Bus chip_bus(std::string_view sysfs_root, std::string_view name,
+                           bool& read) noexcept;
+// As above, without telling a failed read from a tree that names no bus.
 [[nodiscard]] Bus chip_bus(std::string_view sysfs_root,
                            std::string_view name) noexcept;
 

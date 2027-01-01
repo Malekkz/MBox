@@ -55,6 +55,10 @@ public:
     // The character device of bank `bank`'s chip, /dev/gpiochipN.
     [[nodiscard]] std::string device(std::size_t bank) const;
 
+    // The directory of bank `bank`'s chip in sysfs, whose sim_gpioN is line
+    // N's.
+    [[nodiscard]] std::string directory(std::size_t bank) const;
+
     // Pulls line `offset` of bank `bank` up (`high`) or down: what an
     // input line that nobody drives reads. False if the kernel refused.
     [[nodiscard]] bool pull(std::size_t bank, unsigned offset, bool high) const;

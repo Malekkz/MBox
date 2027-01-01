@@ -20,6 +20,7 @@
 #include "../src/command_link.h"
 #include "../src/helper_mailbox.h"
 #include "../src/scan_engine.h"
+#include "../src/system_tags.h"
 #include "compile_fixture.h"
 #include "hal_fixture.h"
 #include "scada/common/fd.h"
@@ -198,6 +199,11 @@ protected:
     [[nodiscard]] detail::ScanCounts counts() const {
         return engine_->counts(0);
     }
+    // `last_status` of the channel's first device (11.1).
+    [[nodiscard]] std::int64_t last_status() const {
+        const detail::LocalChannel* const local = engine_->local(0);
+        return local == nullptr ? -1 : local->devices.at(0).counts.last_status;
+    }
     [[nodiscard]] std::size_t engine_pending() const {
         return engine_->pending_orders(0);
     }
@@ -371,6 +377,20 @@ TEST_F(ScanHelperTest, AFailedCallOfAHelperKeepsTheResultOfEachLine) {
     EXPECT_TRUE(answered[0].sent && answered[1].sent);
     EXPECT_EQ(counts().write_failures, 1U);
     EXPECT_EQ(device_state(), DeviceStatus::DEMOTED);
+}
+
+// REFUSED from a cycle call of a helper is taken as FAILED (13.5; #675), in
+// the mailbox as on the scan thread: COMM_FAIL, a read failure, and FAILED
+// as last_status.
+TEST_F(ScanHelperTest, ARefusedReadOfAHelperIsTakenAsFailed) {
+    lines().refusing_cycle = true;
+    lines().failing_reads = 1;
+    scan();  // the read is posted
+    ASSERT_TRUE(serve());
+    scan();  // its result applied
+    EXPECT_TRUE(tags().has_flag(0, BUTTON, tag::QualityFlag::COMM_FAIL));
+    EXPECT_EQ(counts().read_failures, 1U);
+    EXPECT_EQ(last_status(), static_cast<std::int64_t>(HalStatus::FAILED));
 }
 
 // The committee on the 107-f plan, point 4: an order out when its expiry

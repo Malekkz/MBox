@@ -10,15 +10,34 @@ add_test(NAME scada-io-conformance-index
 set_tests_properties(scada-io-conformance-index PROPERTIES
   LABELS unit TIMEOUT 60)
 
+# IoHal's test-only descriptor limit (D-415; C++'s condition on PR 693): no
+# source outside tests/ names limit_files_for_test but its declaration. The
+# same source check as the scan runner's seam (D-410), given the name; its
+# fixture tree, under this tests/ directory, must be reported.
+set(seam_check "${PROJECT_SOURCE_DIR}/libs/scada-driver/tests/test_only_seam_check.cmake")
+add_test(NAME scada-io-test-only-seam
+  COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    -DSEAM=limit_files_for_test -P "${seam_check}")
+add_test(NAME scada-io-test-only-seam-call
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/seam_fixture"
+    -DSEAM=limit_files_for_test -P "${seam_check}")
+set_tests_properties(scada-io-test-only-seam PROPERTIES LABELS unit TIMEOUT 60)
+set_tests_properties(scada-io-test-only-seam-call PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: hal\\.limit_files_for_test\\(1\\)")
+
 scada_add_test(scada-io-unit-test KIND unit
   SOURCES
     check_mode_test.cpp
     corpus_test.cpp
     debounce_test.cpp
     describe_test.cpp
+    files_estimate_test.cpp
     hal_test.cpp
     handover_test.cpp
     iio_backend_test.cpp
+    lock_watch_test.cpp
     process_test.cpp
     profile_test.cpp
     sim_command_test.cpp
@@ -35,9 +54,11 @@ if(scada_io_gpio_built)
     gpio_output_test.cpp gpio_unserved_test.cpp)
 endif()
 # The framework's compile fixture (`compile_fixture.h`) reads YAML into an
-# expanded file; `src/` holds the simulator's test hook (simulator.h).
+# expanded file; `src/` holds the simulator's test hook (simulator.h), and
+# the framework's `src/` its opener, whose retries a test runs (D-411).
 target_include_directories(scada-io-unit-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/src
   ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_compile_definitions(scada-io-unit-test PRIVATE
   "SCADA_CONF_CORPUS_DIR=\"${PROJECT_SOURCE_DIR}/libs/scada-conf/tests/corpus\"")

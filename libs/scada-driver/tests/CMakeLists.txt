@@ -20,13 +20,28 @@ add_test(NAME scada-driver-conformance-index-check
 set_tests_properties(scada-driver-conformance-index-check PROPERTIES
   LABELS unit TIMEOUT 60)
 
-# The scan runner's test-only seam (D-410): no source outside tests/ calls
-# start_helpers_for_tests.
+# The scan runner's test-only seam (D-410): no source outside tests/ names
+# start_helpers_for_tests but its declaration.
 add_test(NAME scada-driver-test-only-seam
   COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
 set_tests_properties(scada-driver-test-only-seam PROPERTIES
   LABELS unit TIMEOUT 60)
+# The check run on fixture trees that lie under this tests/ directory
+# (#685): each must find its fixture's use, a call and the member's
+# address, in the path relative to the tree.
+foreach(use IN ITEMS call address)
+  add_test(NAME scada-driver-test-only-seam-${use}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/seam_fixture/${use}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/test_only_seam_check.cmake")
+endforeach()
+set_tests_properties(scada-driver-test-only-seam-call PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: host\\.start_helpers_for_tests\\(0\\)")
+set_tests_properties(scada-driver-test-only-seam-address PROPERTIES
+  LABELS unit TIMEOUT 60
+  PASS_REGULAR_EXPRESSION "is named outside tests/.*libs/seam\\.h: inline constexpr auto SEAM = &Host::start_helpers_for_tests")
 
 scada_add_test(scada-driver-unit-test KIND unit
   SOURCES
@@ -61,6 +76,7 @@ scada_add_test(scada-driver-unit-test KIND unit
     golden_write_test.cpp
     loopback.cpp
     pacing_warnings_test.cpp
+    write_list_warnings_test.cpp
     plan_test.cpp
     plan_merging_test.cpp
     reload_test.cpp
