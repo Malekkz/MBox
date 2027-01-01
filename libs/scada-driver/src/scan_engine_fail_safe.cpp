@@ -75,25 +75,73 @@ SCADA_RT const TagValue& shown_of(const OutputFailSafe& fail_safe,
 }  // namespace
 
 SCADA_RT void ScanEngine::take_fail_safe_requests(std::int64_t now) noexcept {
-    if (shutdown_requested_.exchange(false, std::memory_order_acq_rel)) {
-        table_->shutdown(now);
-        stopping_ = true;
-    }
-    if (end_requested_.exchange(false, std::memory_order_acq_rel)) {
-        for (std::uint32_t row = 0; row < end_rows_.size(); ++row) {
-            if (end_rows_[row] != 0) {
-                table_->end(row, now);
-            }
+    // The requests not yet taken, applied in the order they were asked, so
+    // that an end given up and the stop that follows apply as asked (#702,
+    // D-419). A number of 0 is no request. What was fully posted is read
+    // first: a request posted after it may be seen and applied, but it is
+    // counted taken only by a later pass, so a pass that saw a later number
+    // and missed an earlier one answers for neither (C++ on PR 703).
+    const std::uint64_t posted = posted_.load(std::memory_order_acquire);
+    std::uint64_t shutdown =
+        shutdown_requested_.exchange(0, std::memory_order_acq_rel);
+    std::uint64_t end = end_requested_.exchange(0, std::memory_order_acq_rel);
+    std::uint64_t cancel =
+        end_cancelled_.exchange(0, std::memory_order_acq_rel);
+    std::uint64_t generation =
+        generation_requested_.exchange(0, std::memory_order_acq_rel);
+    const auto first = [](std::uint64_t number, std::uint64_t other) noexcept {
+        return number != 0 && (other == 0 || number < other);
+    };
+    for (;;) {
+        if (first(shutdown, end) && first(shutdown, cancel) &&
+            first(shutdown, generation)) {
+            take_shutdown(now);
+            shutdown = 0;
+        } else if (first(end, cancel) && first(end, generation) &&
+                   first(end, shutdown)) {
+            take_end(now);
+            end = 0;
+        } else if (first(cancel, generation) && first(cancel, shutdown) &&
+                   first(cancel, end)) {
+            // What the end narrowed no longer holds: the stop that follows
+            // ends every row.
+            table_->clear_ending();
+            ending_ = false;
+            cancel = 0;
+        } else if (generation != 0) {
+            table_->generation_limit(now);
+            generation = 0;
+        } else {
+            taken_ = std::max(taken_, posted);
+            return;
         }
-        ending_ = true;
-        stopping_ = true;
-    }
-    if (generation_requested_.exchange(false, std::memory_order_acq_rel)) {
-        table_->generation_limit(now);
     }
 }
 
-void ScanEngine::request_channel_end(const ChannelEnd& end) noexcept {
+SCADA_RT void ScanEngine::take_shutdown(std::int64_t now) noexcept {
+    // Every output ends: what an end given up narrowed is dropped, before
+    // this cycle evaluates the rows.
+    table_->shutdown(now);
+    table_->clear_ending();
+    ending_ = false;
+    shut_down_ = true;
+    stopping_ = true;
+}
+
+SCADA_RT void ScanEngine::take_end(std::int64_t now) noexcept {
+    if (shut_down_) {
+        return;  // every row ends already
+    }
+    for (std::uint32_t row = 0; row < end_rows_.size(); ++row) {
+        if (end_rows_[row] != 0) {
+            table_->end(row, now);
+        }
+    }
+    ending_ = true;
+    stopping_ = true;
+}
+
+std::uint64_t ScanEngine::request_channel_end(const ChannelEnd& end) noexcept {
     for (std::size_t row = 0; row < end_rows_.size(); ++row) {
         const FailSafePlace& place = places_[row];
         const OutputAt ends_at{.channel = place.channel,
@@ -103,7 +151,10 @@ void ScanEngine::request_channel_end(const ChannelEnd& end) noexcept {
             end.every || std::ranges::find(end.gone, ends_at) != end.gone.end();
         end_rows_[row] = ends ? 1 : 0;
     }
-    end_requested_.store(true, std::memory_order_release);
+    const std::uint64_t number = next_request();
+    end_requested_.store(number, std::memory_order_release);
+    posted_.store(number, std::memory_order_release);
+    return number;
 }
 
 bool ScanEngine::fail_safe_ending(std::uint32_t row) const noexcept {
@@ -111,17 +162,21 @@ bool ScanEngine::fail_safe_ending(std::uint32_t row) const noexcept {
 }
 
 SCADA_RT void ScanEngine::publish_stop() noexcept {
-    if (!stopping_) {
-        return;
-    }
-    bool settled = true;
+    // Every cycle, after its fail-safe work: the requests it took, with
+    // whether the stop they asked for is settled, in one word (D-419).
+    const bool settled = stopping_ && stop_rows_settled();
+    stop_word_.store((taken_ << 1U) | (settled ? 1U : 0U),
+                     std::memory_order_release);
+}
+
+SCADA_RT bool ScanEngine::stop_rows_settled() const noexcept {
     for (const Channel& channel : channels_) {
         if (channel.state == nullptr) {
             // Never opened: not waited for, unless a state was handed over
             // that this cycle did not take over yet.
             const ChannelSlot* const slot = channel.served.slot;
             if (slot != nullptr && slot->state() != nullptr) {
-                settled = false;
+                return false;
             }
             continue;
         }
@@ -130,12 +185,11 @@ SCADA_RT void ScanEngine::publish_stop() noexcept {
             // end of its channel does not wait for.
             if (table_->state(row) == FailSafeState::PENDING &&
                 (!ending_ || table_->ending(row))) {
-                settled = false;
+                return false;
             }
         }
     }
-    stop_cycles_.fetch_add(1, std::memory_order_relaxed);
-    stop_settled_.store(settled, std::memory_order_release);
+    return true;
 }
 
 const CompiledOutput* ScanEngine::output_at(
@@ -265,9 +319,9 @@ SCADA_RT bool ScanEngine::send_safe_writes(Channel& channel,
     channel.safe_results.assign(channel.safe_writes.size(),
                                 HalWriteResult::NOT_WRITTEN);
     const std::int64_t first_sent = clock_->monotonic_ns();
-    const HalStatus status =
+    const HalStatus status = cycle_status(
         hal_->set_safe_state(*channel.served.compiled, scan_state(channel),
-                             channel.safe_writes, channel.safe_results);
+                             channel.safe_writes, channel.safe_results));
     const std::int64_t last_sent = clock_->monotonic_ns();
     apply_safe(channel, status, first_sent, last_sent, last_sent - first_sent);
     // After the rows took their results: the end then finds each as the

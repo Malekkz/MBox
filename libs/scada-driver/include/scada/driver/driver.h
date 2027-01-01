@@ -46,9 +46,16 @@ namespace scada::driver {
 inline constexpr int EXIT_OK = 0;     // stopped on request
 inline constexpr int EXIT_ERROR = 1;  // could not start or lost the database
 inline constexpr int EXIT_USAGE = 2;  // a malformed command line
+// 3 is the test support's EXIT_THREAD_CHECK (drv_test_support.h), never a
+// driver's: it must not be reused here.
 // A worker stopped moving its progress counter (2.6). Distinct, so that the
 // service manager's record of the exit tells a stall from an error.
 inline constexpr int EXIT_STALL = 4;
+// The HAL refused the first configuration for a limit of the process that a
+// restart cannot change (`Hal::admit`; scada-io's descriptors, #107 107-e2b,
+// DI 0.75). Distinct, so that the unit's RestartPreventExitStatus= names it
+// and the service manager does not start the process again and again.
+inline constexpr int EXIT_LIMIT = 5;
 
 // The least stall limit (2.6).
 inline constexpr std::int64_t MIN_STALL_LIMIT_NS = 1'000'000'000;
@@ -344,6 +351,11 @@ struct DriverSettings {
     // from what a reload's own steps do (D-320). A look of the watch, a
     // retry and the look after a reload are not held. Empty: never held.
     std::function<bool()> running_poll_gate;
+    // Called on the main thread each time a configuration has been served:
+    // after a start, a generation change's restart, or a live reload has
+    // applied. Not a test hook: `scada-io` looks at its locked memory there
+    // (#107 107-e2b). Empty: nothing.
+    std::function<void()> served;
     // For tests only, never set by a production command line (D-410): the
     // scan thread of local I/O arms 13.1's slow-call rule as if SCHED_FIFO
     // had been applied, whatever its scheduling. The policy itself is not
@@ -383,9 +395,11 @@ enum class RunEnd : std::uint8_t {
     STOPPED = 1,  // a stop signal; every worker joined, detached
     FAILED,       // could not start, or the generation retires (slice 8)
     STALLED,      // a worker stalled, or did not stop within the budget
+    LIMIT_SHORT,  // the HAL refused the first configuration (`Hal::admit`)
 };
 
-// The exit status of a run that ended so: EXIT_OK, EXIT_ERROR, EXIT_STALL.
+// The exit status of a run that ended so: EXIT_OK, EXIT_ERROR, EXIT_STALL,
+// EXIT_LIMIT.
 [[nodiscard]] int exit_status(RunEnd end) noexcept;
 
 class Driver {

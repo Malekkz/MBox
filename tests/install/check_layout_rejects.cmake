@@ -3,7 +3,8 @@
 # The change is one of:
 # - DELETE: a regular expression; the matching lines of FILE are removed;
 # - APPEND: a line added at the end of FILE; `<semicolon>` in it stands for
-#   `;`, which a CMake list cannot carry;
+#   `;`, which a CMake list cannot carry, and `<newline>` ends a line, for
+#   several lines at once;
 # - REMOVE: FILE itself is removed (any value);
 # - CREATE: FILE, which must not exist, is created holding this line;
 # - CHMOD: FILE's mode is set to this octal mode (`chmod`, POSIX);
@@ -68,6 +69,7 @@ if(DELETE AND removed EQUAL 0)
 endif()
 if(APPEND)
   string(REPLACE "<semicolon>" ";" appended "${APPEND}")
+  string(REPLACE "<newline>" "\n" appended "${appended}")
   string(APPEND edited "${appended}\n")
 endif()
 if(DELETE OR APPEND)
@@ -99,6 +101,7 @@ execute_process(
     "-DIO_MEMLOCK=${IO_MEMLOCK}" "-DNOFILE_FLOOR=${NOFILE_FLOOR}"
     "-DIO_LOG_INTERVAL=${IO_LOG_INTERVAL}" "-DIO_LOG_BURST=${IO_LOG_BURST}"
     "-DSYSCTL=${SYSCTL}" "-DSYSCTLDIR=${SYSCTLDIR}"
+      "-DGPIO_GROUP=${GPIO_GROUP}" "-DIIO_GROUP=${IIO_GROUP}"
     -P "${CMAKE_CURRENT_LIST_DIR}/check_layout.cmake"
   RESULT_VARIABLE result
   OUTPUT_VARIABLE output

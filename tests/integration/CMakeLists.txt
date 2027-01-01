@@ -538,29 +538,46 @@ endif()
 # below); the parts leave them out.
 set(scan_own_tests IoIioDummy.*)
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  list(APPEND scan_own_tests IoGpioSim.* IoGpioBoard.*)
+  # IoGpioSimReplace and IoGpioSimCrash need the tracer, so only a native
+  # build without a sanitizer has them.
+  set(gpio_outputs_tests IoGpioSimOutputs.*)
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    list(APPEND gpio_outputs_tests IoGpioSimReplace.* IoGpioSimCrash.*)
+  endif()
+  list(APPEND scan_own_tests IoGpioSim.* ${gpio_outputs_tests} IoGpioBoard.*)
 endif()
 if(NOT SCADA_SANITIZER)
   list(APPEND scan_own_tests IoMemoryPerf.*)
 endif()
-# Four CTest tests of a few suites each and `.shares`, which checks that
+# Nine CTest tests of a few suites each and `.shares`, which checks that
 # they and the tests below run each test case once (#676, D-413): the
-# executable as one test took 293 to 296 s of its 300 in CI. Each part's
-# limit is D-270's rule (2.4 times its longest CI time, rounded up to
-# 30 s, at least 120 s), from its time in the run of #676 (D-413). A new
-# suite lands in `.others`; the suites compiled only in some builds
+# executable as one test took 293 to 296 s of its 300 in CI. D-270 sets
+# each part's limit by its rule: 2.4 times its longest CI time, rounded up
+# to 30 s, at least 120 s, from its times in the run of #697 (D-413). No
+# limit is set above the rule's value without a reason recorded there. A
+# new suite lands in `.others`; the suites compiled only in some builds
 # (Counted, Traced, Timed) are there too, so that no part is empty.
+# `.scan-counters` and `.io-counters` hold the tests that wait for the
+# system tags' 10 s counters (D-389). `.io-control` and `.io-held` came out
+# of `.io-process`, `.io-outputs` and `.others` when main's new tests took
+# those three past the rule (#697, D-413): a part that comes near its rule
+# again is split again, by suite.
 scada_add_test(scada-driver-scan-integration-test KIND integration
   SOURCES driver_scan_integration_test.cpp
   DEPENDS scada::tagd scada::tag scada::service scada::test-support
-    scada::driver scada::conf scada::confstore
+    scada::driver scada::conf scada::confstore scada::io
   ENVIRONMENT ${scan_env}
   SHARES
-    scan "ScanProcess:ScanCommandsProcess:ScanOutputChange" 210
-    io-process "IoProcess:IoControlLost:IoDisabledProcess" 180
-    io-outputs "IoOutputCommands:IoOutputChange:IoOutputs:IoCommands" 180
+    scan "ScanProcess" 150
+    scan-counters "ScanCounters" 120
+    scan-commands "ScanCommandsProcess:ScanOutputChange" 120
+    io-process "IoProcess:IoDisabledProcess" 120
+    io-control "IoControlLost" 180
+    io-counters "IoCounters" 150
+    io-outputs "IoOutputCommands:IoOutputChange:IoCommands" 150
+    io-held "IoOutputs:IoStopStep:IoOutputHeldChange" 150
   EXCLUDE ${scan_own_tests}
-  TIMEOUT 240)
+  TIMEOUT 210)
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
@@ -572,7 +589,8 @@ add_dependencies(scada-driver-scan-integration-test
 # test runs (D-294), and CTest reports it as not run. Only where the gpio
 # backend is built.
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
-  target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp)
+  target_sources(scada-driver-scan-integration-test PRIVATE gpio_sim.cpp
+    line_order.cpp)
   # The board test's chip lookup and bus walk (107-f3, D-407).
   target_link_libraries(scada-driver-scan-integration-test PRIVATE scada::io)
   target_compile_definitions(scada-driver-scan-integration-test PRIVATE
@@ -598,6 +616,72 @@ if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
     TIMEOUT 120
     RESOURCE_LOCK gpio-sim
     ENVIRONMENT "${gpio_sim_env}"
+    SKIP_RETURN_CODE 77)
+  # scada-io and its stop step driving outputs on gpio-sim (#107 slice
+  # 107-g3d-2, D-411): the suites IoGpioSimOutputs and IoGpioSimCrash. Needs,
+  # labels and lock as above. scada-trace-lines runs the product's programs
+  # under a tracer that reads each line's level as they give it up; native
+  # builds without a sanitizer only, as every tracer's.
+  set(gpio_outputs_env "${gpio_sim_env}")
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(scada-trace-lines gpio_line_trace_main.cpp)
+    target_link_libraries(scada-trace-lines PRIVATE scada::test-support)
+    scada_target_defaults(scada-trace-lines)
+    add_dependencies(scada-driver-scan-integration-test scada-trace-lines)
+    list(APPEND gpio_outputs_env
+      "SCADA_IO_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_command}"
+      "SCADA_IO_SAFE_LINES_COMMAND=$<TARGET_FILE:scada-trace-lines>|${io_safe_command}"
+      "SCADA_IO_TRACED_COMMAND=$<TARGET_FILE:scada-trace-threads>|io.scan|${io_command}")
+  endif()
+  # The checker of the tracer's records, on records written by hand: every
+  # build, the sanitizers' too.
+  scada_add_test(scada-line-order-unit-test KIND unit
+    SOURCES line_order_test.cpp line_order.cpp)
+  if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
+    scada_add_test(scada-trace-lines-test KIND integration
+      SOURCES trace_lines_test.cpp
+      DEPENDS scada::test-support
+      ENVIRONMENT
+        "SCADA_TRACE_LINES_DIR=/nonexistent"
+        "SCADA_TRACE_LINES=$<TARGET_FILE:scada-trace-lines>"
+        "SCADA_THREAD_TRACE_PROBE=$<TARGET_FILE:scada-thread-trace-probe>")
+    add_dependencies(scada-trace-lines-test scada-trace-lines
+      scada-thread-trace-probe)
+    # The negative control of the order assertions (the committee's review of
+    # PR 692): a program that takes and gives up a line in a wrong order, under
+    # the product tests' tracer and checker. Test targets, never installed.
+    # Needs, labels, lock and limit as the other gpio-sim tests.
+    add_executable(scada-gpio-line-order gpio_line_order_main.cpp)
+    target_link_libraries(scada-gpio-line-order PRIVATE scada::test-support)
+    scada_target_defaults(scada-gpio-line-order)
+    set(line_order_env
+      "SCADA_TRACE_LINES=$<TARGET_FILE:scada-trace-lines>"
+      "SCADA_GPIO_LINE_ORDER=$<TARGET_FILE:scada-gpio-line-order>")
+    if("$ENV{SCADA_REQUIRE_GPIO_SIM}" STREQUAL "1")
+      list(APPEND line_order_env "SCADA_REQUIRE_GPIO_SIM=1")
+    endif()
+    scada_add_test(scada-io-gpio-sim-order-root-test KIND integration
+      SOURCES gpio_sim_order_test.cpp gpio_sim.cpp line_order.cpp
+      DEPENDS scada::test-support
+      ENVIRONMENT ${line_order_env}
+      TIMEOUT 120)
+    set_tests_properties(scada-io-gpio-sim-order-root-test PROPERTIES
+      LABELS "root;board"
+      RESOURCE_LOCK gpio-sim
+      SKIP_RETURN_CODE 77)
+    add_dependencies(scada-io-gpio-sim-order-root-test scada-trace-lines
+      scada-gpio-line-order)
+  endif()
+  list(JOIN gpio_outputs_tests ":" gpio_outputs_filter)
+  add_test(NAME scada-io-gpio-sim-outputs-root-test
+    COMMAND scada-driver-scan-integration-test
+      "--gtest_filter=${gpio_outputs_filter}")
+  # Its first run in the pipeline took 23.9 s: D-270's floor of 120 s.
+  set_tests_properties(scada-io-gpio-sim-outputs-root-test PROPERTIES
+    LABELS "root;board"
+    TIMEOUT 120
+    RESOURCE_LOCK gpio-sim
+    ENVIRONMENT "${gpio_outputs_env}"
     SKIP_RETURN_CODE 77)
   # scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
   # D-407): the suite IoGpioBoard, a test of its own, labelled `root` and
@@ -695,6 +779,49 @@ endif()
 # write them (compile_fixture.h).
 target_include_directories(scada-driver-scan-integration-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+# scada-io in its installed unit under systemd (#107 107-e2c, D-417): the
+# staged tree's unit and drop-ins under a name of the run's own in
+# /run/systemd/system/, run as nobody. Label `root` and the lock the nobody
+# root tests share; it stages the install tree itself, in a directory of
+# its own, so that root leaves nothing in the install tests' tree. Where
+# systemd is not the service manager its program ends with 77 before any
+# test (D-348's rule); where the configure step's environment has
+# SCADA_REQUIRE_SYSTEMD=1 (the pipeline's hosted runners) it fails there
+# instead, read into the test's own environment since `sudo ctest` drops
+# the caller's. The drop-in's own text is checked without root or systemd
+# by a test of its own.
+scada_add_test(scada-io-unit-root-test KIND integration
+  SOURCES io_unit_root_integration_test.cpp
+  DEPENDS scada::tagd scada::tag scada::service scada::test-support
+    scada::driver scada::conf scada::confstore scada::io
+  ENVIRONMENT
+    "SCADA_TAGD_COMMAND=${tagd_command}"
+    "SCADA_TAGD_AS_USER_COMMAND=${as_user_command}|65534|65534|${tagd_command}"
+    "SCADA_IO_COMMAND=${io_command}"
+    "SCADA_IO_SAFE_COMMAND=${io_safe_command}"
+    "SCADA_IO_SIM_COMMAND=${io_sim_command}"
+    "SCADA_CMAKE_COMMAND=${CMAKE_COMMAND}"
+    "SCADA_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  # `.systemd` is the root test; `.others` holds the drop-in's text test,
+  # which needs neither root nor systemd. `.systemd`'s limit by D-270's rule,
+  # max(120, 2.4 x the longest CI time), rounded up to 30 s: 9.04 s
+  # (ARM64) and 8.97 s (x86-64) in PR 695's CI give 21.7 s, so 120 s.
+  SHARES
+    systemd "IoUnit" 120
+  TIMEOUT 60)
+target_include_directories(scada-io-unit-root-test PRIVATE
+  ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
+set_tests_properties(scada-io-unit-root-test.systemd PROPERTIES
+  LABELS root
+  RESOURCE_LOCK scada-check-user
+  SKIP_RETURN_CODE 77)
+if("$ENV{SCADA_REQUIRE_SYSTEMD}" STREQUAL "1")
+  set_property(TEST scada-io-unit-root-test.systemd APPEND PROPERTY
+    ENVIRONMENT "SCADA_REQUIRE_SYSTEMD=1")
+endif()
+add_dependencies(scada-io-unit-root-test
+  scada-tagd scada-io scada-io-sim scada-io-safe scada-test-as-user)
+
 # scada-io starts no child that could hold its lines after its death
 # (D-354). A sanitizer's runtime refers to such functions itself.
 if(NOT SCADA_SANITIZER)

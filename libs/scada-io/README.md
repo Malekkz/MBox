@@ -28,10 +28,11 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   - CF-670 is withdrawn (D-412): an analog input's `filter` and `clamp`
     are compiled to the framework's analog rule, which clamps the scaled
     value and then filters it (DI 5.1 step 4).
-  - CF-671, in the check mode only: an output on a `gpio` or `iio`
-    channel, or on a simulator channel with `scan: helper`, which no build
-    serves yet (D-355); `scada-io`'s start runs such a channel as not run
-    (D-305).
+  - CF-671, in the check mode only: an output on an `iio` channel, on a
+    channel with `scan: helper`, or on a `gpio` channel where the build has
+    no `gpio` backend (D-355, D-411). `scada-io`'s start runs such a channel
+    as not run, by the same rule.
+  - CW-673: an output of a `gpio` channel with an explicit `every_cycle`.
   - CF-672: `invert: true` on any point of a scada-io channel, input or
     output, or on one of its `bits` (#664); a line's inversion is `active_low`, which the simulator
     applies as gpio does (CS B.3).
@@ -74,9 +75,9 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
   - It is built where `<linux/gpio.h>` has version 2 (Linux 5.10 or later;
     CMake option `SCADA_IO_GPIO`, on by default). Without it a `gpio` channel
     is not run, and its `driver-channel-not-run` record says why.
-  - A `gpio` channel with an output is not run in this build, and the check
-    mode refuses it (CF-671), until 107-g3's last slice. The backend itself
-    opens and writes outputs, for the tests:
+  - Outputs (D-411), on the scan thread only. With `scan: helper` the check
+    mode refuses them (CF-671) and a start does not run the channel. Lines are
+    driven push-pull.
     - Each output line has a request of its own. An output with a level at
       the open (its safe state, or the level kept over a generation change)
       is requested at it; a `hold` one is requested as it is, its level read,
@@ -132,7 +133,8 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
       other chip on a helper thread (`io-channel-placement` WHY
       `auto_platform` or `auto_off_platform`);
     - `scan: helper` always runs on a helper, `scan: every_cycle` always
-      on the scan thread (CW-660 warns of it);
+      on the scan thread (CW-660 warns of it, CW-673 for each output, and
+      `io-outputs-bus-may-stall` at the open of a chip off the platform);
     - the call bound is 10 ms on a memory-mapped chip, and the cap, 5 s, on
       any other, whatever the thread (D-407): user space cannot read an
       expander's bus timeout or its transfers per call. A helper whose call
@@ -152,6 +154,18 @@ What it does (slices 107-b1, 107-b2, 107-g and 107-h1):
     or released: a helper serves no output (DI 13.1, D-411). The record is
     `io-outputs-not-served` at ERROR, with CHANNEL, OUTPUT and REASON, once
     per reason.
+  - **Refused for good** (DI 13.5, `REFUSED`; #675, D-416). An open that no
+    retry can change answers REFUSED: such an output, a channel that is not
+    the backend's, a chip label of 32 bytes or more, a kernel with no GPIO,
+    one whose chips all lack the character device, and one without the
+    version 2 interface (ENOTTY, or EINVAL from the line-info probe). The
+    record is at ERROR with REMEDY: fix the configuration or the unit, then
+    commit or restart `scada-io`. `scada-io` tries again only at the
+    channel's maximum back-off; the stop step does not try again and fails.
+    These stay FAILED, tried again at the back-off: a line in use (EBUSY),
+    EPERM or EACCES, a line request's EINVAL, some chips without the
+    character device yet (one being registered), and a chip's bus that
+    could not be read.
   - **Debounce in the kernel, else in the decode** (DI 13.1; #524, D-350).
     A request whose debounce the kernel refuses (EINVAL, or ENXIO where the
     line gives the kernel no interrupt) is made again with a debounce of 0
@@ -279,6 +293,12 @@ against the contract and the sources (#107).
   lines debounced in the decode, nor do 10,000 cycles of writes.
 - `scada-io-gpio-sim-hal-root-test` (`tests/integration/`, labels `root` and
   `board`): the backend's outputs on `gpio-sim`, with no process.
+- `scada-io-gpio-sim-order-root-test` (`tests/integration/`, labels `root` and
+  `board`): the negative control of the order checks of the next test.
+- `scada-io-gpio-sim-outputs-root-test` (`tests/integration/`, labels `root`
+  and `board`): the processes `scada-io` and `scada-io-safe` driving outputs
+  on `gpio-sim`, some under `scada-trace-lines`, which reads each line's level
+  as the process gives it up (D-411).
 - `scada-io-gpio-sim-root-test` (`tests/integration/`, labels `root` and
   `board`): `scada-io` against a chip of the kernel's GPIO simulator,
   `gpio-sim`, made through configfs; it needs the module loaded and is

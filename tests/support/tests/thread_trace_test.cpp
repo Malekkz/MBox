@@ -10,6 +10,7 @@
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
+#include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGKILL is POSIX's, declared here
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -20,8 +21,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -30,6 +33,8 @@ constexpr std::chrono::seconds LIMIT{60};
 constexpr std::size_t SEEKS = 200;
 constexpr int FIRST_TRACED_FD = -5001;
 constexpr int SECOND_TRACED_FD = -5002;
+constexpr int OTHER_FD = -5003;
+constexpr int MAIN_FD = -5004;
 
 std::vector<std::string> probe(const std::vector<std::string>& arguments) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
@@ -90,10 +95,81 @@ TEST(ThreadTrace, AProgramEndedByASignalHasNoExitCode) {
     EXPECT_FALSE(result.exit_code.has_value());
 }
 
+// What `trace_every_call` showed of the probe: its seeks by descriptor, at
+// their entries and, refused with EBADF, at their returns; and its end.
+struct Visited {
+    // NOLINTBEGIN(misc-non-private-member-variables-in-classes): read by the test
+    std::map<int, std::size_t> entered;
+    std::map<int, std::size_t> refused;
+    std::size_t endings = 0;
+    bool files_open_at_the_end = false;
+    // NOLINTEND(misc-non-private-member-variables-in-classes)
+
+    // `seeks` but those that a thread makes about its name.
+    static std::map<int, std::size_t> of_the_threads(
+        std::map<int, std::size_t> seeks) {
+        std::erase_if(seeks, [](const auto& each) {
+            return each.first > FIRST_TRACED_FD || each.first < MAIN_FD;
+        });
+        return seeks;
+    }
+
+    void visit(const scada::test::CallStop& stop) {
+        using Kind = scada::test::CallStop::Kind;
+        if (stop.kind == Kind::ENDING) {
+            ++endings;
+            files_open_at_the_end = std::filesystem::exists(
+                "/proc/" + std::to_string(stop.process) + "/fd/1");
+            return;
+        }
+        if (stop.number != SYS_lseek) {
+            return;
+        }
+        const int descriptor = static_cast<int>(
+            static_cast<std::uint32_t>(stop.arguments.front()));
+        if (stop.kind == Kind::ENTRY) {
+            ++entered[descriptor];
+        } else if (stop.result == -EBADF) {
+            ++refused[descriptor];
+        }
+    }
+};
+
+// `trace_every_call`: every thread's calls, each at its entry and at its
+// return with the kernel's answer, and one stop as the process ends, when it
+// still has its files.
+TEST(ThreadTrace, EveryCallIsVisitedAtItsEntryAndItsReturn) {
+    Visited seen;
+    const scada::test::FollowedResult result = scada::test::trace_every_call(
+        probe({}), LIMIT, {},
+        [&seen](const scada::test::CallStop& stop) { seen.visit(stop); });
+    ASSERT_TRUE(result.traced);
+    EXPECT_EQ(std::pair(result.exit_code.value_or(-1), result.signal),
+              std::pair(7, 0));
+    EXPECT_EQ(seen.endings, 1U);
+    EXPECT_TRUE(seen.files_open_at_the_end);
+    const std::map<int, std::size_t> every{{FIRST_TRACED_FD, SEEKS},
+                                           {SECOND_TRACED_FD, SEEKS},
+                                           {OTHER_FD, SEEKS},
+                                           {MAIN_FD, SEEKS}};
+    EXPECT_EQ(Visited::of_the_threads(seen.entered), every);
+    EXPECT_EQ(Visited::of_the_threads(seen.refused), every);
+}
+
 TEST(ThreadTrace, AProgramThatDoesNotStartIsNotTraced) {
     const std::vector<std::string> command{"/nonexistent/program"};
     EXPECT_FALSE(
         scada::test::trace_named_threads(command, "traced", LIMIT).traced);
+}
+
+// The signal is told, beside the missing exit code. Whether the ENDING stop
+// comes is the kernel's: a killed program need not make it.
+TEST(ThreadTrace, TheSignalThatEndedAProgramIsTold) {
+    const scada::test::FollowedResult result = scada::test::trace_every_call(
+        probe({"--killed"}), LIMIT, {}, [](const scada::test::CallStop&) {});
+    EXPECT_TRUE(result.traced);
+    EXPECT_FALSE(result.exit_code.has_value());
+    EXPECT_EQ(result.signal, SIGKILL);
 }
 
 // One instruction of a classic BPF program (linux/filter.h), built without

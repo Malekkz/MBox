@@ -19,7 +19,9 @@ set(io_unit_values
   "-DIO_LOG_INTERVAL=${SCADA_IO_LOG_RATE_LIMIT_INTERVAL}"
   "-DIO_LOG_BURST=${SCADA_IO_LOG_RATE_LIMIT_BURST}"
   "-DSYSCTL=${SCADA_INSTALL_SYSCTL}"
-  "-DSYSCTLDIR=${SCADA_INSTALL_SYSCTLDIR}")
+  "-DSYSCTLDIR=${SCADA_INSTALL_SYSCTLDIR}"
+  "-DGPIO_GROUP=${SCADA_GPIO_GROUP}"
+  "-DIIO_GROUP=${SCADA_IIO_GROUP}")
 add_test(NAME install-layout
   COMMAND "${CMAKE_COMMAND}"
     -DSTAGE=${stage}
@@ -93,8 +95,10 @@ set(rejected_cases
   "io-unit-missing|${unitdir}/scada-io.service|REMOVE|1"
   "io-no-nofile|${unitdir}/scada-io.service|DELETE|^LimitNOFILE="
   "io-nofile-below-floor|${unitdir}/scada-io.service|DELETE|^LimitNOFILE=|APPEND|LimitNOFILE=1024"
+  "io-nofile-above-the-program|${unitdir}/scada-io.service|DELETE|^LimitNOFILE=|APPEND|LimitNOFILE=70000"
   "io-no-memlock|${unitdir}/scada-io.service|DELETE|^LimitMEMLOCK="
   "io-no-rtprio|${unitdir}/scada-io.service|DELETE|^LimitRTPRIO="
+  "io-restarted-after-limit|${unitdir}/scada-io.service.d/stop.conf|DELETE|^RestartPreventExitStatus="
   "io-no-execstoppost|${unitdir}/scada-io.service.d/stop.conf|DELETE|^ExecStopPost="
   "io-stop-timeout-short|${unitdir}/scada-io.service.d/stop.conf|DELETE|^TimeoutStopSec=|APPEND|TimeoutStopSec=15s"
   "io-killmode-control-group|${unitdir}/scada-io.service.d/stop.conf|DELETE|^KillMode=|APPEND|KillMode=control-group"
@@ -106,6 +110,18 @@ set(rejected_cases
   "io-scheduler-in-unit|${unitdir}/scada-io.service|APPEND|CPUSchedulingPolicy=fifo"
   "io-scheduler-in-dropin|${unitdir}/scada-io.service.d/stop.conf|APPEND|CPUSchedulingPriority=50"
   "io-sysctl-missing|usr/share/scada/sysctl.d/50-scada-io.conf|REMOVE|1"
+  # A unit that restricts devices must allow scada-io's back (Q4 of 107-e2;
+  # the systems reviewer's conditions on PR 693, D-415).
+  "io-private-devices|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes"
+  "io-private-devices-with-allow|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes<newline>DeviceAllow=char-gpiochip rw<newline>DeviceAllow=char-iio rw"
+  "io-protect-kernel-tunables|${unitdir}/scada-io.service|APPEND|ProtectKernelTunables=yes"
+  "io-private-devices-capital|${unitdir}/scada-io.service|APPEND|PrivateDevices=Yes"
+  "io-device-allow-emptied|${unitdir}/scada-io.service|APPEND|DeviceAllow=char-gpiochip rw<newline>DeviceAllow=char-iio rw<newline>DeviceAllow=<newline>DeviceAllow=char-ttyS rw"
+  "io-device-policy-closed-last|${unitdir}/scada-io.service|APPEND|DevicePolicy=auto<newline>DevicePolicy=closed"
+  "io-device-allow-serial-only|${unitdir}/scada-io.service.d/environment.conf|APPEND|DeviceAllow=char-ttyS rw"
+  "io-device-allow-without-iio|${unitdir}/scada-io.service|APPEND|DeviceAllow=char-gpiochip rw"
+  "io-device-policy-closed|${unitdir}/scada-io.service|APPEND|DevicePolicy=closed"
+  "io-group-without-option|${unitdir}/scada-io.service.d/gpio-group.conf|CREATE|[Service]<newline>SupplementaryGroups=gpio"
   # No installed unit or drop-in names the simulator state (D-309).
   "sim-state-in-unit|${unitdir}/scada-tagd.service|APPEND|Environment=SCADA_IO_SIM_STATE=/tmp/state"
   "sim-state-in-dropin|${unitdir}/scada-tagd.service.d/sim.conf|CREATE|[Service]<newline>Environment=SCADA_IO_SIM_STATE=/tmp/state"
@@ -211,6 +227,33 @@ add_test(NAME install-sysctl-switch
     ${io_unit_values}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/sysctl_switch_test.cmake")
 set_tests_properties(install-sysctl-switch PROPERTIES
+  FIXTURES_REQUIRED staged-tree
+  LABELS integration
+  TIMEOUT 300
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT}")
+
+# scada-io's device groups (107-e2b's Q4), in script mode on a copy of the
+# staged tree, as the serial group's: the drop-ins rendered for test groups
+# pass the layout check with the groups given and fail it without, and each
+# wrong form is rejected. CI builds no tree with the options set.
+add_test(NAME install-io-groups
+  COMMAND "${CMAKE_COMMAND}"
+    -DSTAGE=${stage}
+    -DCOPY=${CMAKE_CURRENT_BINARY_DIR}/io-groups
+    -DMODULE=${PROJECT_SOURCE_DIR}/cmake/ScadaSerialGroup.cmake
+    -DTEMPLATE_DIR=${PROJECT_SOURCE_DIR}/deploy/systemd/scada-io.service.d
+    -DBINDIR=${SCADA_INSTALL_BINDIR}
+    -DUNITDIR=${SCADA_INSTALL_SYSTEMD_UNITDIR}
+    -DSYSUSERSDIR=${SCADA_INSTALL_SYSUSERSDIR}
+    -DTMPFILESDIR=${SCADA_INSTALL_TMPFILESDIR}
+    -DLIBEXECDIR=${SCADA_INSTALL_LIBEXECDIR}
+    -DPRESETDIR=${SCADA_INSTALL_SYSTEMD_PRESETDIR}
+    "-DSERIAL_GROUP=${SCADA_SERIAL_GROUP}"
+    "-DUNITS=${units}"
+    "-DONESHOT_UNITS=${oneshot_units}"
+    ${io_unit_values}
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/io_groups_test.cmake")
+set_tests_properties(install-io-groups PROPERTIES
   FIXTURES_REQUIRED staged-tree
   LABELS integration
   TIMEOUT 300

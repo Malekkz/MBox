@@ -61,6 +61,10 @@ struct StopStepReport {
     // Not opened: still FAILED at the bound (their lines are as the stop
     // left them).
     std::size_t not_opened = 0;
+    // Of `not_opened`: REFUSED, the configuration asks of this unit what its
+    // backend cannot serve (13.5; #675). Tried once, never again, and a
+    // failure.
+    std::size_t refused = 0;
     std::size_t written = 0;  // writes answered OK
     // REFUSED, NOT_WRITTEN or UNKNOWN at the last try, or its channel was
     // not opened or not begun.

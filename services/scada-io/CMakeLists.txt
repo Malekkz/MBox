@@ -27,3 +27,22 @@ foreach(dropin IN ITEMS runtime environment)
     "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-io.service.d/${dropin}.conf"
     DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-io.service.d")
 endforeach()
+
+# The groups that own the target's GPIO and IIO devices (Q4 of 107-e2), each
+# given to scada-io as a supplementary group by its own drop-in, only when
+# the build names one (cmake/ScadaSerialGroup.cmake).
+include(ScadaSerialGroup)
+set(SCADA_GPIO_GROUP "" CACHE STRING
+  "Group that owns the target's GPIO character devices, given to scada-io (empty: none)")
+set(SCADA_IIO_GROUP "" CACHE STRING
+  "Group that owns the target's IIO devices, given to scada-io (empty: none)")
+foreach(kind IN ITEMS GPIO IIO)
+  string(TOLOWER "${kind}" lower)
+  if(NOT SCADA_${kind}_GROUP STREQUAL "")
+    scada_device_group_dropin(SCADA_${kind}_GROUP "${SCADA_${kind}_GROUP}"
+      "${PROJECT_SOURCE_DIR}/deploy/systemd/scada-io.service.d/${lower}-group.conf.in"
+      "${CMAKE_CURRENT_BINARY_DIR}/scada-io.service.d/${lower}-group.conf")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scada-io.service.d/${lower}-group.conf"
+      DESTINATION "${SCADA_INSTALL_SYSTEMD_UNITDIR}/scada-io.service.d")
+  endif()
+endforeach()

@@ -224,6 +224,13 @@ public:
     [[nodiscard]] bool ending(std::uint32_t row) const noexcept {
         return rows_[row].ending;
     }
+    // No row ends on its own any more: an end given up for the stop, which
+    // ends every row (#702, D-419). Each row keeps its condition and state.
+    SCADA_RT void clear_ending() noexcept {
+        for (Row& row : rows_) {
+            row.ending = false;
+        }
+    }
 
     // The writer's own measure of the generation limit passed after the
     // RETIRING it saw (8.13.2 "Generation change"; CS 13.5, G6): every row

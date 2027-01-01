@@ -56,7 +56,15 @@ enum class OpenStatus : std::uint8_t {
     // to a helper at its next poll. The state stays in the slot, and the
     // channel stays open: only who calls the HAL changes.
     MOVING = 5,
+    // open_channel answered REFUSED (#675): the configuration asks of this
+    // unit what its backend cannot serve. Its tags read as for FAILED; it is
+    // retried at the maximum back-off, as ABSENT, and logged once.
+    REFUSED = 6,
 };
+static_assert(static_cast<int>(OpenStatus::MOVING) ==
+              static_cast<int>(OpenStatus::GONE) + 1);
+static_assert(static_cast<int>(OpenStatus::REFUSED) ==
+              static_cast<int>(OpenStatus::MOVING) + 1);
 
 // How the scan takes over a state handed to it (13.5; D-404).
 enum class TakeOver : std::uint8_t {
@@ -388,6 +396,8 @@ private:
         bool reopen_due = false;
         // Moved by 13.1's slow-call rule (D-410): placed on a helper.
         bool moved = false;
+        // `io-outputs-bus-may-stall` logged: once, not at each reopen.
+        bool bus_warned = false;
     };
     // The placement of a state just opened (13.1, 13.5; D-359): true if it
     // was handed over, to the scan thread or the channel's helper; false
@@ -398,6 +408,10 @@ private:
     // The record of a placement, or of an open failed by one.
     void log_placement(std::size_t index, const HalPlacement& placed,
                        std::string_view failure) noexcept;
+    // A channel with outputs, placed on the scan thread: the WARNING of 11.3
+    // where its chip is not known to be on the platform bus (D-411).
+    void warn_bus_may_stall(std::size_t index,
+                            const HalPlacement& placed) noexcept;
     // `placed`'s WHY: `moved` for a moved channel (D-410), else its reason.
     [[nodiscard]] std::string_view why(
         std::size_t index, const HalPlacement& placed) const noexcept;

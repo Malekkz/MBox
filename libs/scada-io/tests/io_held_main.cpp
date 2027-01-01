@@ -13,8 +13,12 @@
 // - SCADA_IO_HOLD_TAKES=PATH: once the file PATH exists, the command thread
 //   stands for HOLD_TAKE before it takes requests, once, and prints when it
 //   begins and, with the monotonic time, when it goes on.
+// - SCADA_IO_HOLD_REBUILT=PATH: while the file PATH exists, a local reload in
+//   place is held with its rebuilt scan running, before its command thread
+//   is released (#107 107-e2b: the descriptors at that point).
 
 #include "scada/common/clock.h"
+#include "scada/driver/driver.h"
 #include "scada/io/process.h"
 
 #include <linux/capability.h>
@@ -219,6 +223,12 @@ int main(int argc, char** argv) {
     const auto takes =
         std::make_shared<TakeHold>(from_environment("SCADA_IO_HOLD_TAKES"));
     hooks.take_gate = [takes] { return takes->before_take(); };
+    const std::string rebuilt = from_environment("SCADA_IO_HOLD_REBUILT");
+    hooks.local_reload_hold =
+        [rebuilt](scada::driver::DriverSettings::LocalHold place) {
+            return place == scada::driver::DriverSettings::LocalHold::REBUILT &&
+                   there(rebuilt);
+        };
     return scada::io::run_process(
         std::span<const char* const>(argv, static_cast<std::size_t>(argc)),
         hooks);

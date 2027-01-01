@@ -939,7 +939,7 @@ public:
     void operator()() noexcept {
         pattern_();
         if (stop_ != nullptr && ++cycles_ == stop_at_) {
-            stop_->request_fail_safe_shutdown();
+            (void)stop_->request_fail_safe_shutdown();
         }
         detail::Outcome outcome{};
         while (link_->take_outcome(outcome)) {
@@ -1056,7 +1056,9 @@ TEST_F(FullOrderQueue, TheStopWithAFullQueueAllocatesNothing) {
     const std::uint64_t counted =
         allocations_on_a_thread([&worker] { worker.run(); });
     EXPECT_EQ(counted, 0U);
-    EXPECT_GT(engine->stop_cycles(), 900U);
+    // The stop was taken, and about 1,000 cycles ran after it.
+    EXPECT_EQ(engine->stop_progress().taken, 1U);
+    EXPECT_EQ(worker.progress(), CYCLES);
     // No order written after the stop's cycle.
     EXPECT_LE(engine->counts(0).orders_written, 9'001U);
 }

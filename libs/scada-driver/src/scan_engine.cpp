@@ -1117,8 +1117,8 @@ SCADA_RT bool ScanEngine::scan_channel(Channel& channel) noexcept {
     SampleSink sink(
         std::span<DeliveredSample>(samples_).first(channel.points.size()));
     const std::int64_t before = clock_->monotonic_ns();
-    const HalStatus status =
-        hal_->read_inputs(*channel.served.compiled, scan_state(channel), sink);
+    const HalStatus status = cycle_status(
+        hal_->read_inputs(*channel.served.compiled, scan_state(channel), sink));
     const SampleTimes times{.receive_time_ns = clock_->realtime_ns(),
                             .receive_mono_ns = clock_->monotonic_ns()};
     return apply_read(channel, status, sink.samples(), sink.dropped(), times,

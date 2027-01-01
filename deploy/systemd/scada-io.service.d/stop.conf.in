@@ -16,7 +16,12 @@
 # --runtime-dir is scada-io's own default, the directory RuntimeDirectory=
 # below names: scada-io's command line comes from the common template, so
 # both name it literally, and the layout check holds them to it.
+# RestartPreventExitStatus=5: scada-io ends with EXIT_LIMIT when its first
+# configuration needs more file descriptors than the unit allows
+# (io-files-short; #107 107-e2b): a restart cannot change that, so systemd
+# does not restart it. The stop step still runs once.
 [Service]
+RestartPreventExitStatus=5
 TimeoutStopSec=20s
 KillMode=mixed
 ExecStopPost=@SCADA_IO_SAFE_EXECUTABLE@ --store /var/lib/scada/conf --runtime-dir /run/scada-io

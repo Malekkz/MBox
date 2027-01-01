@@ -36,14 +36,18 @@ constexpr std::string_view USAGE =
     "/run/scada-io); no line is opened while it cannot be written.\n"
     "Each option is given at most once. Exit status: 0\n"
     "stopped on request, 1 could not start or lost the database, 2 a\n"
-    "malformed command line, 4 a stalled scan.\n"
+    "malformed command line, 4 a stalled scan, 5 a first configuration\n"
+    "that needs more file descriptors than the process may hold. The unit\n"
+    "this build installs allows " SCADA_IO_UNIT_FILES_LIMIT_TEXT
+    " file descriptors (LimitNOFILE).\n"
     "\n"
     "--check is the check mode of configuration validation (configuration\n"
     "schemas 13.1): it reads process io's expanded file on descriptor 3,\n"
     "compiles it as the start does, writes its diagnostics to standard\n"
     "output and exits 0 (accepted), 1 (refused) or 2 (it could not run).\n"
     "It opens no device and attaches to nothing; it takes no other\n"
-    "argument.\n";
+    "argument. A tree that needs more file descriptors than the unit this\n"
+    "build installs allows gets CW-1015.\n";
 
 constexpr std::string_view SAFE_USAGE =
     "usage: scada-io-safe --store DIR [--base-dir DIR] [--retain-dir DIR]\n"

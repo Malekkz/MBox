@@ -3300,4 +3300,250 @@ TEST_F(Keeper, AWriteInFlightAndTheNextAreEachMeasuredOnTheirOwnResult) {
     EXPECT_EQ(value_in(file_of("io"), "plant.mode"), VALUE_7);
 }
 
+// Storage whose files holding `file` fail with EIO while it is on, as a full
+// or broken disk would; switched off, they are written again (D-402).
+class SwitchedStorage final : public RetainFileOps {
+public:
+    explicit SwitchedStorage(std::string file) : file_(std::move(file)) {}
+
+    int create(int dir_fd, const std::string& name,
+               std::unique_ptr<RetainWriteFile>& out) override {
+        if (on_.load() && name.find(file_) != std::string::npos) {
+            return EIO;
+        }
+        return system_retain_file_ops().create(dir_fd, name, out);
+    }
+    int rename(int dir_fd, const std::string& from,
+               const std::string& target) noexcept override {
+        return system_retain_file_ops().rename(dir_fd, from, target);
+    }
+    int sync_directory(int dir_fd) noexcept override {
+        return system_retain_file_ops().sync_directory(dir_fd);
+    }
+    int unlink(int dir_fd, const std::string& name) noexcept override {
+        return system_retain_file_ops().unlink(dir_fd, name);
+    }
+
+    void fail(bool enabled) { on_.store(enabled); }
+    // The writer takes the result of the next write of the file as lost
+    // (D-402).
+    void lose_next() { lose_.store(true); }
+
+    bool result_lost(const std::string& owner) noexcept override {
+        return file_.starts_with(owner + ".") && lose_.exchange(false);
+    }
+
+private:
+    const std::string file_;
+    std::atomic<bool> on_{false};
+    std::atomic<bool> lose_{false};
+};
+
+// sys.proc.tagd.retain.<process>.failing and .write_failures (tag database
+// 12, configuration schemas 12.5; D-402): owned by `tagd`, per process, from
+// the writes of the retained files of the process's owners.
+class RetainHealth : public Keeper {
+protected:
+    // `io` and `web` each own a retained tag; `tagd` owns the four tags.
+    [[nodiscard]] static TagSet health_set() {
+        TagSet set = level_moved_to_web(retained_set());
+        set.owners.push_back(
+            {.name = "tagd",
+             .process = "tagd",
+             .change_ring_capacity = MIN_CHANGE_RING_CAPACITY});
+        for (const std::string_view process : {"io", "web"}) {
+            const std::string base =
+                "sys.proc.tagd.retain." + std::string(process);
+            set.tags.push_back({.name = base + ".failing",
+                                .owner = "tagd",
+                                .type = TagType::BOOL});
+            set.tags.push_back({.name = base + ".write_failures",
+                                .owner = "tagd",
+                                .type = TagType::UINT64});
+        }
+        return set;
+    }
+
+    void TearDown() override {
+        drop_host();
+        Keeper::TearDown();
+    }
+
+    // A round, then a check, which writes the tags from what the round's
+    // writes found.
+    void look() {
+        static_cast<void>(round(scada::monotonic_ns()));
+        static_cast<void>(host().check(scada::monotonic_ns()));
+    }
+
+    // Looks until the tags of `process` read so, within a bound: a file that
+    // failed is written again once RETAIN_RETRY_INTERVAL_NS has passed.
+    ::testing::AssertionResult comes_to(std::string_view process, bool failing,
+                                        std::uint64_t failures) {
+        const auto end = std::chrono::steady_clock::now() + RETRY_BOUND;
+        ::testing::AssertionResult now = reads(process, failing, failures);
+        while (!now && std::chrono::steady_clock::now() < end) {
+            look();
+            now = reads(process, failing, failures);
+        }
+        return now;
+    }
+    static constexpr std::chrono::seconds RETRY_BOUND{5};
+
+    // `name` as a process reads it, with scada-tagd's heartbeat fresh.
+    [[nodiscard]] scada_value read_value(std::string_view name) {
+        host().heartbeat(scada::monotonic_ns());
+        const Attached reader = observer();
+        scada_value value{};
+        std::uint32_t handle = SCADA_INVALID_HANDLE;
+        if (reader == nullptr || reader->resolve(name, handle) != SCADA_OK) {
+            ADD_FAILURE() << "cannot read " << name;
+            return value;
+        }
+        EXPECT_EQ(reader->read(handle, value), SCADA_OK);
+        return value;
+    }
+
+    // The two tags of `process` read GOOD, `failing` and `failures`.
+    ::testing::AssertionResult reads(std::string_view process, bool failing,
+                                     std::uint64_t failures) {
+        const std::string base = "sys.proc.tagd.retain." + std::string(process);
+        const scada_value flag = read_value(base + ".failing");
+        const scada_value count = read_value(base + ".write_failures");
+        if (flag.quality != SCADA_QUALITY_GOOD ||
+            count.quality != SCADA_QUALITY_GOOD ||
+            flag.value != (failing ? 1U : 0U) || count.value != failures) {
+            return ::testing::AssertionFailure()
+                   << process << ": failing " << flag.value << " quality "
+                   << int{flag.quality} << ", write_failures " << count.value
+                   << " quality " << int{count.quality};
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    [[nodiscard]] SwitchedStorage& storage() { return storage_; }
+
+private:
+    SwitchedStorage storage_{"io.bin"};
+};
+
+// At the first check, before anything was written, every process's tags
+// read GOOD: not failing, no failure.
+TEST_F(RetainHealth, TheTagsReadGoodAtTheFirstCheck) {
+    start_host(health_set(), &storage());
+    look();
+    EXPECT_TRUE(reads("io", false, 0));
+    EXPECT_TRUE(reads("web", false, 0));
+}
+
+// A write of io's file that fails makes io failing, and is counted; web,
+// whose file is written, is not. Once io's file is written again, io is no
+// longer failing, and its count stays.
+TEST_F(RetainHealth, AFailedWriteIsFailingUntilAWriteSucceeds) {
+    storage().fail(true);
+    start_host(health_set(), &storage());
+    const Attached io_owner = attached("io");
+    const Attached web_owner = attached("web");
+    ASSERT_TRUE(io_owner != nullptr && web_owner != nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    write(*web_owner, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
+    look();
+    EXPECT_TRUE(reads("io", true, 1));
+    EXPECT_TRUE(reads("web", false, 0));
+    EXPECT_TRUE(has_file("web"));
+    EXPECT_FALSE(has_file("io"));
+    storage().fail(false);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_7);
+    EXPECT_TRUE(comes_to("io", false, 1));
+    EXPECT_TRUE(has_file("io"));
+}
+
+// A generation change keeps what the keeper knows: the new generation's
+// tags, resolved again, read failing with the count from before at their
+// first check, and nothing is lost for want of a write in the new one.
+TEST_F(RetainHealth, AGenerationChangeKeepsTheState) {
+    storage().fail(true);
+    start_host(health_set(), &storage());
+    const Attached io_owner = attached("io");
+    ASSERT_NE(io_owner, nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    look();
+    ASSERT_TRUE(reads("io", true, 1));
+    TagSet next = health_set();
+    next.tags.push_back(
+        {.name = "plant.extra", .owner = "web", .type = TagType::BOOL});
+    std::string detail;
+    ASSERT_TRUE(host().change(next, detail).ok()) << detail;
+    static_cast<void>(host().check(scada::monotonic_ns()));
+    EXPECT_TRUE(reads("io", true, 1));
+    EXPECT_TRUE(reads("web", false, 0));
+}
+
+// A write whose result the writer lost (it had no memory to record it) is
+// taken as failed, on the safe side: io reads failing and counted, and
+// clears once its file is written again. Every file waited for when a loss
+// is seen counts, so web writes only after it: web is not touched (the
+// systems reviewer on PR 653; D-402).
+TEST_F(RetainHealth, ALostResultIsFailingUntilAWriteSucceeds) {
+    storage().lose_next();
+    start_host(health_set(), &storage());
+    const Attached io_owner = attached("io");
+    const Attached web_owner = attached("web");
+    ASSERT_TRUE(io_owner != nullptr && web_owner != nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    EXPECT_TRUE(comes_to("io", true, 1));
+    write(*web_owner, "plant.level", SCADA_TYPE_FLOAT64, VALUE_6);
+    look();
+    EXPECT_TRUE(comes_to("web", false, 0));
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_7);
+    EXPECT_TRUE(comes_to("io", false, 1));
+    EXPECT_TRUE(has_file("io"));
+}
+
+// The system's file calls never lose a result (D-402).
+TEST(RetainFileOpsTest, TheSystemsCallsNeverLoseAResult) {
+    EXPECT_FALSE(system_retain_file_ops().result_lost("io"));
+}
+
+// Without a retain directory nothing reaches a disk: every process reads
+// failing, GOOD, with no write counted, and scada-tagd says why once
+// (SCADA's condition on PR 653; D-402).
+TEST_F(RetainHealth, WithoutARetainDirectoryEveryProcessIsFailing) {
+    use_retain_dir({});
+    start_host(health_set());
+    const Attached io_owner = attached("io");
+    ASSERT_NE(io_owner, nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    std::vector<RetainProblem> problems;
+    for (int each = 0; each < 2; ++each) {
+        for (CheckReport report : {round(scada::monotonic_ns()),
+                                   host().check(scada::monotonic_ns())}) {
+            problems.insert(problems.end(), report.retain_problems.begin(),
+                            report.retain_problems.end());
+        }
+    }
+    EXPECT_TRUE(reads("io", true, 0));
+    EXPECT_TRUE(reads("web", true, 0));
+    const auto said =
+        std::ranges::count_if(problems, [](const RetainProblem& problem) {
+            return problem.subject == "retain directory" &&
+                   problem.kind == RetainProblemKind::WRITE_FAILED;
+        });
+    EXPECT_EQ(said, 1) << "the record is said once";
+}
+
+// Each failed write is counted, not each episode: two writes that fail are
+// two, and io stays failing between them.
+TEST_F(RetainHealth, EachFailedWriteIsCounted) {
+    storage().fail(true);
+    start_host(health_set(), &storage());
+    const Attached io_owner = attached("io");
+    ASSERT_NE(io_owner, nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    look();
+    EXPECT_TRUE(reads("io", true, 1));
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_6);
+    EXPECT_TRUE(comes_to("io", true, 2));
+}
+
 }  // namespace

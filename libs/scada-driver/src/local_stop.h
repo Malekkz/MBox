@@ -154,7 +154,7 @@ private:
     std::function<void(std::int64_t)> serve_;
     std::int64_t deadline_ns_ = 0;
     bool begun_ = false;
-    std::uint64_t cycles_at_start_ = 0;
+    std::uint64_t request_ = 0;  // the engine's number for this stop's request
     bool timed_out_ = false;
     EndFailureLimit* failures_ = nullptr;  // set by begin_end
     const ChannelEnd* end_ = nullptr;      // set by begin_end

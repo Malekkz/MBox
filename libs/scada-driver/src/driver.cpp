@@ -489,6 +489,8 @@ int exit_status(RunEnd end) noexcept {
             return EXIT_OK;
         case RunEnd::STALLED:
             return EXIT_STALL;
+        case RunEnd::LIMIT_SHORT:
+            return EXIT_LIMIT;
         case RunEnd::FAILED:
             break;
     }
@@ -684,6 +686,11 @@ private:
                                        Status& failure) noexcept;
     std::optional<RunEnd> retry_step(std::int64_t now,
                                      Status& failure) noexcept;
+    // A load past its checks, admitted by the HAL (DI 0.75), then refused
+    // or run (`run_loaded`).
+    std::optional<RunEnd> admit_and_run(std::int64_t now,
+                                        detail::LoadResult result,
+                                        Status& failure) noexcept;
     // A checked load, started and run (`start_loaded`, then `run_loop`).
     std::optional<RunEnd> run_loaded(std::int64_t now,
                                      detail::LoadResult result,
@@ -972,6 +979,12 @@ private:
     // After a start: the recovery's record, and the held file let go.
     void reload_settled() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
+    // The HAL's admission of a loaded version (DI 0.75), `running` being
+    // the configuration served or null; OK when there is no HAL or nothing
+    // was loaded.
+    [[nodiscard]] Status admit_loaded(
+        const CompiledConfig* running,
+        const detail::LoadResult& result) const noexcept;
     void refuse_reload(std::string_view reason) noexcept;
     // A reload of `active` (`config_id`) that failed for a reason that
     // passes (D-292): not a refusal. The running configuration stays,
@@ -1475,6 +1488,9 @@ private:
     // (the memory bound), and the recovery onto the held file (D-223).
     bool fallback_memory_ = false;
     bool recovering_ = false;
+    // A configuration has been served since the process started: a later
+    // admission refused is a refused version, not a refused start.
+    bool served_once_ = false;
     // A load that keeps failing for a reason that passes (D-320), and an
     // episode kept through the recovery of 11B, which applies the running
     // configuration, not the one failing.
@@ -3388,6 +3404,16 @@ detail::ChannelEnd Driver::Impl::new_version_end(
         result->loaded.config == nullptr) {
         return unread_end("unreadable", result->loaded.reason);
     }
+    if (hal_ != nullptr) {
+        // The HAL's admission, before D-404's step 0: a version the process
+        // cannot run cannot be used, and every output takes its on_shutdown
+        // (13.5's rule for a file that cannot be used; DI 0.75).
+        if (const Status admitted =
+                hal_->admit(config_, *result->loaded.config);
+            !admitted.ok()) {
+            return unread_end("refused", admitted.message());
+        }
+    }
     try {
         detail::ChannelEnd end{.every = false, .gone = {}, .handovers = {}};
         if (hal_ != nullptr) {
@@ -4391,6 +4417,10 @@ Status Driver::Impl::start_loaded(detail::LoadResult result) noexcept {
     fallback_applied();
     reload_settled();
     waiting_for(RUNNING_STATUS, LogLevel::INFO, "driver-ready");
+    served_once_ = true;
+    if (settings_.served) {
+        settings_.served();
+    }
     return {};
 }
 
@@ -4619,6 +4649,32 @@ void Driver::Impl::refuse_reload(std::string_view reason) noexcept {
     reload_.reset();  // last: `config_id` may be the reload's own
 }
 
+Status Driver::Impl::admit_loaded(
+    const CompiledConfig* running,
+    const detail::LoadResult& result) const noexcept {
+    if (hal_ == nullptr || result.loaded.outcome != LoadOutcome::LOADED ||
+        result.loaded.config == nullptr) {
+        return {};
+    }
+    return hal_->admit(running, *result.loaded.config);
+}
+
+namespace {
+
+// `loaded` refused for `why`, its configuration dropped; without memory for
+// the reason, the refusal's own.
+void refused_by(Loaded& loaded, const Status& why) noexcept {
+    loaded.outcome = LoadOutcome::REFUSED;
+    loaded.config.reset();
+    try {
+        loaded.reason = std::string(why.message());
+    } catch (const std::bad_alloc&) {
+        loaded.reason.clear();
+    }
+}
+
+}  // namespace
+
 void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     if (active_number() != reload_->active) {
         // A newer active came during the load (B2): this one is dropped,
@@ -4641,6 +4697,12 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
     if (result.loaded.outcome != LoadOutcome::LOADED ||
         result.loaded.config == nullptr) {
         refuse_reload(reason);
+        return;
+    }
+    // The HAL's admission, before the plan and the build (DI 0.75): the
+    // running configuration stays.
+    if (const Status admitted = admit_loaded(config_, result); !admitted.ok()) {
+        refuse_reload(admitted.message());
         return;
     }
     reload_->loaded_ns = scada::monotonic_ns();
@@ -5437,6 +5499,9 @@ void Driver::Impl::log_applied(std::int64_t now) noexcept {
                 " until restart",
             {{"MESSAGE_ID", "driver-pending-writes-capped"},
              {"CHANNEL", config_->channels[capped.channel].name}});
+    }
+    if (settings_.served) {
+        settings_.served();
     }
 }
 
@@ -6632,13 +6697,31 @@ std::optional<RunEnd> Driver::Impl::loading_step(std::int64_t now,
     }
     unreadable_.clear();
     backoff_ = 0;
-    if (result->loaded.outcome != LoadOutcome::LOADED) {
-        refuse(*result);
+    return admit_and_run(now, std::move(*result), failure);
+}
+
+std::optional<RunEnd> Driver::Impl::admit_and_run(std::int64_t now,
+                                                  detail::LoadResult result,
+                                                  Status& failure) noexcept {
+    // The HAL's admission, before anything of the version is used
+    // (DI 0.75): the first version refused ends the run; a later one, after
+    // a generation change, is refused and waited past.
+    if (const Status admitted =
+            admit_loaded(served_once_ ? config_ : nullptr, result);
+        !admitted.ok()) {
+        if (!served_once_) {
+            failure = admitted;
+            return start_failed(RunEnd::LIMIT_SHORT, failure);
+        }
+        refused_by(result.loaded, admitted);
+    }
+    if (result.loaded.outcome != LoadOutcome::LOADED) {
+        refuse(result);
         wait_in(StorePhase::REFUSED);
         next_poll_ = add(now, detail::POLL_PERIOD_NS);
         return std::nullopt;
     }
-    return run_loaded(now, std::move(*result), failure);
+    return run_loaded(now, std::move(result), failure);
 }
 
 std::optional<RunEnd> Driver::Impl::run_loaded(std::int64_t now,

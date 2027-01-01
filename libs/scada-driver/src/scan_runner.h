@@ -639,8 +639,9 @@ public:
     // scan had not taken over.
     std::size_t finish_reload_end() noexcept;
     // Main thread, at a stop while a reload's end runs (d2d-2): that end is
-    // dropped, its journal posted, so that `begin_stop` begins the stop's,
-    // which ends every output. Closes nothing.
+    // dropped, its journal posted, and the engine told to give it up, so
+    // that `begin_stop` begins the stop's, which ends every output and is
+    // waited for by its own request (D-419). Closes nothing.
     void abandon_end() noexcept;
     // Main thread, while the scan runs: the limit of the generation change
     // passed before it was joined (CS 13.5, G6): every row that does not end

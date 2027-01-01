@@ -213,6 +213,59 @@ costs elsewhere:
   journal has rate limits of its own; size them for the same burst, or
   they drop the records the journal kept.
 
+**Too many descriptors for the limit** (decision D-415). At its start
+`scada-io` raises its soft descriptor limit to the hard one, and admits each
+configuration only if the most descriptors it would hold fit: one per gpio
+output and per gpio input request, one per iio point, 17 per command
+source, and a fixed set. If the first configuration does not fit, it logs
+`io-files-short` with ESTIMATE and LIMIT and exits with status 5, which the
+unit's `RestartPreventExitStatus=5` keeps systemd from restarting; the stop
+step still runs once. Raise `LimitNOFILE` in a drop-in, or split the tree.
+A later version that does not fit is refused and the running one stays
+(at a generation change, every output takes its `on_shutdown` and
+`scada-io` waits for the next version). `scada-conf`'s check warns of such
+a tree with CW-1015, against the limit this build installs (65,536), not
+against a drop-in.
+
+**Locked memory near the limit.** `scada-io` logs
+`io-memory-lock-near-limit` (LOCKED_KIB, LIMIT_KIB) once when its locked
+memory reaches 75 % of `LimitMEMLOCK`, at its start or after a
+configuration change, and again only after it fell below 70 %. A tree with
+many more outputs needs a larger limit (D-312).
+
+**The device groups.** `scada-io` runs as its own user. Name the groups
+that own the target's GPIO character devices (`/dev/gpiochip*`) and IIO
+devices at configure time, and each becomes a supplementary group of the
+unit through its own drop-in:
+
+```
+cmake --preset release -DSCADA_GPIO_GROUP=<group> -DSCADA_IIO_GROUP=<group>
+```
+
+Empty, the default: no drop-in, and `scada-io` opens only what its own
+user and groups may. The unit restricts no device, so no `DeviceAllow=`
+is needed.
+
+A drop-in of your own must keep those devices reachable. The install
+layout test refuses a unit that breaks one of these rules (D-415):
+
+- No `PrivateDevices=yes`: it gives the service a private `/dev` with no
+  `gpiochip` or IIO nodes, which `DeviceAllow=` cannot bring back.
+- No `ProtectKernelTunables=yes`: it makes `/sys` read-only, and an IIO
+  device is written through sysfs.
+- Any `DeviceAllow=` line turns systemd's device allow-list on, even under
+  `DevicePolicy=auto`, as `DevicePolicy=closed` or `strict` does. With any
+  of them, add both lines:
+
+  ```
+  DeviceAllow=char-gpiochip rw
+  DeviceAllow=char-iio rw
+  ```
+
+  Keep the `DeviceAllow=` lines in one drop-in. An empty `DeviceAllow=`
+  line empties the list before it. systemd reads these values in any case:
+  `PrivateDevices=Yes` is refused like `yes`.
+
 #### Required for a real-time unit: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if
@@ -416,6 +469,13 @@ These follow from the tag database contract (sections 1, 3.4 and 12):
   interface contract 11.3); it runs either way. Until the installed
   configuration carries a drop-in for it, set it in a file of
   `/etc/sysctl.d/` by hand.
+- On a unit whose `scada-io` drives `gpio` outputs, each output line has a
+  pull resistor, on the board or at the actuator's input, to the output's
+  safe level (decision D-411). When `scada-io` ends without a clean stop, the
+  kernel releases its lines at once, and some controllers turn a released
+  line into an input. The line then follows its pull until the stop step
+  writes the safe state, and before `scada-io` first starts after a boot.
+  Software cannot cover that time.
 - Every service unit sets `MemorySwapMax=0` (decision D-297). With cgroup
   v2 and swap accounting, a service's memory is then never swapped out:
   under memory pressure the kernel ends the service and systemd restarts
@@ -743,3 +803,32 @@ take their `on_shutdown` action, then `at_start` and the grace of
 `control_attach_grace` in the new generation, as at any start. On a serial
 line the old driver holds the port until it stops, so the outputs on that
 line have no writer in the new generation until then.
+
+### After an upgrade: two causes to look for
+
+`scada-conf-observe.service` checks the active tree against the new build
+at the first start after an upgrade. Two outcomes are easy to miss:
+
+- **A local output with write limits is refused** (configuration schemas
+  0.22, decision D-275). A writable point of an `io` channel (`rw` or `wo`)
+  may not have `write_limits`, given or from a `defaults` map, or
+  `storage: nvm`: the stop step writes it after `scada-io` has ended, with
+  no write budget to respect. A tree written before 0.22 that has one is
+  refused with CF-623 when it is looked at. `scada-conf-observe` then exits
+  4 and logs `4cb197dc273d4ce4ac1d28088cc2eb1d`
+  (`services/scada-conf/README.md`), and `active` stays as it is. To fix
+  it, remove the point's `write_limits` and give it `storage: volatile`,
+  then stage, validate and commit the tree (`scadactl config stage`,
+  `config validate`, `config commit`).
+- **The generated tags are not compared when the validator cannot be looked
+  at** (decision D-271). After an upgrade that changed the tags the
+  validator generates, `scada-conf-observe` validates the active tree again
+  and commits the new tags. If it cannot look at the installed validation
+  program, it logs the WARNING `the validator cannot be looked at: the
+  generated tags are not compared` and commits nothing, and drivers whose
+  tags changed stay down. Find the record, fix the cause (the program is
+  missing or unreadable), and start `scada-conf-observe.service` again:
+
+  ```
+  journalctl -u scada-conf-observe.service -p warning
+  ```

@@ -148,7 +148,7 @@ void LocalStop::begin(std::int64_t now,
         return;
     }
     start(now, remaining_budget_ns);
-    engine_->request_fail_safe_shutdown();
+    request_ = engine_->request_fail_safe_shutdown();
 }
 
 void LocalStop::begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
@@ -160,15 +160,12 @@ void LocalStop::begin_end(std::int64_t now, std::int64_t remaining_budget_ns,
     start(now, remaining_budget_ns);
     failures_ = &failures;
     end_ = &end;
-    engine_->request_channel_end(end);
+    request_ = engine_->request_channel_end(end);
 }
 
 void LocalStop::start(std::int64_t now,
                       std::int64_t remaining_budget_ns) noexcept {
     begun_ = true;
-    // The engine's stop cycles so far: an end of a reload in place, given
-    // up for this stop (d2d-2), counted some already.
-    cycles_at_start_ = engine_->stop_cycles();
     // No open from now on, before the close loop (E): a channel that opens
     // during the stop would be closed without its on_shutdown writes.
     opener_->stop();
@@ -186,12 +183,10 @@ bool LocalStop::step(std::int64_t now) noexcept {
     if (serve_) {
         serve_(now);
     }
-    // Settled by a cycle that took this request: any, when none ran
-    // before; else two more, since the cycle running at the request may
-    // have taken the requests before it and published after it.
-    const std::uint64_t needed =
-        cycles_at_start_ == 0 ? 1 : cycles_at_start_ + 2;
-    if (engine_->stop_cycles() >= needed && engine_->stop_settled()) {
+    // Settled by a cycle that took this request: one that took only
+    // earlier ones, such as an end given up for this stop, never answers
+    // for it (#702, D-419).
+    if (engine_->stop_done(request_)) {
         return true;
     }
     if (now >= deadline_ns_) {

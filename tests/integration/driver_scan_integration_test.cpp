@@ -11,9 +11,13 @@
 #include "iio_dummy.h"
 #if SCADA_IT_GPIO_SIM
 #include "gpio_sim.h"
+#include "line_order.h"
 #include "scada/common/fd.h"
+#include "scada/driver/check.h"
+#include "scada/io/files_estimate.h"
 #include "scada/io/gpio_kernel.h"
 #include "scada/io/io_hal.h"
+#include "scada/test/child_process.h"
 #include "scada/test/compaction.h"
 #include "scada/test/scheduling.h"
 #include "scada/test/skip.h"
@@ -29,6 +33,7 @@
 #include "scada/tag/tag_set_json.h"
 
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 
 #include <charconv>
@@ -41,6 +46,7 @@
 #include <sched.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): SIGTERM is POSIX's, declared here
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -540,6 +546,13 @@ private:
 };
 
 // a. Each input line reaches its tag, GOOD: the high line 1, the low one 0.
+// The tests of ScanProcess that must see the system tags' counters written
+// while the process runs, every 10 s (DI 11.1, D-389), or their tag stand
+// still past that period: a suite of their own, so that `.scan` is no
+// longer than on main and its part has room for their waits (D-270;
+// the lead, #697).
+class ScanCounters : public ScanProcess {};
+
 TEST_F(ScanProcess, EachInputLineReachesItsTag) {
     ASSERT_TRUE(start_inputs({"--input-high", "3"}));
     EXPECT_TRUE(reads("d1.button", 1));
@@ -608,9 +621,10 @@ TEST_F(ScanProcess, AGoneChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     EXPECT_TRUE(reads("sys.dev.d1.points_absent", 0));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
@@ -636,8 +650,9 @@ TEST_F(ScanProcess, AGoneHelperChannelIsAbsentThenComesBackWithoutARestart) {
     ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"));
     EXPECT_TRUE(reads("d1.button", 1));
     EXPECT_TRUE(reads("sys.dev.d1.state", 3));  // RUNNING
-    EXPECT_TRUE(reads("sys.drv.c1.connects", 2));
     const HalCounts counts = stop_cleanly();
+    // `connects` as the stop wrote it (written every 10 s, D-389).
+    EXPECT_EQ(read(handle("sys.drv.c1.connects")).value, 2U);
     EXPECT_EQ(counts.opens, 2U);
     EXPECT_EQ(counts.closes, 2U);
     EXPECT_EQ(counts.calls_after_close, 0U);
@@ -720,7 +735,7 @@ TEST_F(ScanProcess, AMovedChannelStaysOnAHelperAcrossAReloadAndAGeneration) {
 // it as moved, `io-channel-moved` THREAD `none` once, and the rebuilt scan's
 // opener puts it on a helper, WHY `moved`, which starts. Its state was
 // handed over once: one open, one close at the stop, no call after it.
-TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
+TEST_F(ScanCounters, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
     const fs::path hold = temp_dir() / "hold-moves";
     std::ofstream(hold) << "held\n";
     // Line 3 as the test sets it (`--input-file`), high to begin with.
@@ -732,8 +747,9 @@ TEST_F(ScanProcess, AChannelMovingAtALocalReloadIsOnAHelperAfterIt) {
          "--slow-read-count", "3", "--hold-moves", hold.string()}));
     ASSERT_TRUE(reads("d1.button", 1));
     // MOVING: the requests stand still, so their tag, written only when it
-    // changes, ages past the second at which counters are published.
-    constexpr std::int64_t STILL_NS = 1'500'000'000;
+    // changes, ages past the 10 s at which counters are published (DI 11.1,
+    // D-389), by the 1.5 s of margin it had over the 1 s period before.
+    constexpr std::int64_t STILL_NS = 11'500'000'000;
     EXPECT_TRUE(eventually(handle("sys.dev.d1.requests"),
                            [](const scada_value& value) {
                                return value.value > 0 &&
@@ -794,7 +810,7 @@ TEST_F(ScanProcess, AChannelGoneDuringARetimeComesBackAtTheNewPeriod) {
 // is counted in the device's `invalid`, and the main thread logs
 // `io-sample-kind` once for the device, however many scans follow; the
 // other input is read as usual.
-TEST_F(ScanProcess, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
+TEST_F(ScanCounters, ASampleOfAnotherKindIsBadCountedAndLoggedOnce) {
     // Point 0 of c1: d1's `button`, read as a bool.
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--wrong-kind-point", "0"}));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-sample-kind")"));
@@ -1065,7 +1081,7 @@ TEST_F(ScanProcess, AFailedStartAfterTheAssignClosesWhatItOpened) {
 // place (D-404), never the detach. The HAL reconfigures its channel (each
 // line SAME), so it counts one open, closed by the stop; the input reads
 // GOOD through the reload, and the rebuilt scan runs at the new period.
-TEST_F(ScanProcess, AChangedFileIsHandedOverLiveByARebuildInPlace) {
+TEST_F(ScanCounters, AChangedFileIsHandedOverLiveByARebuildInPlace) {
     ASSERT_TRUE(start_inputs({"--input-high", "3", "--reconfigure-same"}));
     ASSERT_TRUE(reads("d1.button", 1));
     std::size_t blips = 0;
@@ -1877,6 +1893,14 @@ protected:
         return tool->out();
     }
     [[nodiscard]] bool step_wrote() { return has(writes(), "scada-io-safe"); }
+    // The simulator's opens of c1 answer REFUSED (#675).
+    [[nodiscard]] bool sim_open_refused() {
+        std::optional<ChildProcess> tool = ChildProcess::start(
+            command_words("SCADA_IO_SIM_COMMAND",
+                          {"--state", sim_state(), "open", "c1", "refused"}));
+        return tool.has_value() &&
+               tool->wait_for_exit(std::chrono::seconds(10)) == 0;
+    }
 };
 
 // The configuration is recorded, with the generation, and follows a change;
@@ -1947,6 +1971,86 @@ TEST_F(IoStopStep, AfterARefusedChangeAndACrashTheStepUsesWhatRan) {
     EXPECT_EQ(step.status, EXIT_OK) << step.err;
     EXPECT_TRUE(has(step.err, R"(SOURCE="running")")) << step.err;
     EXPECT_FALSE(step_wrote());
+}
+
+// e2b. A live reload over the descriptor limit is refused, and the running
+// configuration stays (#107 107-e2b; DI 0.75): no line written or released,
+// the running record unchanged. c1 is SIM_OUTPUT's; c2 has ten analog
+// inputs, on the simulator in A (no descriptor of its own) and on an IIO
+// device in B (one attribute each): the same tags, so B is a live reload.
+// The expanded files name no command source (the requester runs, as for
+// any tree with an output, but nothing sends through it), so A needs at most
+// 29 descriptors (28 and the simulator state), B after A 39.
+std::string files_tree(std::string_view c2_channel, std::string_view prefix) {
+    std::string text(SIM_OUTPUT.substr(0, SIM_OUTPUT.find("outputs:\n")));
+    text +=
+        "  - protocol: io\n"
+        "    file: drivers/io/c2.yaml\n"
+        "    channel: { name: c2, ";
+    text += c2_channel;
+    text +=
+        " }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        points:\n";
+    for (int at = 0; at < 10; ++at) {
+        text += "          - { name: a" + std::to_string(at) +
+                ", value_type: float64, address: { channel: " +
+                std::string(prefix) + std::to_string(at) + " } }\n";
+    }
+    text += SIM_OUTPUT.substr(SIM_OUTPUT.find("outputs:\n"));
+    return text;
+}
+
+class IoFilesReload : public IoStopStep {
+protected:
+    // c1's tags, as the output tests have them, and c2's ten float64
+    // inputs.
+    static std::vector<ChannelTags> tags() {
+        ChannelTags analog{.name = "c2", .tags = {}, .owner = "io.scan"};
+        for (int at = 0; at < 10; ++at) {
+            analog.typed_tags.emplace_back("d2.a" + std::to_string(at),
+                                           "float64");
+        }
+        return {ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.other"},
+                            .typed_tags = {{"other_cmd.failsafe", "int64"}}},
+                analog};
+    }
+};
+
+TEST_F(IoFilesReload, AReloadOverTheLimitIsRefusedAndTheRunningOneStays) {
+    driver_nofile = 34;
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd(tags());
+    add_active(1, ID_A, files_tree("backend: simulator", ""), "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("sys.dev.d1.state", 3)) << driver().err();
+    const std::string written = writes();
+    const std::string recorded = record();
+    add_active(2, ID_B, files_tree("backend: iio, device: adc", "in_voltage"),
+               "10ms");
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-refused")"));
+    const std::string& err = driver().err();
+    const std::string refusal(
+        record_of(err, R"(MESSAGE_ID="driver-reload-refused")"));
+    EXPECT_TRUE(has(refusal, "io-files-short")) << refusal;
+    const std::string short_of(
+        record_of(err, R"(MESSAGE_ID="io-files-short")"));
+    EXPECT_TRUE(has(short_of, R"(ESTIMATE="39")")) << short_of;
+    EXPECT_TRUE(has(short_of, R"(LIMIT="34")")) << short_of;
+    EXPECT_TRUE(has(short_of, R"(FIRST="no")")) << short_of;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-reload-applied")")) << err;
+    // Nothing was written or released, and the record still names A.
+    EXPECT_EQ(writes(), written);
+    EXPECT_EQ(record(), recorded);
+    EXPECT_TRUE(has(record(), ID_A)) << record();
+    EXPECT_TRUE(reads("sys.dev.d1.state", 3));
+    EXPECT_TRUE(stops());
 }
 
 // The simulator's lines are locked by the process that opened them (D-307):
@@ -2083,10 +2187,16 @@ std::function<bool(const scada_value&)> stored(std::uint64_t expected) {
     };
 }
 
+// The tests of IoProcess that must see the system tags' counters or
+// averages written while scada-io runs, every 10 s (DI 11.1, D-389), and
+// the 4 s helper call: a suite of their own, so that its part of the
+// CTest tests has room for their waits (D-270; the C++ review of PR 627).
+class IoCounters : public IoProcess {};
+
 // j1. The system tags of a local channel and its device (DI 11.1; #518,
 // D-344): GOOD with their values while scada-io runs, each counter within
-// a second or so of its change.
-TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
+// its period of 10 s or so of its change (D-389).
+TEST_F(IoCounters, TheSystemTagsReadGoodWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     ASSERT_TRUE(reads("d1.button", 1));
@@ -2102,7 +2212,7 @@ TEST_F(IoProcess, TheSystemTagsReadGoodWhileRunning) {
 
 // j1a. The counters, times and averages move at most once a second: 10 ms
 // reads, 1 s writes.
-TEST_F(IoProcess, TheCountersMoveWhileRunning) {
+TEST_F(IoCounters, TheCountersMoveWhileRunning) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
     EXPECT_TRUE(
@@ -2136,7 +2246,7 @@ std::function<bool(const scada_value&)> near_period(double period_ms) {
 
 // j1a2. Every group's period is the scan period, and follows a live
 // re-time (the committee's ruling on #518, condition (2)).
-TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
+TEST_F(IoCounters, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io("50ms"));
     EXPECT_TRUE(reads_so("sys.drv.c1.period.fast", near_period(50.0)));
@@ -2154,15 +2264,14 @@ TEST_F(IoProcess, EachGroupsPeriodIsTheScanPeriodAcrossARetime) {
 TEST_F(IoProcess, TheStopLeavesTheChannelNotConnectedAndTheLastCounts) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     ASSERT_TRUE(start_io());
-    ASSERT_TRUE(
-        reads_so("sys.dev.d1.requests",
-                 good_so([](std::uint64_t value) { return value > 0; })));
-    const std::uint64_t running = read(handle("sys.dev.d1.requests")).value;
+    // Read while running: the button's value came from a read_inputs call.
+    ASSERT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(stops());
     EXPECT_TRUE(reads_so("sys.drv.c1.state", stored(0)));  // disconnected
     EXPECT_TRUE(reads_so("sys.dev.d1.state", stored(1)));  // CONNECTING
-    // Flushed at the stop: never less than what was read while running.
-    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, running);
+    // Flushed at the stop, before the 10 s period (D-389): every call
+    // counted, at least the one the button was read by.
+    EXPECT_GE(read(handle("sys.dev.d1.requests")).value, 1U);
 }
 
 // j1c. A HAL error makes the device DEMOTED (DI 3.5, 0.36; D-344), logged
@@ -2175,9 +2284,6 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     ASSERT_TRUE(sim({"calls", "c1", "failed"}));
     EXPECT_TRUE(reads("sys.dev.d1.state", 4));  // DEMOTED
     EXPECT_TRUE(reads("sys.drv.c1.state", 2));  // the channel stays open
-    EXPECT_TRUE(reads_so("sys.dev.d1.errors", good_so([](std::uint64_t value) {
-                             return value > 0;
-                         })));
     EXPECT_TRUE(
         reads_so("sys.dev.d1.last_status",
                  good_so([](std::uint64_t value) { return value != 0; })));
@@ -2187,6 +2293,8 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
     EXPECT_TRUE(reads("d1.button", 1));
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-device-recovered")"));
     ASSERT_TRUE(stops());
+    // The errors counted, as the stop wrote them (D-389).
+    EXPECT_GT(read(handle("sys.dev.d1.errors")).value, 0U);
     expect_one_episode(driver().err());
 }
 
@@ -2196,7 +2304,7 @@ TEST_F(IoProcess, AHalErrorDemotesTheDeviceUntilTheCallsAnswerAgain) {
 // on 107-f1b, A and S2: the stall is measured per call). The inputs arrive
 // late but GOOD, the device stays RUNNING through two whole delayed calls,
 // and no `io-helper-stalled` is logged.
-TEST_F(IoProcess, AFourSecondCallOnAHelperIsNotAStall) {
+TEST_F(IoCounters, AFourSecondCallOnAHelperIsNotAStall) {
     ASSERT_TRUE(sim({"set", "c1", "3", "1"}));
     std::string yaml(SIM_INPUTS);
     const std::string backend = "backend: simulator";
@@ -2468,6 +2576,283 @@ TEST_F(IoProcess, ADebouncedInputKeepsItsDurationAcrossALiveRetime) {
     EXPECT_TRUE(logs_record(driver(), {RETIMED}));
     EXPECT_TRUE(reads("d1.button", 0));
     EXPECT_GE(scada::monotonic_ns() - set_ns, DEBOUNCE_NS);
+    EXPECT_TRUE(stops());
+}
+
+// e2b. scada-io's file descriptors against RLIMIT_NOFILE (#107 107-e2b; the
+// committee's rulings on the e2b design; DI 0.75). The simulator's inputs
+// tree needs at most 29: the 28 the process holds whatever its
+// configuration, and the simulator state's file.
+class IoFilesLimit : public IoProcess {
+protected:
+    static constexpr std::uint64_t INPUTS_ESTIMATE = 29;
+    // The descriptors the process holds whatever its configuration.
+    static constexpr std::uint64_t FIXED_DESCRIPTORS_HERE =
+        scada::io::FIXED_DESCRIPTORS;
+
+    // The descriptors process `pid` holds now (/proc/<pid>/fd).
+    static std::uint64_t descriptors_of(pid_t pid) {
+        std::error_code error;
+        std::uint64_t count = 0;
+        for (std::filesystem::directory_iterator each(
+                 "/proc/" + std::to_string(pid) + "/fd", error);
+             !error && each != std::filesystem::directory_iterator();
+             each.increment(error)) {
+            ++count;
+        }
+        return count;
+    }
+};
+
+// A first configuration over the limit ends the start: EXIT_LIMIT (5), which
+// the unit's RestartPreventExitStatus= names, after the ERROR io-files-short
+// with the estimate and the limit; no channel is opened.
+TEST_F(IoFilesLimit, AFirstConfigurationOverTheLimitEndsTheStartWithExitLimit) {
+    driver_nofile = INPUTS_ESTIMATE - 1;
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, SIM_INPUTS, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    EXPECT_EQ(driver().wait_for_exit(std::chrono::seconds(10)),
+              std::optional<int>(5))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has(err, R"(MESSAGE_ID="io-files-short")")) << err;
+    EXPECT_TRUE(has(err, R"(ESTIMATE="29")")) << err;
+    EXPECT_TRUE(has(err, R"(LIMIT="28")")) << err;
+    EXPECT_TRUE(has(err, R"(FIRST="yes")")) << err;
+    EXPECT_FALSE(has(err, R"(MESSAGE_ID="driver-ready")")) << err;
+}
+
+// A channel placed on a helper thread adds no descriptor (its mailbox is
+// atomic, D-359): the same tree with `scan: helper` stays under the same
+// estimate while it runs (the C++ condition on the e2b estimate).
+TEST_F(IoFilesLimit, AHelperChannelStaysUnderTheSameEstimate) {
+    std::string helper(SIM_INPUTS);
+    constexpr std::string_view BACKEND = "backend: simulator";
+    helper.replace(helper.find(BACKEND), BACKEND.size(),
+                   "backend: simulator, scan: helper");
+    driver_nofile = INPUTS_ESTIMATE;
+    start_tagd({inputs_tags()});
+    add_active(1, ID_A, helper, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(reads("d1.button", 0));
+    ASSERT_TRUE(has_thread_named(driver().pid(), "io.h0")) << driver().err();
+    const std::uint64_t held = descriptors_of(driver().pid());
+    EXPECT_LE(held, INPUTS_ESTIMATE);
+    EXPECT_TRUE(stops());
+}
+
+// During a hand-over (D-404) the process holds the larger of a channel's old
+// and new descriptors, and the set retired by the rebuild holds none: held
+// with its rebuilt scan running (scada-io-held), a reload in place of the
+// inputs tree stays under its estimate (the C++ condition on the e2b
+// estimate).
+class IoFilesHandOver : public IoFilesLimit {
+protected:
+    IoFilesHandOver() { driver_command = "SCADA_IO_HELD_COMMAND"; }
+
+    void SetUp() override {
+        IoFilesLimit::SetUp();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        ASSERT_EQ(::setenv("SCADA_IO_HOLD_REBUILT", gate().c_str(), 1), 0);
+    }
+
+    void TearDown() override {
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): every child has ended
+        ::unsetenv("SCADA_IO_HOLD_REBUILT");
+        IoFilesLimit::TearDown();
+    }
+
+    [[nodiscard]] fs::path gate() const { return temp_dir() / "hold-rebuilt"; }
+
+    // Version 2: SIM_INPUTS with a slower reconnect, a reload in place
+    // (D-404).
+    void add_slower_version() {
+        std::string slower(SIM_INPUTS);
+        constexpr std::string_view RECONNECT =
+            "reconnect: { min: 1s, max: 2s }";
+        slower.replace(slower.find(RECONNECT), RECONNECT.size(),
+                       "reconnect: { min: 2s, max: 4s }");
+        add_active(2, ID_B, slower, "10ms");
+    }
+
+    // The most of a few counts of the process's descriptors.
+    [[nodiscard]] std::uint64_t most_descriptors() {
+        std::uint64_t most = 0;
+        for (int look = 0; look < 5; ++look) {
+            most = std::max(most, descriptors_of(driver().pid()));
+            std::this_thread::yield();
+        }
+        return most;
+    }
+};
+
+TEST_F(IoFilesHandOver, AReloadInPlaceHeldRebuiltStaysUnderTheEstimate) {
+    driver_nofile = INPUTS_ESTIMATE;
+    ASSERT_TRUE(start_io());
+    ASSERT_TRUE(reads("d1.button", 0));
+    std::ofstream(gate()) << "held\n";
+    add_slower_version();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-reload-rebuilt")"))
+        << driver().err();
+    // Held now with the rebuilt scan running, before the hand-over is
+    // settled.
+    EXPECT_LE(most_descriptors(), INPUTS_ESTIMATE);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-reload-handed")"));
+    fs::remove(gate());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
+        << driver().err();
+    EXPECT_LE(descriptors_of(driver().pid()), INPUTS_ESTIMATE);
+    EXPECT_TRUE(stops());
+}
+
+// One estimate (D-414; the C++ ruling on D1): a tree over the limit this
+// build installs (UNIT_FILES_LIMIT, the unit's LimitNOFILE) is CW-1015 in
+// `scada-io --check`, which names its estimate; under RLIMIT_NOFILE at that
+// limit the same version is refused at the start, io-files-short with the
+// same estimate. An IIO channel's points hold one attribute each, so 100
+// more points than the limit pass it whatever the fixed part.
+// The tree of TheCheckAndTheStart...: `points` iio points in two devices
+// (a YAML collection holds at most 65,536 entries), and its tags.
+struct IioTree {
+    std::string yaml;
+    ChannelTags tags;
+};
+
+IioTree iio_tree(std::uint64_t points) {
+    IioTree tree{.yaml =
+                     "channels:\n"
+                     "  - protocol: io\n"
+                     "    file: drivers/io/c1.yaml\n"
+                     "    channel: { name: c1, backend: iio, device: adc }\n"
+                     "    devices:\n",
+                 .tags = {.name = "c1", .tags = {}, .owner = "io.scan"}};
+    for (const std::string device : {"d1", "d2"}) {
+        tree.yaml += "      - name: ";
+        tree.yaml += device;
+        tree.yaml += "\n        points:\n";
+        const std::uint64_t first = device == "d1" ? 0 : points / 2;
+        const std::uint64_t last = device == "d1" ? points / 2 : points;
+        for (std::uint64_t point = first; point < last; ++point) {
+            const std::string name = "a" + std::to_string(point);
+            tree.yaml += "          - { name: ";
+            tree.yaml += name;
+            tree.yaml +=
+                ", value_type: float64, address: { channel: in_voltage";
+            tree.yaml += std::to_string(point);
+            tree.yaml += " } }\n";
+            std::string tag = device;
+            tag += ".";
+            tag += name;
+            tree.tags.typed_tags.emplace_back(std::move(tag), "float64");
+        }
+    }
+    return tree;
+}
+
+// The estimate in a CW-1015 line of `out`; empty if none.
+std::string cw1015_estimate(const std::string& out) {
+    const std::size_t code = out.find("CW-1015");
+    const std::size_t needs =
+        code == std::string::npos ? code : out.find("needs ", code);
+    if (needs == std::string::npos) {
+        return {};
+    }
+    constexpr std::size_t NEEDS = 6;
+    const std::size_t end = out.find(' ', needs + NEEDS);
+    return out.substr(needs + NEEDS, end - (needs + NEEDS));
+}
+
+// The lower of the limit this build installs and this test's own hard
+// limit, which an unprivileged test cannot raise a child above.
+std::uint64_t start_limit() {
+    rlimit own{};
+    if (::getrlimit(RLIMIT_NOFILE, &own) != 0 ||
+        own.rlim_max == ~rlim_t{0}) {  // RLIM_INFINITY, without its cast
+        return scada::io::UNIT_FILES_LIMIT;
+    }
+    return std::min<std::uint64_t>(scada::io::UNIT_FILES_LIMIT, own.rlim_max);
+}
+
+class IoFilesParity : public IoFilesLimit {
+protected:
+    // `scada-io --check` of version 1's expanded file: its exit status and
+    // output, or a failure.
+    ::testing::AssertionResult check_version_1(std::string& out) {
+        const fs::path file = temp_dir() / "store" / "versions" /
+                              scada::confstore::version_name(1) / "expanded" /
+                              "io.json";
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): no other form
+        const scada::Fd source(::open(file.c_str(), O_RDONLY | O_CLOEXEC));
+        if (!source.valid()) {
+            return ::testing::AssertionFailure() << "cannot open " << file;
+        }
+        std::optional<ChildProcess> check = ChildProcess::start(
+            command_words("SCADA_IO_COMMAND", {"--check"}),
+            scada::test::ChildOptions{.working_directory = {},
+                                      .descriptor_3 = source.get(),
+                                      .nofile = 0});
+        if (!check) {
+            return ::testing::AssertionFailure() << "--check did not start";
+        }
+        const std::optional<int> status =
+            check->wait_for_exit(std::chrono::seconds(60));
+        out = check->out();
+        if (status != std::optional<int>(scada::driver::CHECK_ACCEPTED)) {
+            return ::testing::AssertionFailure()
+                   << "--check: " << status.value_or(-1) << "\n"
+                   << out.substr(0, 2000) << check->err().substr(0, 2000);
+        }
+        return ::testing::AssertionSuccess();
+    }
+};
+
+TEST_F(IoFilesParity, TheCheckAndTheStartAgreeOnATreeOverTheUnitsLimit) {
+    const std::uint64_t points = scada::io::UNIT_FILES_LIMIT + 100;
+    const IioTree tree = iio_tree(points);
+    start_tagd({tree.tags});
+    add_active(1, ID_A, tree.yaml, "10ms");
+    ASSERT_FALSE(HasFatalFailure());
+
+    // The check: CW-1015, accepted, with the estimate.
+    std::string out;
+    ASSERT_TRUE(check_version_1(out));
+    const std::string estimate = cw1015_estimate(out);
+    EXPECT_EQ(estimate, std::to_string(FIXED_DESCRIPTORS_HERE + points))
+        << out.substr(0, 2000);
+    EXPECT_TRUE(has(out, "its unit allows " +
+                             std::to_string(scada::io::UNIT_FILES_LIMIT) +
+                             " (the limit this build installs)"))
+        << out.substr(0, 2000);
+
+    // The start under that limit (start_limit): refused, with the same
+    // estimate.
+    const std::uint64_t limit = start_limit();
+    ASSERT_GT(points + FIXED_DESCRIPTORS_HERE, limit);
+    driver_nofile = limit;
+    ASSERT_TRUE(launch());
+    EXPECT_EQ(driver().wait_for_exit(std::chrono::seconds(120)),
+              std::optional<int>(5))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has(err, "ESTIMATE=\"" + estimate + "\"")) << err;
+    EXPECT_TRUE(has(err, "LIMIT=\"" + std::to_string(limit) + "\"")) << err;
+}
+
+// At exactly its estimate the same configuration starts, runs and stops;
+// the descriptors it holds while it runs are no more than the estimate.
+TEST_F(IoFilesLimit, AFirstConfigurationAtTheLimitStartsAndStaysUnderIt) {
+    driver_nofile = INPUTS_ESTIMATE;
+    ASSERT_TRUE(start_io());
+    EXPECT_TRUE(reads("d1.button", 0));
+    const std::uint64_t held = descriptors_of(driver().pid());
+    EXPECT_GT(held, 3U);
+    EXPECT_LE(held, INPUTS_ESTIMATE);
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-files-short")"));
     EXPECT_TRUE(stops());
 }
 
@@ -3554,13 +3939,13 @@ TEST_F(IoOutputs, AnOutputGoneAtARestartThatWentSafeIsNotReported) {
     EXPECT_EQ(uncontrolled_in_a_life(OPENED), 0U) << driver().err();
 }
 
-// A simulator channel with an input beside a `gpio` channel with an output,
-// whose outputs no build serves yet: the `gpio` channel is not run, as a
-// disabled one, with its record and the output's at ERROR; the simulator
-// channel opens and is read; the process runs on and stops cleanly (D-305,
-// amended by the committee's ruling on 107-e2 Q5). Stage 7 refuses such a
-// tree (CF-671), so this is a tree active before an upgrade.
-constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
+// A simulator channel with an input beside a `gpio` channel with an output
+// and `scan: helper`, whose outputs no build serves: the `gpio` channel is not
+// run, as a disabled one, with its record and the output's at ERROR; the
+// simulator channel opens and is read; the process runs on and stops cleanly
+// (D-305, amended by the committee's ruling on 107-e2 Q5). Stage 7 refuses such
+// a tree (CF-671), so this is a tree active before an upgrade.
+constexpr std::string_view SIM_BESIDE_HELPER_OUTPUT =
     "channels:\n"
     "  - protocol: io\n"
     "    file: drivers/io/c1.yaml\n"
@@ -3572,7 +3957,7 @@ constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
     "direction: input } }\n"
     "  - protocol: io\n"
     "    file: drivers/io/c2.yaml\n"
-    "    channel: { name: c2, backend: gpio, chip: board }\n"
+    "    channel: { name: c2, backend: gpio, chip: board, scan: helper }\n"
     "    devices:\n"
     "      - name: d2\n"
     "        points:\n"
@@ -3582,7 +3967,7 @@ constexpr std::string_view SIM_BESIDE_GPIO_OUTPUT =
     "  - { name: lamp_cmd, area: a, safe_state: off, kind: single, target: "
     "d2.lamp, no_feedback: true }\n";
 
-TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
+TEST_F(IoOutputs, AGpioHelperChannelWithAnOutputIsNotRunAndTheOthersRun) {
     sources = {"cmd"};
     with_requester({.sources = {"cmd"}});
     start_tagd(
@@ -3592,7 +3977,7 @@ TEST_F(IoOutputs, AGpioChannelWithAnOutputIsNotRunAndTheOthersRun) {
                      .owner = "io.scan",
                      .bool_tags = {"d2.lamp"},
                      .typed_tags = {{"lamp_cmd.failsafe", "int64"}}}});
-    add_active(1, ID_A, SIM_BESIDE_GPIO_OUTPUT);
+    add_active(1, ID_A, SIM_BESIDE_HELPER_OUTPUT);
     attach_again();
     ASSERT_FALSE(HasFatalFailure());
     launch_serving();
@@ -3932,6 +4317,105 @@ TEST_F(IoOutputChange, AnUnreadableVersionEndsEveryOutput) {
     EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
     EXPECT_FALSE(has(driver().err(), "while its line was held"))
         << driver().err();
+}
+
+// e2b. A generation change to a version over the descriptor limit (#107
+// 107-e2b; the SCADA ruling: G3 of DI 13.5, "cannot be used"). The new
+// version's file is read and refused before anything moves: every output
+// takes its on_shutdown, once, and the process stays up, refusing the
+// version (driver-config-refused, io-files-short) and waiting for the next
+// one; the running record keeps the version last served. B is A with `c2`,
+// ten inputs of an IIO device, and a tag more: with the one source, A needs
+// at most 51 descriptors (28, the state, 17 queue files, 4 of the command
+// thread, 1 link), B after A 62 (2 links, 10 attributes).
+std::string with_iio_channel(std::string yaml) {
+    std::string channel =
+        "  - protocol: io\n"
+        "    file: drivers/io/c2.yaml\n"
+        "    channel: { name: c2, backend: iio, device: adc }\n"
+        "    devices:\n"
+        "      - name: d2\n"
+        "        points:\n";
+    for (int point = 0; point < 10; ++point) {
+        channel += "          - { name: a";
+        channel += std::to_string(point);
+        channel += ", value_type: float64, address: { channel: in_voltage";
+        channel += std::to_string(point);
+        channel += " } }\n";
+    }
+    yaml.insert(yaml.find("outputs:\n"), channel);
+    return yaml;
+}
+
+class IoOutputFilesLimit : public IoOutputChange {
+protected:
+    // To a new generation of `yaml` with c2, over the limit.
+    void to_a_generation_over_the_limit(const std::string& yaml) {
+        ChannelTags analog{.name = "c2", .tags = {}, .owner = "io.scan"};
+        for (int point = 0; point < 10; ++point) {
+            analog.typed_tags.emplace_back("d2.a" + std::to_string(point),
+                                           "float64");
+        }
+        prepare_tag_set({more_tags(), analog});
+        ASSERT_FALSE(HasFatalFailure());
+        add_active(2, ID_B, with_iio_channel(yaml));
+        ASSERT_FALSE(HasFatalFailure());
+        restart_tagd();
+        ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-config-refused")"))
+            << driver().err();
+        expect_refused_and_up();
+    }
+
+    // The version refused for its descriptors, A kept as served, the
+    // process up.
+    void expect_refused_and_up() {
+        const std::string& err = driver().err();
+        EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-generation-unread")",
+                                     R"(REASON="refused")"}))
+            << err;
+        EXPECT_TRUE(has(std::string(record_of(
+                            err, R"(MESSAGE_ID="driver-config-refused")")),
+                        "io-files-short"))
+            << err;
+        EXPECT_TRUE(has_record(
+            err, {R"(MESSAGE_ID="io-files-short")", R"(ESTIMATE="62")",
+                  R"(LIMIT="56")", R"(FIRST="no")"}))
+            << err;
+        // The record keeps the version last served; the process is up.
+        EXPECT_TRUE(has(record(), ID_A)) << record();
+        EXPECT_FALSE(driver().wait_for_exit(std::chrono::milliseconds(200)));
+    }
+};
+
+// The output whose on_shutdown is safe: its safe value written once.
+TEST_F(IoOutputFilesLimit, AGenerationOverTheLimitWritesASafeOutputSafe) {
+    driver_nofile = 56;
+    start_outputs();
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    to_a_generation_over_the_limit(std::string(SIM_OUTPUT));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{"safe 1 scada-io"});
+}
+
+// The output whose on_shutdown is hold: not written, and named no longer
+// controlled (Q3 on #528).
+TEST_F(IoOutputFilesLimit, AGenerationOverTheLimitLeavesAHeldOutputNamed) {
+    driver_nofile = 56;
+    start_outputs(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    write_low();
+    ASSERT_FALSE(HasFatalFailure());
+    to_a_generation_over_the_limit(holding_output());
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_TRUE(has_record(
+        driver().err(),
+        {R"(MESSAGE_ID="io-output-uncontrolled")", R"(OUTPUT="other_cmd")"}))
+        << driver().err();
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(taken_since(), std::vector<std::string>{});
 }
 
 // p4. G6 (CS 13.5): no version of the new generation can be run, so the
@@ -4617,10 +5101,11 @@ TEST_F(IoOutputCommands, WritesAreCountedInTheSystemTags) {
     ASSERT_TRUE(sim({"writes", "c1", "4", "refuse"}));
     ASSERT_TRUE(answers(command(SCADA_OP_DIRECT, 1), SCADA_RESULT_DEVICE_ERROR,
                         DEVICE_FAULT));
-    EXPECT_TRUE(reads("sys.dev.d1.errors", 1));
     ASSERT_TRUE(sim({"writes", "c1", "4", "apply"}));
     EXPECT_TRUE(writes_line(1));
     EXPECT_TRUE(stops());
+    // The refused write's error, as the stop wrote it (D-389).
+    EXPECT_EQ(read(handle("sys.dev.d1.errors")).value, 1U);
 }
 
 // A line that refuses the write: the command is answered DEVICE_FAULT.
@@ -5312,6 +5797,41 @@ TEST_F(IoStopStep, AChangedOnShutdownThenACrashAppliesTheNewValue) {
     EXPECT_EQ(step.status, EXIT_OK) << step.err;
     EXPECT_TRUE(step_wrote()) << writes();
     EXPECT_TRUE(has(writes(), "safe 4 1 applied scada-io-safe")) << writes();
+}
+
+// A channel its configuration asks what the unit cannot serve (REFUSED,
+// #675): the step tries it once and fails at once, with the output's record,
+// instead of trying it again for its whole 5 s bound (D-411's cost).
+TEST_F(IoStopStep, ARefusedChannelEndsTheStepAtOnce) {
+    sources = {"cmd"};
+    with_requester({.sources = {"cmd"}, .tags = {{"other_cmd.mode", "int64"}}});
+    start_tagd({ChannelTags{.name = "c1",
+                            .tags = {"d1.button"},
+                            .owner = "io.scan",
+                            .bool_tags = {"d1.other"},
+                            .typed_tags = {{"other_cmd.failsafe", "int64"}}}});
+    add_active(1, ID_A, SIM_OUTPUT);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-open")"));
+    kill_driver();
+    ASSERT_TRUE(sim_open_refused());
+    const auto begun = std::chrono::steady_clock::now();
+    const Step step = stop_step();
+    const auto took = std::chrono::steady_clock::now() - begun;
+    EXPECT_EQ(step.status, EXIT_ERROR) << step.err;
+    EXPECT_TRUE(has_record(
+        step.err, {R"(MESSAGE_ID="io-safe-channel")", R"(STATE="refused")"}))
+        << step.err;
+    EXPECT_TRUE(has_record(step.err, {R"(MESSAGE_ID="io-safe-write-failed")",
+                                      R"(OUTPUT="other_cmd")"}))
+        << step.err;
+    EXPECT_TRUE(has_record(
+        step.err, {R"(MESSAGE_ID="io-safe-done")", R"(CHANNELS_REFUSED="1")"}))
+        << step.err;
+    EXPECT_FALSE(step_wrote());
+    // Well under the bound the tries of a FAILED open would take.
+    EXPECT_LT(took, std::chrono::seconds(4));
 }
 
 // D-404's order, D-354's condition at a generation change: the output's
@@ -6069,14 +6589,21 @@ void print_lateness(const std::string& err) {
 }
 
 // The work of each cycle, and of the cycles that wrote the system tags'
-// counters (#518, D-344): once a second, all channels in one cycle, so about
-// one in a thousand here. The times are measured only: printed for the record.
+// counters (#518, D-344): every 10 s (D-389), all channels in one cycle, so
+// one or two in the 10,000 cycles of about 10 s here: at least one, and at
+// most one more than the whole periods of the run's measured time, so that
+// counters written every second again fail here too (the C++ review of
+// PR 627). The times are measured only: printed for the record.
 void print_cycle_work(const std::string& err) {
     const std::string cycle = counted_word(err, "cycle_us");
     const std::string counter = counted_word(err, "counter_us");
     EXPECT_FALSE(cycle.empty()) << err;
     EXPECT_FALSE(counter.empty()) << err;
-    EXPECT_GE(counted(err, "counter_cycles"), 5U) << err;
+    constexpr std::uint64_t COUNTER_PERIOD_MS = 10'000;
+    const std::uint64_t counters = counted(err, "counter_cycles");
+    EXPECT_GE(counters, 1U) << err;
+    EXPECT_LE(counters, 1 + (counted(err, "armed_ms") / COUNTER_PERIOD_MS))
+        << err;
     std::cout << "scan cycle work, p50/p99/max in us: " << cycle << "; the "
               << counted_word(err, "counter_cycles")
               << " cycles that wrote counters, p50/p99/max in us: " << counter
@@ -6717,6 +7244,27 @@ TEST_F(IoTracedOutputs, WritesAddOnlyTheWakeOfTheirAnswers) {
 #endif
 
 #if SCADA_IT_GPIO_SIM
+// Ends the program with status 77 where gpio-sim cannot be used (D-294), or
+// fails with SCADA_REQUIRE_GPIO_SIM=1 (D-348).
+void require_gpio_sim() {
+    // The runner's kernel, for the record of the run.
+    utsname about{};
+    if (::uname(&about) == 0) {
+        std::cout << "gpio-sim test kernel: " << std::data(about.release) << " "
+                  << std::data(about.machine) << "\n";
+    }
+    const std::string why = GpioSim::unavailable();
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): no thread runs yet
+    const char* const required = std::getenv("SCADA_REQUIRE_GPIO_SIM");
+    if (required != nullptr && std::string_view(required) == "1") {
+        if (!why.empty()) {
+            ADD_FAILURE() << why << " (SCADA_REQUIRE_GPIO_SIM=1)";
+        }
+        return;
+    }
+    skip_program_if(!why.empty(), why);
+}
+
 // scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345): a
 // chip of gpio-sim, made through configfs for each test, its lines pulled
 // through sysfs. Its own CTest test, labelled `root` and `board`: where
@@ -6731,24 +7279,7 @@ protected:
         driver_heartbeat_ms = false;
     }
 
-    static void SetUpTestSuite() {
-        // The runner's kernel, for the record of the run.
-        utsname about{};
-        if (::uname(&about) == 0) {
-            std::cout << "gpio-sim test kernel: " << std::data(about.release)
-                      << " " << std::data(about.machine) << "\n";
-        }
-        const std::string why = GpioSim::unavailable();
-        // NOLINTNEXTLINE(concurrency-mt-unsafe): no thread runs yet
-        const char* const required = std::getenv("SCADA_REQUIRE_GPIO_SIM");
-        if (required != nullptr && std::string_view(required) == "1") {
-            if (!why.empty()) {
-                ADD_FAILURE() << why << " (SCADA_REQUIRE_GPIO_SIM=1)";
-            }
-            return;
-        }
-        skip_program_if(!why.empty(), why);
-    }
+    static void SetUpTestSuite() { require_gpio_sim(); }
 
     void SetUp() override {
         ScanProcess::SetUp();
@@ -7142,6 +7673,615 @@ TEST_F(IoGpioSim, ALineInUseIsRetriedUntilItIsFree) {
     EXPECT_TRUE(stops());
 }
 
+// scada-io and its stop step driving outputs on gpio-sim (#107 slice
+// 107-g3d-2, D-411; DI 13.4, 13.5): the tree of the simulator's tests, its
+// channel c1 on a chip of the kernel's. A released line falls back to its
+// pull, so each test pulls the lamp opposite to the level it expects: the
+// level shows that the line is held. A test of its own, as IoGpioSim is.
+class IoGpioSimOutputs : public IoControlLost {
+protected:
+    static constexpr unsigned LAMP = 4;  // the line of `other_cmd`
+    static constexpr unsigned HORN = 5;
+
+    static void SetUpTestSuite() { require_gpio_sim(); }
+
+    void SetUp() override {
+        IoControlLost::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        std::string why;
+        std::optional<GpioSim> made =
+            GpioSim::create({GpioSimBank{.lines = 8, .names = {}}}, why);
+        if (!made.has_value()) {
+            FAIL() << why;
+        }
+        sim_chip_.emplace(std::move(*made));
+        // For scada-trace-lines; the child inherits it.
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): no driver runs yet
+        ASSERT_EQ(
+            ::setenv("SCADA_TRACE_LINES_DIR", chip().directory(0).c_str(), 1),
+            0);
+    }
+
+    void TearDown() override {
+        IoControlLost::TearDown();
+        // NOLINTNEXTLINE(concurrency-mt-unsafe): every child has ended
+        ::unsetenv("SCADA_TRACE_LINES_DIR");
+        if (sim_chip_.has_value()) {
+            EXPECT_TRUE(sim_chip_->remove()) << "the gpio-sim device was left";
+        }
+        sim_chip_.reset();
+    }
+
+    [[nodiscard]] const GpioSim& chip() const {
+        if (!sim_chip_.has_value()) {
+            std::abort();
+        }
+        return *sim_chip_;
+    }
+    [[nodiscard]] bool plugged(bool there) {
+        return sim_chip_.has_value() && sim_chip_->live(there);
+    }
+
+    // `yaml` with every simulator channel on the chip.
+    [[nodiscard]] std::string on_chip(std::string yaml) const {
+        constexpr std::string_view SIMULATED = "backend: simulator";
+        const std::string gpio = "backend: gpio, chip: " + chip().label(0) +
+                                 ", reconnect: { min: 1s, max: 2s }";
+        for (std::size_t at = yaml.find(SIMULATED); at != std::string::npos;
+             at = yaml.find(SIMULATED, at + gpio.size())) {
+            yaml.replace(at, SIMULATED.size(), gpio);
+        }
+        return yaml;
+    }
+
+    [[nodiscard]] std::optional<bool> lamp() const {
+        return chip().level(0, LAMP);
+    }
+    [[nodiscard]] bool pull_lamp(bool high) const {
+        return chip().pull(0, LAMP, high);
+    }
+
+    // What scada-trace-lines, having ended with `out`, saw done to the lamp's
+    // line: its records with the line's number left out.
+    static std::vector<std::string> done_to_lamp(const std::string& out) {
+        std::vector<std::string> done;
+        std::istringstream lines(out);
+        for (std::string line; std::getline(lines, line);) {
+            std::istringstream words(line);
+            std::string what;
+            unsigned offset = 0;
+            std::string how;
+            words >> what >> offset;
+            if (words && offset == LAMP) {
+                if (words >> how) {
+                    what.append(" ").append(how);
+                }
+                done.push_back(what);
+            }
+        }
+        return done;
+    }
+
+    // Nothing done to the rule's line against the order (D-411), by the
+    // checker and the rule that gpio_sim_order_test.cpp shows to report a
+    // wrong one.
+    static void expect_in_order(const std::string& out,
+                                LineRule rule = safe_when_on(LAMP)) {
+        EXPECT_EQ(order_violations(records_of(out), rule),
+                  std::vector<std::string>{})
+            << out;
+    }
+
+    // The requests and the closes of `lines`, in the order of the records.
+    static std::vector<std::string> taken_and_given_up(
+        const std::vector<std::string>& records,
+        std::initializer_list<unsigned> lines) {
+        std::vector<std::string> done;
+        for (const std::string& each : records) {
+            std::istringstream words(each);
+            std::string what;
+            unsigned offset = 0;
+            if (words >> what >> offset &&
+                std::ranges::find(lines, offset) != lines.end() &&
+                (what == "request" || what == "close")) {
+                done.push_back(what);
+            }
+        }
+        return done;
+    }
+
+    // The tags of channel c2 of `two_channels`.
+    static ChannelTags horn_tags() {
+        return ChannelTags{.name = "c2",
+                           .tags = {},
+                           .owner = "io.scan",
+                           .bool_tags = {"d2.horn"},
+                           .typed_tags = {{"horn_cmd.failsafe", "int64"}}};
+    }
+
+    // The tag of the lamp reads `value`, UNCERTAIN as every local output's.
+    ::testing::AssertionResult shows_uncertain(std::uint64_t value) {
+        return reads_so("d1.other", [value](const scada_value& read) {
+            return read.quality == SCADA_QUALITY_UNCERTAIN &&
+                   read.value == value;
+        });
+    }
+
+    ::testing::AssertionResult reload_applied() {
+        if (!logs(driver(), R"(MESSAGE_ID="driver-reload-applied")")) {
+            return ::testing::AssertionFailure() << driver().err();
+        }
+        return reads_now_once_open("d1.button");
+    }
+
+private:
+    std::optional<GpioSim> sim_chip_;
+};
+
+// An order moves the line, both ways, and its tag shows the value UNCERTAIN:
+// the kernel took it, and nothing says that the line has it (D-411).
+TEST_F(IoGpioSimOutputs, AnOrderMovesTheLine) {
+    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(pull_lamp(false));
+    ASSERT_TRUE(writes_line(1));
+    EXPECT_EQ(lamp(), true);
+    EXPECT_TRUE(shows_uncertain(1));
+    ASSERT_TRUE(pull_lamp(true));
+    ASSERT_TRUE(writes_line(0));
+    EXPECT_EQ(lamp(), false);
+    EXPECT_TRUE(shows_uncertain(0));
+    EXPECT_TRUE(stops());
+}
+
+// A SELECT does not touch the line; its OPERATE moves it.
+TEST_F(IoGpioSimOutputs, ASelectionsOperateMovesTheLine) {
+    ASSERT_TRUE(pull_lamp(false));  // held at the level found: low
+    start_outputs(
+        on_chip(output_with("kind: single,", "kind: single, sbo: true,")));
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t selection = select(1);
+    ASSERT_NE(selection, 0U);
+    EXPECT_EQ(lamp(), false);
+    ASSERT_TRUE(
+        answers(naming(SCADA_OP_OPERATE, 1, selection), SCADA_RESULT_OK, 0));
+    EXPECT_EQ(lamp(), true);
+    EXPECT_TRUE(stops());
+}
+
+// Control lost sends the line of an AUTO output to its safe level.
+TEST_F(IoGpioSimOutputs, ControlLostTakesTheLineToItsSafeLevel) {
+    start_in_auto(on_chip(lost_goes_safe()));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(pull_lamp(false));
+    ASSERT_EQ(lamp(), false);
+    control_dies();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads("other_cmd.failsafe", APPLIED));
+    EXPECT_EQ(lamp(), true);
+    EXPECT_TRUE(stops());
+}
+
+// The chip goes and comes back: the output is opened again at its safe
+// value, `at_start: hold` notwithstanding, with its `reopen` record (D-351,
+// #640), and takes orders again.
+TEST_F(IoGpioSimOutputs, AChipPluggedInAgainReopensTheLineAtItsSafeLevel) {
+    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(plugged(false));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="gone" WAS="open")"))
+        << driver().err();
+    ASSERT_TRUE(plugged(true));
+    ASSERT_TRUE(pull_lamp(false));
+    ASSERT_TRUE(logs(driver(), R"(CHANNEL="c1" STATE="open" WAS="gone")"))
+        << driver().err();
+    ASSERT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-failsafe")", R"(EVENT="reopen")"}));
+    EXPECT_EQ(lamp(), true);
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    ASSERT_TRUE(pull_lamp(true));
+    ASSERT_TRUE(writes_line(0));
+    EXPECT_EQ(lamp(), false);
+    EXPECT_TRUE(stops());
+}
+
+// A generation change hands the line over: the kernel notes nothing done to
+// it, and its level stays (D-404).
+TEST_F(IoGpioSimOutputs, AGenerationChangeDoesNotTouchAKeptLine) {
+    const std::string yaml = on_chip(std::string(SIM_OUTPUT));
+    start_outputs(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(pull_lamp(true));
+    const LineWatch watch(chip().device(0), LAMP);
+    ASSERT_TRUE(watch.watching());
+    new_generation(yaml);
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(watch.nothing());
+    EXPECT_EQ(lamp(), false);
+    ASSERT_TRUE(pull_lamp(false));
+    // The new generation's tags are new: the operator sets the mode again.
+    ASSERT_TRUE(requester().write_int("other_cmd.mode", MANUAL));
+    ASSERT_TRUE(writes_line(1));
+    EXPECT_EQ(lamp(), true);
+    EXPECT_TRUE(stops());
+}
+
+// So does a live reload that changes a key of the output but not its line.
+TEST_F(IoGpioSimOutputs, AReloadDoesNotTouchAKeptLine) {
+    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(pull_lamp(true));
+    const LineWatch watch(chip().device(0), LAMP);
+    ASSERT_TRUE(watch.watching());
+    add_active(2, ID_B,
+               on_chip(output_with("on_shutdown: safe", "on_shutdown: hold")));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reload_applied());
+    EXPECT_TRUE(watch.nothing());
+    EXPECT_EQ(lamp(), false);
+    EXPECT_TRUE(stops());
+}
+
+// c1 with the lamp's output on `lamp` and c2 with the horn's on `horn`, two
+// channels of one chip.
+std::string two_channels(unsigned d1_line, unsigned d2_line) {
+    return "channels:\n"
+           "  - protocol: io\n"
+           "    file: drivers/io/c1.yaml\n"
+           "    channel: { name: c1, backend: simulator }\n"
+           "    devices:\n"
+           "      - name: d1\n"
+           "        points:\n" +
+           gpio_input("button", "3") +
+           "          - { name: other, access: rw, storage: volatile, "
+           "address: { line: " +
+           std::to_string(d1_line) +
+           ", direction: output, at_start: hold } }\n"
+           "  - protocol: io\n"
+           "    file: drivers/io/c2.yaml\n"
+           "    channel: { name: c2, backend: simulator }\n"
+           "    devices:\n"
+           "      - name: d2\n"
+           "        points:\n"
+           "          - { name: horn, access: rw, storage: volatile, "
+           "address: { line: " +
+           std::to_string(d2_line) +
+           ", direction: output, at_start: hold } }\n"
+           "outputs:\n"
+           "  - { name: other_cmd, area: a, safe_state: on, kind: single, "
+           "target: d1.other, no_feedback: true, on_shutdown: safe }\n"
+           "  - { name: horn_cmd, area: a, safe_state: on, kind: single, "
+           "target: d2.horn, no_feedback: true, on_shutdown: safe }\n";
+}
+
+// Two channels of one chip swap their lines at a reload: each gives up
+// before either requests (D-404), so neither falls back, and each order then
+// moves its new line.
+TEST_F(IoGpioSimOutputs, TwoChannelsSwapTheirLinesWithoutAFallback) {
+    more_names = {"horn_cmd"};
+    start_outputs(on_chip(two_channels(LAMP, HORN)),
+                  {output_tags(), horn_tags()});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(requester().write_int("horn_cmd.mode", MANUAL));
+    add_active(2, ID_B, on_chip(two_channels(HORN, LAMP)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reload_applied());
+    ASSERT_TRUE(pull_lamp(true));
+    ASSERT_TRUE(chip().pull(0, HORN, false));
+    ASSERT_TRUE(writes_line(1));  // d1.other, on the horn's old line
+    scada_write_request horn = direct(requester().handle("d2.horn"), 0);
+    horn.value_type = SCADA_TYPE_BOOL;
+    ASSERT_TRUE(answers(horn, SCADA_RESULT_OK, 0));
+    EXPECT_EQ(chip().level(0, HORN), true);
+    EXPECT_EQ(lamp(), false);
+    EXPECT_FALSE(has(driver().err(), "io-channel-handover-failed"))
+        << driver().err();
+    EXPECT_TRUE(stops());
+}
+
+// A line another process holds fails the open, before any level is driven,
+// and is served once it is free.
+TEST_F(IoGpioSimOutputs, ALineInUseIsServedOnceItIsFree) {
+    Fd held = hold_line(chip().device(0), LAMP);
+    ASSERT_TRUE(held.valid());
+    prepare_outputs(on_chip(output_with("at_start: hold", "at_start: safe")));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(launch());
+    observe();
+    ASSERT_TRUE(logs_record(driver(), {"io-gpio-channel-not-opened",
+                                       "in use by another consumer"}));
+    ASSERT_TRUE(pull_lamp(false));
+    EXPECT_EQ(lamp(), false);
+    held.reset();
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_EQ(lamp(), true);  // its safe level, by `at_start`
+    EXPECT_TRUE(stops());
+}
+
+#ifdef SCADA_IO_TRACED
+// The product's own programs under scada-trace-lines: every request, write
+// and close of the lamp's line, in order, and its level as the process gives
+// it up. `hold`: the line is requested as it is, and configured once as an
+// output at the level found, in the open; the first order is one write and
+// no configuration; a stop writes nothing.
+TEST_F(IoGpioSimOutputs, AHeldLineIsConfiguredOnceAndLeftAtItsLevel) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    ASSERT_TRUE(pull_lamp(true));  // an input that reads high
+    start_outputs(
+        on_chip(output_with("on_shutdown: safe", "on_shutdown: hold")));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(pull_lamp(false));
+    EXPECT_EQ(lamp(), true);  // held at the level found
+    EXPECT_TRUE(shows_uncertain(1));
+    ASSERT_TRUE(writes_line(0));
+    ASSERT_TRUE(pull_lamp(true));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(done_to_lamp(driver().out()),
+              (std::vector<std::string>{"request as-is", "config out=1",
+                                        "set 0", "close 0"}))
+        << driver().out();
+    expect_in_order(driver().out(), LineRule{.offset = LAMP, .safe = {}});
+}
+
+// A stop writes `on_shutdown`, the safe state or the release value, before
+// it releases the line: the level is there when the request is closed. The
+// kernel then notes the release.
+TEST_F(IoGpioSimOutputs, AStopWritesTheLineBeforeItIsReleased) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    ASSERT_TRUE(pull_lamp(false));
+    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    const LineWatch watch(chip().device(0), LAMP);
+    ASSERT_TRUE(watch.watching());
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(done_to_lamp(driver().out()),
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 0", "set 1", "close 1"}))
+        << driver().out();
+    expect_in_order(driver().out());
+    EXPECT_EQ(watch.wait(1),
+              std::vector<std::uint32_t>{GPIO_V2_LINE_CHANGED_RELEASED});
+    EXPECT_EQ(lamp(), false);  // its pull
+}
+
+TEST_F(IoGpioSimOutputs, AStopWritesTheReleaseValueBeforeTheLineIsReleased) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    ASSERT_TRUE(pull_lamp(false));
+    start_outputs(on_chip(std::string(SIM_RELEASE_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(writes_line(0));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(done_to_lamp(driver().out()),
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 0", "set 1", "close 1"}))
+        << driver().out();
+    expect_in_order(driver().out());
+}
+
+// `at_start: safe` with `active_low`: the line is requested at its safe
+// level at once, `on` being low, with no other level on the way; writes and
+// the stop are turned by the kernel alone.
+TEST_F(IoGpioSimOutputs, AnActiveLowLineIsRequestedAtItsSafeLevel) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    ASSERT_TRUE(pull_lamp(true));
+    start_outputs(on_chip(
+        output_with("at_start: hold", "at_start: safe, active_low: true")));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lamp(), false);
+    ASSERT_TRUE(pull_lamp(false));
+    ASSERT_TRUE(writes_line(0));
+    EXPECT_EQ(lamp(), true);
+    ASSERT_TRUE(pull_lamp(true));
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(done_to_lamp(driver().out()),
+              (std::vector<std::string>{"request output", "set 0", "set 1",
+                                        "close 0"}))
+        << driver().out();
+    expect_in_order(driver().out());
+}
+
+// The lamp's line with `active_low` turned on: a REPLACE (D-404), since its
+// level means the opposite. The old output ends at its `on_shutdown` before
+// its line is released, and the new one is requested by its `at_start`.
+class IoGpioSimReplace : public IoGpioSimOutputs {
+protected:
+    // The tree serving the lamp, written off, under the tracer.
+    void start_written_off() {
+        driver_command = "SCADA_IO_LINES_COMMAND";
+        ASSERT_TRUE(pull_lamp(false));
+        start_outputs(on_chip(std::string(SIM_OUTPUT)));
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(writes_line(0));
+    }
+
+    [[nodiscard]] std::string turned() const {
+        return on_chip(
+            output_with("at_start: hold", "at_start: hold, active_low: true"));
+    }
+
+    static void expect_ended_then_requested(const std::string& out) {
+        EXPECT_EQ(
+            done_to_lamp(out),
+            (std::vector<std::string>{"request as-is", "config out=0", "set 0",
+                                      "set 1", "close 1", "request as-is",
+                                      "config out=1", "set 1", "close 0"}))
+            << out;
+        expect_in_order(out);
+    }
+};
+
+TEST_F(IoGpioSimReplace, AReloadEndsTheOldLineBeforeItRequestsItAgain) {
+    start_written_off();
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, turned());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reload_applied());
+    EXPECT_TRUE(stops());
+    expect_ended_then_requested(driver().out());
+}
+
+TEST_F(IoGpioSimReplace, SoDoesAGenerationChange) {
+    start_written_off();
+    ASSERT_FALSE(HasFatalFailure());
+    new_generation(turned());
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reads_now_once_open("d1.button"));
+    EXPECT_TRUE(stops());
+    expect_ended_then_requested(driver().out());
+}
+
+// Two lines that change channels at a reload: both are written safe and given
+// up before either is requested again (D-404). A request made too early would
+// be refused, and recorded as `busy`.
+TEST_F(IoGpioSimReplace, LinesThatChangeChannelsAreGivenUpBeforeTheyAreTaken) {
+    driver_command = "SCADA_IO_LINES_COMMAND";
+    more_names = {"horn_cmd"};
+    start_outputs(on_chip(two_channels(LAMP, HORN)),
+                  {output_tags(), horn_tags()});
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, on_chip(two_channels(HORN, LAMP)));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(reload_applied());
+    EXPECT_TRUE(stops());
+    const std::vector<std::string> records = records_of(driver().out());
+    expect_in_order(driver().out());
+    expect_in_order(driver().out(), safe_when_on(HORN));
+    EXPECT_EQ(
+        taken_and_given_up(records, {LAMP, HORN}),
+        (std::vector<std::string>{"request", "request", "close", "close",
+                                  "request", "request", "close", "close"}))
+        << driver().out();
+}
+
+// After a crash the kernel has released the line, and it is at its pull.
+// The stop step takes it to its safe level and still holds it there when it
+// lets it go (13.4). It does not touch the line of an `on_shutdown: hold`.
+class IoGpioSimCrash : public IoGpioSimOutputs {
+protected:
+    // scada-io-safe under scada-trace-lines, to its end.
+    [[nodiscard]] std::vector<std::string> step_done_to_lamp() {
+        std::optional<ChildProcess> step = ChildProcess::start(command_words(
+            "SCADA_IO_SAFE_LINES_COMMAND",
+            {"--store", store().string(), "--runtime-dir",
+             runtime_dir().string(), "--base-dir", base().string(),
+             "--tagd-uid", std::to_string(::geteuid())}));
+        if (!step.has_value()) {
+            ADD_FAILURE() << "the stop step did not start";
+            return {};
+        }
+        EXPECT_EQ(step->wait_for_exit(std::chrono::seconds(30)), EXIT_OK)
+            << step->err();
+        expect_in_order(step->out());
+        return done_to_lamp(step->out());
+    }
+    // `yaml` served, the lamp written 0, and scada-io killed.
+    void crash(const std::string& yaml) {
+        ASSERT_TRUE(pull_lamp(false));
+        start_outputs(on_chip(yaml));
+        ASSERT_FALSE(HasFatalFailure());
+        ASSERT_TRUE(writes_line(0));
+        kill_driver();
+        ASSERT_FALSE(HasFatalFailure());
+    }
+};
+
+TEST_F(IoGpioSimCrash, TheStopStepTakesTheLineToItsSafeLevel) {
+    crash(std::string(SIM_OUTPUT));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lamp(), false);
+    EXPECT_EQ(step_done_to_lamp(),
+              (std::vector<std::string>{"request as-is", "config out=0",
+                                        "set 1", "close 1"}));
+}
+
+TEST_F(IoGpioSimCrash, TheStopStepDoesNotTouchTheLineOfAHold) {
+    crash(output_with("on_shutdown: safe", "on_shutdown: hold"));
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(step_done_to_lamp(), std::vector<std::string>{});
+}
+
+// What the traced scan thread called, of scada-trace's output.
+struct LineCalls {
+    std::size_t threads = 0;
+    std::size_t written = 0;  // ioctl calls that write the lines' values
+    std::size_t read = 0;     // and those that read them
+    std::string others;       // the request codes of any other ioctl
+    std::vector<long> without_ioctls;
+    std::string unread;  // the first line that is not a call's
+};
+
+void add_call(LineCalls& calls, long number, std::uint64_t request) {
+    if (number != SYS_ioctl) {
+        calls.without_ioctls.push_back(number);
+    } else if (request == GPIO_V2_LINE_SET_VALUES_IOCTL) {
+        ++calls.written;
+    } else if (request == GPIO_V2_LINE_GET_VALUES_IOCTL) {
+        ++calls.read;
+    } else {
+        calls.others += std::to_string(request) + " ";
+    }
+}
+
+LineCalls line_calls(const std::string& out) {
+    LineCalls calls;
+    std::istringstream lines(out);
+    for (std::string line; std::getline(lines, line);) {
+        if (line == "thread") {
+            ++calls.threads;
+            continue;
+        }
+        std::istringstream words(line);
+        long number = 0;
+        int first = 0;
+        std::uint64_t second = 0;
+        if (!(words >> number >> first >> second)) {
+            calls.unread = line;
+            return calls;
+        }
+        add_call(calls, number, second);
+    }
+    return calls;
+}
+
+// One scan thread, whose ioctl calls read the lines or write them, a write
+// for each of `orders`.
+void expect_lines_read_and_written(const LineCalls& calls, std::size_t orders) {
+    EXPECT_EQ(calls.unread, "");
+    EXPECT_EQ(calls.threads, 1U);
+    EXPECT_EQ(calls.others, "");
+    EXPECT_GE(calls.read, orders);
+    // Each order's, and the stop's `on_shutdown` where the scan made it.
+    EXPECT_GE(calls.written, orders);
+    EXPECT_LE(calls.written, orders + 1);
+}
+
+// The scan thread on gpio while it writes (13.3): between its first and its
+// last sleep it makes no ioctl but the reads and the writes of the lines'
+// values, one write for each order, beside the calls 13.3 has for every
+// backend. The full request code is compared, which x86-64 and ARM64 share.
+TEST_F(IoGpioSimOutputs, TheScanThreadReadsAndWritesLinesOnly) {
+    constexpr std::size_t WRITES = 24;
+    driver_command = "SCADA_IO_TRACED_COMMAND";
+    start_outputs(on_chip(std::string(SIM_OUTPUT)));
+    ASSERT_FALSE(HasFatalFailure());
+    for (std::size_t each = 0; each < WRITES; ++each) {
+        ASSERT_TRUE(writes_line(each % 2));
+    }
+    ASSERT_TRUE(reads_now("d1.button"));
+    EXPECT_TRUE(stops());
+    const LineCalls calls = line_calls(driver().out());
+    expect_lines_read_and_written(calls, WRITES);
+    ASSERT_FALSE(HasFailure()) << driver().out() << driver().err();
+    expect_only_the_calls_of_13_3(calls.without_ioctls, WRITES + 1,
+                                  WRITES + 1 + read_nows_to_open);
+}
+#endif  // SCADA_IO_TRACED
+
 // scada-io on a board's GPIO chip off the platform bus (#107 slice 107-f3,
 // D-407): gpio-sim's chips are platform devices, so only a real expander
 // (I2C, SPI, USB) shows `auto` placing a chip on a helper thread. The
@@ -7269,10 +8409,30 @@ protected:
     }
 
     // scada-io on channel c1 of the board's chip, `scan: auto`, with the
-    // board's line as the input d1.button, against scada-tagd.
-    bool start_io() {
-        start_tagd({ChannelTags{
-            .name = "c1", .tags = {"d1.button"}, .owner = "io.scan"}});
+    // board's line as the input d1.button, or as the output d1.other,
+    // against scada-tagd.
+    bool start_io(bool output = false) {
+        ChannelTags tags{
+            .name = "c1", .tags = {"d1.button"}, .owner = "io.scan"};
+        std::string points =
+            gpio_input("button", setting("SCADA_IO_OFF_PLATFORM_LINE"));
+        if (output) {
+            tags = ChannelTags{.name = "c1",
+                               .tags = {},
+                               .owner = "io.scan",
+                               .bool_tags = {"d1.other"},
+                               .typed_tags = {{"other_cmd.failsafe", "int64"}}};
+            points =
+                "          - { name: other, access: rw, storage: volatile, "
+                "address: { line: " +
+                setting("SCADA_IO_OFF_PLATFORM_LINE") +
+                ", direction: output, at_start: hold } }\n"
+                "outputs:\n"
+                "  - { name: other_cmd, area: a, safe_state: on, kind: "
+                "single, target: d1.other, no_feedback: true, on_shutdown: "
+                "hold }\n";
+        }
+        start_tagd({tags});
         const std::string yaml =
             "channels:\n"
             "  - protocol: io\n"
@@ -7283,7 +8443,7 @@ protected:
             "    devices:\n"
             "      - name: d1\n"
             "        points:\n" +
-            gpio_input("button", setting("SCADA_IO_OFF_PLATFORM_LINE"));
+            points;
         add_active(1, ID_A, yaml);
         if (HasFatalFailure() || !launch()) {
             return false;
@@ -7324,6 +8484,31 @@ TEST_F(IoGpioBoard, AnAutoChipOffThePlatformBusRunsOnAHelper) {
                                R"(CHANNEL="c1")", R"(THREAD="io.h0")"}));
     EXPECT_TRUE(has_thread_named(driver().pid(), "io.h0"));
     EXPECT_TRUE(stops());
+}
+
+// The same chip with an output (D-411): the channel is refused at every
+// open, before its line is requested, and recorded once; the process runs
+// on and stops cleanly.
+TEST_F(IoGpioBoard, AnOutputOnAnAutoChipOffThePlatformBusIsRefusedOnce) {
+    constexpr std::string_view NOT_SERVED =
+        R"(MESSAGE_ID="io-outputs-not-served")";
+    ASSERT_TRUE(start_io(true));
+    ASSERT_TRUE(logs_record(
+        driver(), {NOT_SERVED, R"(CHANNEL="c1")", R"(OUTPUT="other_cmd")"}));
+    // Past two retries: REFUSED (#675, D-416) is retried at the maximum
+    // back-off, 2 s here, as ABSENT.
+    const std::int64_t refused = scada::monotonic_ns();
+    constexpr std::chrono::seconds RETRIES{5};
+    while (scada::monotonic_ns() - refused <
+           std::chrono::nanoseconds(RETRIES).count()) {
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(stops());
+    EXPECT_EQ(records_with(driver().err(), NOT_SERVED), 1U) << driver().err();
+    EXPECT_EQ(records_with(driver().err(), R"(STATE="refused")"), 1U)
+        << driver().err();
+    EXPECT_FALSE(has_record(driver().err(), {R"(STATE="open")"}))
+        << driver().err();
 }
 #endif  // SCADA_IT_GPIO_SIM
 
