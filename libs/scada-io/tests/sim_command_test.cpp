@@ -31,6 +31,8 @@ TEST(IoSimCommand, EachFormIsParsed) {
               OpenFault::FAILED);
     EXPECT_EQ(std::get<SetOpen>(parse_command("open c1 ok")).fault,
               OpenFault::NONE);
+    EXPECT_EQ(std::get<SetOpen>(parse_command("open c1 refused")).fault,
+              OpenFault::REFUSED);  // #675
 
     EXPECT_TRUE(std::get<SetCalls>(parse_command("calls c1 failed")).failed);
     EXPECT_FALSE(std::get<SetCalls>(parse_command("calls c1 ok")).failed);

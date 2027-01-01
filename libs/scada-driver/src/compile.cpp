@@ -492,6 +492,22 @@ std::vector<ToPlan> compile_after_configure(Reader& reader, NodeId root,
 // device's compiled memory. A protocol out of memory (RESOURCE_EXHAUSTED,
 // DI 2.2) ends the compile with that status: the file is not refused, the
 // load is retried (D-250).
+// The code of a refused plan (17.1; D-384): the protocol's own, 650 to
+// 699, for points it cannot read within the request limits (OUT_OF_RANGE);
+// otherwise, or for a code outside its range, the framework's CF-641.
+std::uint16_t plan_refusal_code(const Binding& binding, const Status& planned) {
+    constexpr std::uint16_t FIRST_PROTOCOL_CODE = 650;
+    constexpr std::uint16_t LAST_PROTOCOL_CODE = 699;
+    const FrameProtocol* protocol = binding.frame_protocol();
+    if (planned.code() != StatusCode::OUT_OF_RANGE || protocol == nullptr) {
+        return FRAMEWORK_REFUSAL_VALUE;
+    }
+    const std::uint16_t code = protocol->plan_refusal_code();
+    return code >= FIRST_PROTOCOL_CODE && code <= LAST_PROTOCOL_CODE
+               ? code
+               : FRAMEWORK_REFUSAL_VALUE;
+}
+
 Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
                     conf::Diagnostics& errors) {
     bool planned_all = true;
@@ -504,6 +520,7 @@ Status plan_devices(const Binding& binding, std::vector<ToPlan>& plans,
             return planned;
         }
         if (!planned.ok()) {
+            each.place.code = plan_refusal_code(binding, planned);
             each.place.message =
                 "device " + device.name +
                 " cannot be planned: " + std::string(planned.message());

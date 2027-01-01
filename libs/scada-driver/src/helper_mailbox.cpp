@@ -120,7 +120,8 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                 result.safe,
                 [&](std::span<const HalWrite> writes,
                     std::span<HalWriteResult> results) noexcept {
-                    return hal.set_safe_state(channel, state, writes, results);
+                    return cycle_status(
+                        hal.set_safe_state(channel, state, writes, results));
                 });
     if (given_up(abandoned)) {
         return true;  // nothing more: no call, no answer
@@ -138,7 +139,8 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
                 result.write,
                 [&](std::span<const HalWrite> each,
                     std::span<HalWriteResult> results) noexcept {
-                    return hal.write_outputs(channel, state, each, results);
+                    return cycle_status(
+                        hal.write_outputs(channel, state, each, results));
                 });
     if (given_up(abandoned)) {
         return true;
@@ -151,7 +153,8 @@ SCADA_RT bool serve_request(const Hal& hal, const CompiledChannel& channel,
         SampleSink sink{std::span<DeliveredSample>(result.samples)};
         const std::int64_t before = clock.monotonic_ns();
         mailbox.call_starts(before, HelperCallKind::READ_INPUTS);
-        result.read.status = hal.read_inputs(channel, state, sink);
+        result.read.status =
+            cycle_status(hal.read_inputs(channel, state, sink));
         mailbox.call_ends();
         if (given_up(abandoned)) {
             return true;

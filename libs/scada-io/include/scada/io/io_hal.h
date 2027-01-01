@@ -56,6 +56,9 @@ inline constexpr std::uint16_t CW_EVERY_CYCLE = 660;
 inline constexpr std::uint16_t CF_SHARED_LINE = 662;
 inline constexpr std::uint16_t CF_UNTARGETED_OUTPUT = 663;
 inline constexpr std::uint16_t CW_SIMULATED = 664;
+// CS: a process needs more descriptors than its unit allows; given by the
+// check mode against the limit this build installs (#107 107-e2b).
+inline constexpr std::uint16_t CW_UNIT_LIMITS = 1015;
 inline constexpr std::uint16_t CF_PROFILE = 665;
 inline constexpr std::uint16_t CF_CHIP_NUMBER = 666;
 inline constexpr std::uint16_t CF_NOT_READ_IN_TIME = 667;
@@ -63,16 +66,20 @@ inline constexpr std::uint16_t CW_MAY_NOT_BE_READ_IN_TIME = 668;
 inline constexpr std::uint16_t CF_NAME_TOO_LONG = 669;
 // CF-670 (D-405) is withdrawn: `filter` and `clamp` are applied (D-412),
 // and the number is not used again.
-// An output on a `gpio` or `iio` channel, or on a simulator channel with
-// `scan: helper`, which no build serves yet: refused by the check mode only, so
+// An output on an `iio` channel, on a `gpio` or simulator channel with
+// `scan: helper`, or on a `gpio` channel where the build has no `gpio`
+// backend, which this build does not serve: refused by the check mode only, so
 // that such a tree is not committed; a run-time compile marks the channel not
-// run (D-305).
+// run (D-305, D-411).
 inline constexpr std::uint16_t CF_OUTPUT_NOT_SERVED = 671;
 // `invert: true` on a point of a scada-io channel, input or output: a
 // line's inversion is `active_low`, which the kernel applies to reads,
 // writes, `at_start` and the stop step alike; two inversions on one line
 // could cancel each other unseen (#664, D-363 amended).
 inline constexpr std::uint16_t CF_INVERT_ON_IO_LINE = 672;
+// An output of a `gpio` channel with an explicit `scan: every_cycle`: off the
+// platform bus a hung bus would stall the scan thread (D-411).
+inline constexpr std::uint16_t CW_OUTPUT_MAY_STALL_SCAN = 673;
 
 // The bytes of a GPIO chip label or line name field, the terminating NUL
 // included: the kernel's GPIO_MAX_NAME_SIZE (<linux/gpio.h>), which the
@@ -160,6 +167,27 @@ public:
     [[nodiscard]] Status describe_channels(
         const driver::DriverConfig& config, driver::CompiledConfig& out,
         driver::ConfigErrors& errors) const noexcept override;
+
+    // Main thread (driver::Hal::admit; #107 107-e2b). `next` is admitted when
+    // the most descriptors the process holds while serving it, having
+    // served `running` (estimate_files), fit RLIMIT_NOFILE's soft limit,
+    // which `raise_files_limit` raised to the hard one before the first
+    // call. Otherwise RESOURCE_EXHAUSTED, "io-files-short: ...", the reason
+    // a refusal names, after the ERROR `io-files-short` with ESTIMATE and
+    // LIMIT (DI 11.3). Without
+    // memory for the estimate: admitted, with a WARNING, since memory is no
+    // limit that a refusal would keep.
+    [[nodiscard]] Status admit(
+        const driver::CompiledConfig* running,
+        const driver::CompiledConfig& next) const noexcept override;
+
+    // For tests only (D-415): the limit `admit` compares with, in place of
+    // RLIMIT_NOFILE. No production code calls it: the source check
+    // `scada-io-test-only-seam` fails if a source outside a `tests/`
+    // directory names it on any line but this declaration.
+    void limit_files_for_test(std::uint64_t limit) noexcept {
+        files_limit_ = limit;
+    }
 
     // Main thread, outside the cycle. A simulator channel's lines at their
     // `at_start` level: `safe` at the output's safe state (in the shared
@@ -356,6 +384,8 @@ private:
     const iio::Sysfs* iio_;
     // The check mode's: the compile is stage 7's (CF-671).
     bool checking_ = false;
+    // A test's descriptor limit for `admit`; 0: RLIMIT_NOFILE's.
+    std::uint64_t files_limit_ = 0;
     // The reason of each `gpio` or `iio` channel's last failed open, by
     // channel (names are unique): its record is written once per change.
     // Main thread only.

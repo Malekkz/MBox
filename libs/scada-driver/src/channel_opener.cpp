@@ -41,6 +41,8 @@ namespace {
             return "gone";
         case OpenStatus::MOVING:
             return "moving";
+        case OpenStatus::REFUSED:
+            return "refused";
         case OpenStatus::NOT_TRIED:
             break;
     }
@@ -184,6 +186,15 @@ bool ChannelOpener::try_open(std::size_t index, std::int64_t now) noexcept {
         }
         return false;
     }
+    if (status == HalStatus::REFUSED) {
+        // No retry can help until the configuration or the unit changes
+        // (13.5; #675): at the maximum back-off, as ABSENT, so that a fixed
+        // unit is found without a restart; logged once while it stays.
+        entry.next_try_ns = now + max_ns;
+        slots_[index]->failed(OpenStatus::REFUSED);
+        note(index, OpenStatus::REFUSED);
+        return false;
+    }
     // FAILED, or an OK that set no state (a backend bug, taken as a
     // failure): the channel's back-off, doubling to its maximum.
     entry.next_try_ns = now + entry.backoff_ns;
@@ -235,7 +246,9 @@ std::unique_ptr<HalChannelState> ChannelOpener::adopt_handed(
     Entry& entry = entries_[index];
     if (place(index, *state, TakeOver::HANDED)) {
         entry.state = std::move(state);
-        note(index, OpenStatus::OPEN);
+        // Nothing was opened on the hardware: a consumer that counts real
+        // opens leaves WAS `handed` out (DI 11.3; SCADA's ruling on d2d-2).
+        note(index, OpenStatus::OPEN, "handed");
         return nullptr;
     }
     // Refused by its placement (D-359): its lines are released, and the
@@ -426,7 +439,31 @@ bool ChannelOpener::place(std::size_t index, HalChannelState& state,
                              take_over, may_move && !outputs,
                              may_move && outputs);
     log_placement(index, placed, {});
+    if (outputs && !placed.helper) {
+        warn_bus_may_stall(index, placed);
+    }
     return true;
+}
+
+void ChannelOpener::warn_bus_may_stall(std::size_t index,
+                                       const HalPlacement& placed) noexcept {
+    Entry& entry = entries_[index];
+    if (placed.bus == PlacementBus::NONE ||
+        placed.bus == PlacementBus::PLATFORM || entry.bus_warned) {
+        return;
+    }
+    entry.bus_warned = true;  // not again at each reopen
+    if (log_ == nullptr) {
+        return;
+    }
+    (void)log_->push(
+        LogLevel::WARNING, clock_->realtime_ns(),
+        "a channel with outputs is called on the scan thread, and its chip "
+        "is not memory-mapped: a hung bus stalls the scan, the process then "
+        "exits and every local output goes to its on_shutdown",
+        {{"MESSAGE_ID", "io-outputs-bus-may-stall"},
+         {"CHANNEL", channels_[index].name},
+         {"BUS", bus_name(placed.bus)}});
 }
 
 void ChannelOpener::log_placement(std::size_t index, const HalPlacement& placed,
@@ -470,7 +507,8 @@ std::string_view ChannelOpener::why(std::size_t index,
     return entries_[index].moved ? "moved" : reason_name(placed.reason);
 }
 
-void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {
+void ChannelOpener::note(std::size_t index, OpenStatus status,
+                         std::string_view was_given) noexcept {
     Entry& entry = entries_[index];
     if (entry.logged == status) {
         return;  // once per change, not at every retry (13.5)
@@ -480,7 +518,7 @@ void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {
     if (log_ == nullptr) {
         return;
     }
-    const LogLevel level =
+    LogLevel level =
         status == OpenStatus::OPEN ? LogLevel::INFO : LogLevel::WARNING;
     std::string_view message = "local channel opened";
     if (status == OpenStatus::FAILED) {
@@ -491,12 +529,20 @@ void ChannelOpener::note(std::size_t index, OpenStatus status) noexcept {
         message =
             "local channel's device is absent: its outputs are not "
             "driven and its tags are BAD";
+    } else if (status == OpenStatus::REFUSED) {
+        // The remedy is in the record (#675): a retry finds the same.
+        level = LogLevel::ERROR;
+        message =
+            "local channel refused by its configuration on this unit: its "
+            "outputs are not driven and its tags are BAD; fix the "
+            "configuration or the unit, then commit or restart scada-io";
     }
-    (void)log_->push(level, clock_->realtime_ns(), message,
-                     {{"MESSAGE_ID", "io-channel-open"},
-                      {"CHANNEL", channels_[index].name},
-                      {"STATE", status_name(status)},
-                      {"WAS", status_name(was)}});
+    (void)log_->push(
+        level, clock_->realtime_ns(), message,
+        {{"MESSAGE_ID", "io-channel-open"},
+         {"CHANNEL", channels_[index].name},
+         {"STATE", status_name(status)},
+         {"WAS", was_given.empty() ? status_name(was) : was_given}});
 }
 
 }  // namespace scada::driver::detail

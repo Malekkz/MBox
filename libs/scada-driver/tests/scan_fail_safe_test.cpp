@@ -354,6 +354,49 @@ TEST_F(ScanFailSafeTest, TheHostsHeartbeatTimeoutBoundsTheHold) {
     EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
 }
 
+// D-380: with the controller never read up, an AUTO order that is written
+// ends the grace of its output; the safe write follows the order's hold.
+TEST_F(ScanFailSafeTest, AWrittenAutoOrderEndsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_AUTO);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    clock_.advance(3 * SECOND_NS - 1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+    EXPECT_FALSE(lines_.lines[LAMP_LINE].level);
+}
+
+// An operator's order, and an AUTO order refused at its execution, leave
+// the grace as it is (D-380).
+TEST_F(ScanFailSafeTest, AnOperatorsOrRefusedOrderKeepsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();
+    Order lamp_on = order(OrderList::ON, SCADA_SOURCE_OPERATOR);
+    ASSERT_TRUE(link_.admit(lamp_on));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    host_.allow(false);  // check 6 fails at execution
+    Order refused = order(OrderList::ON, SCADA_SOURCE_AUTO);
+    ASSERT_TRUE(link_.admit(refused));
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    clock_.advance(GRACE_NS - 3);  // 1 ns before the grace has passed
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 0U);
+    clock_.advance(1);
+    engine().scan();
+    EXPECT_EQ(safe_writes(), 1U);
+}
+
 TEST_F(ScanFailSafeTest, ARefusedAutoOrderDoesNotSupersede) {
     seen_up();
     host_.set(true, ControlRead::DOWN);
@@ -617,6 +660,20 @@ protected:
         lines_.forbid_calls = true;
         return served;
     }
+    // An order of `source` posted and written by the helper, and a scan once
+    // its hold has passed. The caller serves what that scan posted.
+    void writes_and_outlasts_its_hold(std::uint8_t source) {
+        clock_.advance(1);
+        engine().scan();
+        Order lamp_on = order(OrderList::ON, source);
+        ASSERT_TRUE(link_.admit(lamp_on));
+        ASSERT_TRUE(serve());
+        clock_.advance(1);
+        engine().scan();  // the order posted
+        ASSERT_TRUE(serve());
+        clock_.advance(3 * SECOND_NS);
+        engine().scan();
+    }
     // Control lost: the row PENDING and its write posted to the helper.
     void write_out() {
         lines_.lines[LAMP_LINE].level = true;
@@ -697,6 +754,25 @@ TEST_F(ScanHelperFailSafeTest, ControlLostWritesTheSafeStateThroughTheHelper) {
     EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::APPLIED);
     EXPECT_EQ(failsafe(), 1);
     EXPECT_EQ(engine().counts(0).safe_writes, 1U);
+}
+
+// D-380 on a helper's channel: the order picked between two exchanges ends
+// the grace there too, and an operator's does not.
+TEST_F(ScanHelperFailSafeTest, OnlyAnAutoOrderEndsTheGrace) {
+    host_.set(true, ControlRead::DOWN);
+    engine().scan();  // taken over; a read is out
+    ASSERT_TRUE(serve());
+    writes_and_outlasts_its_hold(SCADA_SOURCE_OPERATOR);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 1U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::NONE);
+    ASSERT_TRUE(serve());
+    writes_and_outlasts_its_hold(SCADA_SOURCE_AUTO);
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_EQ(lines_.lines[LAMP_LINE].writes, 2U);
+    EXPECT_EQ(engine().fail_safe_state(0), FailSafeState::PENDING);
+    ASSERT_TRUE(serve());
+    EXPECT_EQ(safe_writes(), 1U);
 }
 
 // A safe write out when its condition ends: its late answer settles no row

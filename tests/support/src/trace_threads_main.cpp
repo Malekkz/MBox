@@ -5,7 +5,7 @@
 //
 // SIGTERM is passed on to PROGRAM. Its standard error is PROGRAM's. After the
 // end of PROGRAM it writes to standard output one line `thread` for each
-// thread that took the name, followed by one line `NUMBER FIRST`
+// thread that took the name, followed by one line `NUMBER FIRST SECOND`
 // for each of its calls, and exits with PROGRAM's exit code, or with 125 if
 // PROGRAM could not be traced or was ended by a signal.
 
@@ -67,7 +67,8 @@ int main(int argc, char** argv) {
     for (const std::vector<scada::test::ThreadCall>& thread : result.threads) {
         std::cout << "thread\n";
         for (const scada::test::ThreadCall& call : thread) {
-            std::cout << call.number << ' ' << call.first << '\n';
+            std::cout << call.number << ' ' << call.first << ' ' << call.second
+                      << '\n';
         }
     }
     std::cout << std::flush;

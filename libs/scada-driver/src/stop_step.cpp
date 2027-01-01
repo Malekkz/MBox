@@ -154,12 +154,14 @@ public:
                 std::to_string(report.not_opened + report.not_begun);
             // Not a failure: no line of theirs is on the unit (D-351).
             const std::string absent = std::to_string(report.absent);
+            const std::string refused = std::to_string(report.refused);
             (void)log_->push(LogLevel::NOTICE, clock_->realtime_ns(),
                              "stop step done",
                              {{"MESSAGE_ID", "io-safe-done"},
                               {"WRITTEN", written},
                               {"NOT_CARRIED_OUT", failed},
                               {"CHANNELS_NOT_SERVED", not_opened},
+                              {"CHANNELS_REFUSED", refused},
                               {"CHANNELS_ABSENT", absent}});
         } catch (const std::bad_alloc&) {
             return;
@@ -170,6 +172,11 @@ private:
     LogQueue* log_;
     const Clock* clock_;
 };
+
+// The STATE of `io-safe-channel` for a channel the step could not open.
+[[nodiscard]] std::string_view state_name(HalStatus opened) noexcept {
+    return opened == HalStatus::REFUSED ? "refused" : "failed";
+}
 
 // One output to write, and the result of its last try.
 struct Planned {
@@ -258,6 +265,8 @@ public:
         if (state_ == nullptr) {
             opened_ = open();
             if (opened_ != HalStatus::OK) {
+                // Only FAILED can pass later (a line still held, D-354);
+                // ABSENT and REFUSED are final (#675).
                 return opened_ == HalStatus::FAILED;
             }
         }
@@ -281,9 +290,11 @@ public:
         }
         if (state_ == nullptr && opened_ != HalStatus::OK) {
             ++report_->not_opened;
-            log_->channel(*channel_,
-                          opened_ == HalStatus::ABSENT ? "absent" : "failed",
-                          LogLevel::ERROR);
+            if (opened_ == HalStatus::REFUSED) {
+                // A failure at once (13.4; #675): no retry can help.
+                ++report_->refused;
+            }
+            log_->channel(*channel_, state_name(opened_), LogLevel::ERROR);
         }
         fail_rest();
         close();

@@ -402,6 +402,25 @@ TEST_F(ScanOrdersTest, AFailedCallKeepsTheResultOfEachLine) {
     EXPECT_EQ(counts.last_status, static_cast<std::int64_t>(HalStatus::FAILED));
 }
 
+// REFUSED is an answer of the open only (13.5; #675): a write call that
+// gives it is taken as FAILED, and its number is never published as
+// last_status.
+TEST_F(ScanOrdersTest, ARefusedWriteCallIsTakenAsFailed) {
+    lines().refusing_cycle = true;
+    lines().failing_writes = 1;
+    Order lamp = order(LAMP, OrderList::ON);
+    admit(lamp);
+    engine().scan();
+    const std::vector<detail::Outcome> taken = outcomes();
+    ASSERT_EQ(taken.size(), 1U);
+    EXPECT_NE(taken.at(0).status, SCADA_RESULT_OK);
+    EXPECT_EQ(engine().counts(0).write_failures, 1U);
+    const detail::LocalChannel* const local = engine().local(0);
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(local->devices.at(0).counts.last_status,
+              static_cast<std::int64_t>(HalStatus::FAILED));
+}
+
 // 8.10: written, not confirmed.
 TEST_F(ScanOrdersTest, AWriteOnlyTargetOnOkIsUncertainWithLocalTime) {
     Order valve_on = order(VALVE, OrderList::ON);

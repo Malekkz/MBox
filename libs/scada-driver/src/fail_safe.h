@@ -302,6 +302,20 @@ public:
     // write still.
     SCADA_RT void reopened(std::uint32_t row, std::int64_t now,
                            bool opened_at_safe) noexcept;
+    // A reload in place (d2d-2; D-404, SCADA's rulings), before the new
+    // engine's first cycle. `carry_attach`: the attach time is `from`'s, so
+    // that the grace does not start again. `carry`: row `row` takes over
+    // `from`'s row `old_row` whole: its state, condition and control read,
+    // the grace seen over, the attempts and refusals, and the condition's
+    // start, from which a changed `after` now counts. Then, where the row
+    // was APPLIED and the action of its condition changed: to `hold`,
+    // nothing is written and it stays APPLIED, journalled; to another
+    // value, it goes back to PENDING, the new value written once.
+    void carry_attach(const FailSafeTable& from) noexcept {
+        attach_ns_ = from.attach_ns_;
+    }
+    void carry(std::uint32_t row, const FailSafeTable& from,
+               std::uint32_t old_row, std::int64_t now) noexcept;
     // Scan thread, at a HANDED take-over: the hand-over requested `row`'s
     // output, a new line, at its safe value (D-404): one REPLACED record;
     // the row's state does not change (a new generation's row claims
@@ -321,7 +335,11 @@ public:
     // lost ends at once, with no write, and does not start again until
     // rule 1 or rule 2 has stopped holding. Call it before `evaluate` in
     // the same cycle, so the request supersedes the fail-safe write.
-    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now) noexcept;
+    // `source` is the request's (SCADA_SOURCE_*): an AUTO one also ends the
+    // grace of rule 3 for this output until the next `attach`, whatever its
+    // write is answered, since it proves that its controller acted (D-380).
+    SCADA_RT void order_accepted(std::uint32_t row, std::int64_t now,
+                                 std::uint8_t source) noexcept;
 
     // The write of the order `order_accepted` named was answered: anything
     // but OK takes the superseding back, so that control lost can start
@@ -358,7 +376,8 @@ private:
         FailSafeState state = FailSafeState::NONE;
         FailSafeCondition condition = FailSafeCondition::NONE;
         ControlRead control = ControlRead::UP;  // at the condition's start
-        bool seen_up = false;     // rule 3: control read UP since attach
+        // Rule 3, since attach: control read UP, or an AUTO request accepted.
+        bool grace_over = false;
         bool superseded = false;  // a request was accepted while 1, 2 hold
         std::int64_t superseded_ns = 0;  // when that request was accepted
         bool lost_armed = false;         // rules 1 and 2 hold after the grace
