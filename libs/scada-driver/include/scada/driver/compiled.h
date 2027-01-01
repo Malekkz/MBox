@@ -391,6 +391,9 @@ struct CompiledDevice {
     Pacing pacing;
     // `keepalive` (6.5); 0: off.
     std::int64_t keepalive_ns = 0;
+    // `idle_timeout` (CS 4.6): informative, the device's own idle time-out;
+    // read only for the write-list warning CW-642 (D-385). 0: none.
+    std::int64_t idle_timeout_ns = 0;
     // `identify` and `on_mismatch` (CS 4.8; 3.6), and `restart_indication`
     // (CS 4.9; 7.6), each naming a point of `points` by index (D-147).
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
