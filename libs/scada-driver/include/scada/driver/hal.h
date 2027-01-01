@@ -243,7 +243,7 @@ public:
     // loaded. Not OK refuses `next` for a limit of the process: the first
     // version ends the run (RunEnd::LIMIT_SHORT, EXIT_LIMIT); a later one is
     // refused as a reload or a generation change is, and the process keeps
-    // running (DI 0.xx). The HAL keeps no copy of either. The default admits
+    // running (DI 0.75). The HAL keeps no copy of either. The default admits
     // every configuration.
     [[nodiscard]] virtual Status admit(
         const CompiledConfig* running,

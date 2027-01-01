@@ -176,7 +176,7 @@ TEST(CheckOutput, TheTwinsAndNeighboursOfCW606AndCW608AreRefused) {
     }
 }
 
-// CW-1015 from scada-io's check (CS 0.xx; #107 107-e2b, D-414): read as a
+// CW-1015 from scada-io's check (CS 0.65; #107 107-e2b, D-415): read as a
 // warning; its CF twin and its neighbours stay outside.
 TEST(CheckOutput, CW1015IsReadAsAWarning) {
     const CheckParse read = parse("CW-1015\t\t0\t0\tm\n", 0);

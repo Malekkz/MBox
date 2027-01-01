@@ -491,30 +491,61 @@ foreach(kind IN ITEMS gpio iio)
   endif()
 endforeach()
 # The unit restricts no device today (no PrivateDevices=, DevicePolicy= or
-# ProtectKernelTunables=, 107-e2b's Q4). If it or a drop-in ever restricts
-# them, scada-io must still reach its GPIO and IIO devices: then both
-# DeviceAllow= lines are required.
+# ProtectKernelTunables=, 107-e2b's Q4). scada-io must reach its GPIO and
+# IIO devices whatever a drop-in adds (the systems reviewer's conditions on
+# PR 693, D-415):
+# - PrivateDevices=yes is refused outright, in the unit or any drop-in: it
+#   gives a private /dev with no gpiochip or iio nodes, which DeviceAllow=
+#   cannot bring back;
+# - ProtectKernelTunables=yes is refused: it makes /sys read-only, and an
+#   IIO device is written through sysfs;
+# - any DeviceAllow= line turns the allow-list on, even under
+#   DevicePolicy=auto, as DevicePolicy=closed or strict does: then both
+#   `DeviceAllow=char-gpiochip rw` and `DeviceAllow=char-iio rw` are
+#   required (iio always: this check cannot know whether a tree uses it).
 set(io_unit_files "${STAGE}/${UNITDIR}/scada-io.service")
 foreach(dropin IN LISTS io_dropins)
   list(APPEND io_unit_files "${STAGE}/${UNITDIR}/scada-io.service.d/${dropin}")
 endforeach()
+# Read in systemd's order (the unit, then its drop-ins sorted), each value
+# lower-cased, since systemd takes a boolean or a policy in any case (the
+# systems reviewer on PR 693: `PrivateDevices=Yes` is yes); an empty
+# `DeviceAllow=` empties the list before it, as systemd does.
 set(io_restricts FALSE)
 set(io_allowed "")
 foreach(path IN LISTS io_unit_files)
-  if(EXISTS "${path}")
-    file(STRINGS "${path}" restricting
-      REGEX "^(PrivateDevices=(yes|true|on|1)|DevicePolicy=(closed|strict))$")
-    if(restricting)
-      set(io_restricts TRUE)
-    endif()
-    file(STRINGS "${path}" allowed REGEX "^DeviceAllow=")
-    list(APPEND io_allowed ${allowed})
+  if(NOT EXISTS "${path}")
+    continue()
   endif()
+  file(STRINGS "${path}" settings
+    REGEX "^(PrivateDevices|ProtectKernelTunables|DevicePolicy|DeviceAllow)=")
+  foreach(line IN LISTS settings)
+    string(FIND "${line}" "=" equals)
+    string(SUBSTRING "${line}" 0 ${equals} key)
+    math(EXPR value_start "${equals} + 1")
+    string(SUBSTRING "${line}" ${value_start} -1 value)
+    string(STRIP "${value}" value)
+    string(TOLOWER "${value}" lowered)
+    if(key MATCHES "^(PrivateDevices|ProtectKernelTunables)$"
+       AND lowered MATCHES "^(yes|true|on|1)$")
+      message(SEND_ERROR "scada-io's unit may not set ${line}: it hides its "
+        "GPIO or IIO devices (D-415)")
+    elseif(key STREQUAL "DevicePolicy" AND lowered MATCHES "^(closed|strict)$")
+      set(io_restricts TRUE)
+    elseif(key STREQUAL "DeviceAllow")
+      set(io_restricts TRUE)
+      if(value STREQUAL "")
+        set(io_allowed "")
+      else()
+        list(APPEND io_allowed "DeviceAllow=${value}")
+      endif()
+    endif()
+  endforeach()
 endforeach()
 if(io_restricts)
   foreach(line IN ITEMS "DeviceAllow=char-gpiochip rw" "DeviceAllow=char-iio rw")
     if(NOT line IN_LIST io_allowed)
-      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4)")
+      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4, D-415)")
     endif()
   endforeach()
 endif()

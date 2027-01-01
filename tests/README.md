@@ -190,6 +190,27 @@ with `SCADA_REQUIRE_GPIO_SIM=1`, which makes a missing module or chip fail
 the test instead of skipping it (decision D-348). A self-hosted runner
 must not load it.
 
+`scada-io-gpio-sim-outputs-root-test` needs the same. It runs `scada-io` and
+`scada-io-safe` with outputs on such a chip (#107 slice 107-g3d-2, D-411).
+Its tests of the stop, of a line replaced or moved to another channel, and of
+the stop step after a crash run the program under `scada-trace-lines`
+(ptrace), which a sanitizer or a cross build does not have; those tests are
+left out there. `order_violations` (`integration/line_order.h`) checks the
+records: the safe write before the line is given up, the release before the
+next request, one configuration of a held line.
+
+`scada-io-gpio-sim-order-root-test` needs the same and is the **negative
+control** of those checks. It runs `scada-gpio-line-order`, a test program that
+is never installed, which takes and gives up a line in the right order and in
+two wrong ones. The same tracer and checker must report each wrong one.
+`scada-line-order-unit-test` checks the checker on records written by hand, and
+`scada-trace-lines-test` how the tracer ends; neither needs `gpio-sim`.
+
+The `gpio-sim` tests do not run under asan-ubsan or tsan: the pipeline does not
+load the module in those jobs, so they are skipped there. The `gpio` backend's
+logic runs under both on a kernel that the unit tests make up
+(`libs/scada-io/tests/gpio_*_test.cpp`).
+
 `scada-io-gpio-board-root-test` has the labels `root` and `board` too: it
 runs `scada-io` with `scan: auto` on a real GPIO expander off the platform
 bus (I2C, SPI or USB), which `gpio-sim` cannot give, and checks that the

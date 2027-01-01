@@ -650,6 +650,8 @@ ScanCounts ScanEngine::counts(std::size_t index) const noexcept {
         .slow_calls = counters.slow_calls.load(std::memory_order_relaxed),
         .scan_slow_calls =
             counters.scan_slow_calls.load(std::memory_order_relaxed),
+        .scan_slow_unarmed =
+            counters.scan_slow_unarmed.load(std::memory_order_relaxed),
         .stray_samples = counters.stray_samples.load(std::memory_order_relaxed),
         .missing_samples =
             counters.missing_samples.load(std::memory_order_relaxed),
@@ -686,6 +688,12 @@ SCADA_RT void ScanEngine::note_call(Channel& channel,
     }
     channel.counters->scan_slow_calls.fetch_add(1, std::memory_order_relaxed);
     keep_max(channel.counters->slow_max_ns, duration_ns);
+    if (!(slow_rule_armed_ && channel.movable)) {
+        // The stored `slow_rule_armed`'s condition, at this call (#685): a
+        // kept channel's calls and those after a failed move count here.
+        channel.counters->scan_slow_unarmed.fetch_add(
+            1, std::memory_order_relaxed);
+    }
     if (!slow_rule_armed_ || !(channel.movable || channel.kept)) {
         return;
     }

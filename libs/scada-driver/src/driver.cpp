@@ -686,7 +686,7 @@ private:
                                        Status& failure) noexcept;
     std::optional<RunEnd> retry_step(std::int64_t now,
                                      Status& failure) noexcept;
-    // A load past its checks, admitted by the HAL (DI 0.xx), then refused
+    // A load past its checks, admitted by the HAL (DI 0.75), then refused
     // or run (`run_loaded`).
     std::optional<RunEnd> admit_and_run(std::int64_t now,
                                         detail::LoadResult result,
@@ -979,7 +979,7 @@ private:
     // After a start: the recovery's record, and the held file let go.
     void reload_settled() noexcept;
     void reload_loaded(detail::LoadResult result) noexcept;
-    // The HAL's admission of a loaded version (DI 0.xx), `running` being
+    // The HAL's admission of a loaded version (DI 0.75), `running` being
     // the configuration served or null; OK when there is no HAL or nothing
     // was loaded.
     [[nodiscard]] Status admit_loaded(
@@ -1225,6 +1225,10 @@ private:
                                      std::span<detail::OrderLink* const> links,
                                      std::uint64_t epoch,
                                      std::vector<detail::ScanBegin>& out);
+    // `control_attach_grace` of `config` as the scan's fail-safe table takes
+    // it, counted from the making of the scan's first engine.
+    [[nodiscard]] std::int64_t scan_grace_ns(
+        const CompiledConfig& config) const noexcept;
     [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
                                          std::optional<std::uint16_t> owner,
                                          detail::ScanBegin& out);
@@ -1415,6 +1419,9 @@ private:
     std::int64_t applied_ns_ = 0;
     // When the process attached to the generation, by `clock_`.
     std::int64_t attached_ns_ = 0;
+    // What of `control_attach_grace` the load had used when the scan's first
+    // engine was given it; a rebuild keeps that engine's attach (D-404).
+    std::int64_t grace_used_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
     // The connections the workers kept at the last stop of a generation
@@ -2483,11 +2490,15 @@ Status Driver::Impl::begin_local() noexcept {
     }
     // The grace runs from the attach (8.13.2, rule 3): the load since then
     // is a part of it.
-    const std::int64_t attached_for = clock_->monotonic_ns() - attached_ns_;
-    scan->begin(std::move(begins),
-                std::max<std::int64_t>(
-                    config_->control_attach_grace_ns - attached_for, 0));
+    grace_used_ns_ = clock_->monotonic_ns() - attached_ns_;
+    scan->begin(std::move(begins), scan_grace_ns(*config_));
     return {};
+}
+
+std::int64_t Driver::Impl::scan_grace_ns(
+    const CompiledConfig& config) const noexcept {
+    return std::max<std::int64_t>(
+        config.control_attach_grace_ns - grace_used_ns_, 0);
 }
 
 Status Driver::Impl::scan_begins(const CompiledConfig& config,
@@ -3396,7 +3407,7 @@ detail::ChannelEnd Driver::Impl::new_version_end(
     if (hal_ != nullptr) {
         // The HAL's admission, before D-404's step 0: a version the process
         // cannot run cannot be used, and every output takes its on_shutdown
-        // (13.5's rule for a file that cannot be used; DI 0.xx).
+        // (13.5's rule for a file that cannot be used; DI 0.75).
         if (const Status admitted =
                 hal_->admit(config_, *result->loaded.config);
             !admitted.ok()) {
@@ -4688,7 +4699,7 @@ void Driver::Impl::reload_loaded(detail::LoadResult result) noexcept {
         refuse_reload(reason);
         return;
     }
-    // The HAL's admission, before the plan and the build (DI 0.xx): the
+    // The HAL's admission, before the plan and the build (DI 0.75): the
     // running configuration stays.
     if (const Status admitted = admit_loaded(config_, result); !admitted.ok()) {
         refuse_reload(admitted.message());
@@ -5091,9 +5102,9 @@ std::optional<RunEnd> Driver::Impl::rebuild_local(
         if (settings_.local_rebuild_fault && settings_.local_rebuild_fault()) {
             begins.clear();  // tests only: a build the scan thread fails
         }
-        made = scan_->start_rebuild(target.channels, std::move(begins),
-                                    std::move(carry),
-                                    target.io_priority.value_or(0), nullptr);
+        made = scan_->start_rebuild(
+            target.channels, std::move(begins), std::move(carry),
+            target.io_priority.value_or(0), nullptr, scan_grace_ns(target));
     }
     if (!made.ok()) {
         // The scan is paused with its lines given up: no way back but the
@@ -6693,7 +6704,7 @@ std::optional<RunEnd> Driver::Impl::admit_and_run(std::int64_t now,
                                                   detail::LoadResult result,
                                                   Status& failure) noexcept {
     // The HAL's admission, before anything of the version is used
-    // (DI 0.xx): the first version refused ends the run; a later one, after
+    // (DI 0.75): the first version refused ends the run; a later one, after
     // a generation change, is refused and waited past.
     if (const Status admitted =
             admit_loaded(served_once_ ? config_ : nullptr, result);

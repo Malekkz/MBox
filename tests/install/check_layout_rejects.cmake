@@ -3,7 +3,8 @@
 # The change is one of:
 # - DELETE: a regular expression; the matching lines of FILE are removed;
 # - APPEND: a line added at the end of FILE; `<semicolon>` in it stands for
-#   `;`, which a CMake list cannot carry;
+#   `;`, which a CMake list cannot carry, and `<newline>` ends a line, for
+#   several lines at once;
 # - REMOVE: FILE itself is removed (any value);
 # - CREATE: FILE, which must not exist, is created holding this line;
 # - CHMOD: FILE's mode is set to this octal mode (`chmod`, POSIX);
@@ -68,6 +69,7 @@ if(DELETE AND removed EQUAL 0)
 endif()
 if(APPEND)
   string(REPLACE "<semicolon>" ";" appended "${APPEND}")
+  string(REPLACE "<newline>" "\n" appended "${appended}")
   string(APPEND edited "${appended}\n")
 endif()
 if(DELETE OR APPEND)
