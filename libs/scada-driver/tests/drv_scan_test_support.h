@@ -85,6 +85,10 @@ struct ScanTestOptions {
     std::string fail_local_rebuild;
     // `--hold-moves PATH`: no move to a helper is finished while PATH exists.
     std::string hold_moves;
+    // `--input-file PATH`: while PATH holds "LINE LEVEL", that test line
+    // reads LEVEL (0 or 1), looked at every few milliseconds (#687's tests,
+    // an input changed after a reload).
+    std::string input_file;
     // `--fail-local-record PATH`: the record of a local reload in place
     // counts as failed while PATH exists (C++'s condition 6; d2d-2).
     std::string fail_local_record;
@@ -241,6 +245,13 @@ public:
 
     // Prints the `scan-test:` line, as the destructor does.
     void print_counts() const;
+    // Any thread: from the next read on, test line `line` reads `level`
+    // (`--input-file`). The reading thread sets the line itself, so no
+    // line is written from two threads.
+    void force_input(std::int32_t line, bool level) noexcept {
+        forced_level_.store(level, std::memory_order_relaxed);
+        forced_line_.store(line, std::memory_order_release);
+    }
 
 private:
     // The state a call is given, unwrapped; counts a call on a state that
@@ -270,6 +281,8 @@ private:
     // `--gone-at-held-write`, until it has answered GONE once.
     mutable std::atomic<bool> gone_armed_;
     bool reconfigure_same_;
+    mutable std::atomic<std::int32_t> forced_line_{-1};
+    mutable std::atomic<bool> forced_level_{false};
     // The thread that made the HAL, `main`'s: the one that holds the lines
     // across a generation change. Set once, before any other thread runs.
     std::thread::id main_thread_;

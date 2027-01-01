@@ -1225,6 +1225,10 @@ private:
                                      std::span<detail::OrderLink* const> links,
                                      std::uint64_t epoch,
                                      std::vector<detail::ScanBegin>& out);
+    // `control_attach_grace` of `config` as the scan's fail-safe table takes
+    // it, counted from the making of the scan's first engine.
+    [[nodiscard]] std::int64_t scan_grace_ns(
+        const CompiledConfig& config) const noexcept;
     [[nodiscard]] Status resolve_outputs(const CompiledChannel& channel,
                                          std::optional<std::uint16_t> owner,
                                          detail::ScanBegin& out);
@@ -1415,6 +1419,9 @@ private:
     std::int64_t applied_ns_ = 0;
     // When the process attached to the generation, by `clock_`.
     std::int64_t attached_ns_ = 0;
+    // What of `control_attach_grace` the load had used when the scan's first
+    // engine was given it; a rebuild keeps that engine's attach (D-404).
+    std::int64_t grace_used_ns_ = 0;
     // The configuration left, until the new generation's `config_hash` is
     // known (`reuse_kept`), and the start log's context of the one running.
     // The connections the workers kept at the last stop of a generation
@@ -2483,11 +2490,15 @@ Status Driver::Impl::begin_local() noexcept {
     }
     // The grace runs from the attach (8.13.2, rule 3): the load since then
     // is a part of it.
-    const std::int64_t attached_for = clock_->monotonic_ns() - attached_ns_;
-    scan->begin(std::move(begins),
-                std::max<std::int64_t>(
-                    config_->control_attach_grace_ns - attached_for, 0));
+    grace_used_ns_ = clock_->monotonic_ns() - attached_ns_;
+    scan->begin(std::move(begins), scan_grace_ns(*config_));
     return {};
+}
+
+std::int64_t Driver::Impl::scan_grace_ns(
+    const CompiledConfig& config) const noexcept {
+    return std::max<std::int64_t>(
+        config.control_attach_grace_ns - grace_used_ns_, 0);
 }
 
 Status Driver::Impl::scan_begins(const CompiledConfig& config,
@@ -5091,9 +5102,9 @@ std::optional<RunEnd> Driver::Impl::rebuild_local(
         if (settings_.local_rebuild_fault && settings_.local_rebuild_fault()) {
             begins.clear();  // tests only: a build the scan thread fails
         }
-        made = scan_->start_rebuild(target.channels, std::move(begins),
-                                    std::move(carry),
-                                    target.io_priority.value_or(0), nullptr);
+        made = scan_->start_rebuild(
+            target.channels, std::move(begins), std::move(carry),
+            target.io_priority.value_or(0), nullptr, scan_grace_ns(target));
     }
     if (!made.ok()) {
         // The scan is paused with its lines given up: no way back but the
