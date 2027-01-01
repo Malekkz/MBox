@@ -510,8 +510,12 @@ endforeach()
 # Read in systemd's order (the unit, then its drop-ins sorted), each value
 # lower-cased, since systemd takes a boolean or a policy in any case (the
 # systems reviewer on PR 693: `PrivateDevices=Yes` is yes); an empty
-# `DeviceAllow=` empties the list before it, as systemd does.
-set(io_restricts FALSE)
+# `DeviceAllow=` empties the list before it, as systemd does. Whether the
+# unit restricts devices is read from the final state (the systems
+# reviewer's nit on PR 693): the last DevicePolicy= given, and whether any
+# DeviceAllow= line is left; a list emptied with nothing after it is no
+# allow-list, and restricts nothing.
+set(io_policy_restricts FALSE)
 set(io_allowed "")
 foreach(path IN LISTS io_unit_files)
   if(NOT EXISTS "${path}")
@@ -530,10 +534,13 @@ foreach(path IN LISTS io_unit_files)
        AND lowered MATCHES "^(yes|true|on|1)$")
       message(SEND_ERROR "scada-io's unit may not set ${line}: it hides its "
         "GPIO or IIO devices (D-415)")
-    elseif(key STREQUAL "DevicePolicy" AND lowered MATCHES "^(closed|strict)$")
-      set(io_restricts TRUE)
+    elseif(key STREQUAL "DevicePolicy")
+      if(lowered MATCHES "^(closed|strict)$")
+        set(io_policy_restricts TRUE)
+      else()
+        set(io_policy_restricts FALSE)
+      endif()
     elseif(key STREQUAL "DeviceAllow")
-      set(io_restricts TRUE)
       if(value STREQUAL "")
         set(io_allowed "")
       else()
@@ -542,7 +549,7 @@ foreach(path IN LISTS io_unit_files)
     endif()
   endforeach()
 endforeach()
-if(io_restricts)
+if(io_policy_restricts OR io_allowed)
   foreach(line IN ITEMS "DeviceAllow=char-gpiochip rw" "DeviceAllow=char-iio rw")
     if(NOT line IN_LIST io_allowed)
       message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4, D-415)")

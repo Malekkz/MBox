@@ -792,10 +792,11 @@ scada_add_test(scada-io-unit-root-test KIND integration
     "SCADA_CMAKE_COMMAND=${CMAKE_COMMAND}"
     "SCADA_BUILD_DIR=${CMAKE_BINARY_DIR}"
   # `.systemd` is the root test; `.others` holds the drop-in's text test,
-  # which needs neither root nor systemd. The limit is a first bound until
-  # the pipeline's figures set it by D-270's rule.
+  # which needs neither root nor systemd. `.systemd`'s limit by D-270's rule,
+  # max(120, 2.4 x the longest CI time), rounded up to 30 s: 9.04 s
+  # (ARM64) and 8.97 s (x86-64) in PR 695's CI give 21.7 s, so 120 s.
   SHARES
-    systemd "IoUnit" 180
+    systemd "IoUnit" 120
   TIMEOUT 60)
 target_include_directories(scada-io-unit-root-test PRIVATE
   ${PROJECT_SOURCE_DIR}/libs/scada-driver/tests)
