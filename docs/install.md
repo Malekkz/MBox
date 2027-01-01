@@ -246,6 +246,22 @@ Empty, the default: no drop-in, and `scada-io` opens only what its own
 user and groups may. The unit restricts no device, so no `DeviceAllow=`
 is needed.
 
+A drop-in of your own must keep those devices reachable. The install
+layout test refuses a unit that breaks one of these rules (D-415):
+
+- No `PrivateDevices=yes`: it gives the service a private `/dev` with no
+  `gpiochip` or IIO nodes, which `DeviceAllow=` cannot bring back.
+- No `ProtectKernelTunables=yes`: it makes `/sys` read-only, and an IIO
+  device is written through sysfs.
+- Any `DeviceAllow=` line turns systemd's device allow-list on, even under
+  `DevicePolicy=auto`, as `DevicePolicy=closed` or `strict` does. With any
+  of them, add both lines:
+
+  ```
+  DeviceAllow=char-gpiochip rw
+  DeviceAllow=char-iio rw
+  ```
+
 #### Required for a real-time unit: the kernel setting for locked pages
 
 `scada-io` locks its memory, and its scan takes no page fault only if

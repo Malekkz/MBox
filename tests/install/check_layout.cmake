@@ -491,9 +491,18 @@ foreach(kind IN ITEMS gpio iio)
   endif()
 endforeach()
 # The unit restricts no device today (no PrivateDevices=, DevicePolicy= or
-# ProtectKernelTunables=, 107-e2b's Q4). If it or a drop-in ever restricts
-# them, scada-io must still reach its GPIO and IIO devices: then both
-# DeviceAllow= lines are required.
+# ProtectKernelTunables=, 107-e2b's Q4). scada-io must reach its GPIO and
+# IIO devices whatever a drop-in adds (the systems reviewer's conditions on
+# PR 693, D-415):
+# - PrivateDevices=yes is refused outright, in the unit or any drop-in: it
+#   gives a private /dev with no gpiochip or iio nodes, which DeviceAllow=
+#   cannot bring back;
+# - ProtectKernelTunables=yes is refused: it makes /sys read-only, and an
+#   IIO device is written through sysfs;
+# - any DeviceAllow= line turns the allow-list on, even under
+#   DevicePolicy=auto, as DevicePolicy=closed or strict does: then both
+#   `DeviceAllow=char-gpiochip rw` and `DeviceAllow=char-iio rw` are
+#   required (iio always: this check cannot know whether a tree uses it).
 set(io_unit_files "${STAGE}/${UNITDIR}/scada-io.service")
 foreach(dropin IN LISTS io_dropins)
   list(APPEND io_unit_files "${STAGE}/${UNITDIR}/scada-io.service.d/${dropin}")
@@ -502,19 +511,24 @@ set(io_restricts FALSE)
 set(io_allowed "")
 foreach(path IN LISTS io_unit_files)
   if(EXISTS "${path}")
-    file(STRINGS "${path}" restricting
-      REGEX "^(PrivateDevices=(yes|true|on|1)|DevicePolicy=(closed|strict))$")
-    if(restricting)
+    file(STRINGS "${path}" refused
+      REGEX "^(PrivateDevices|ProtectKernelTunables)=(yes|true|on|1)$")
+    foreach(line IN LISTS refused)
+      message(SEND_ERROR "scada-io's unit may not set ${line}: it hides its "
+        "GPIO or IIO devices (D-415)")
+    endforeach()
+    file(STRINGS "${path}" restricting REGEX "^DevicePolicy=(closed|strict)$")
+    file(STRINGS "${path}" allowed REGEX "^DeviceAllow=")
+    if(restricting OR allowed)
       set(io_restricts TRUE)
     endif()
-    file(STRINGS "${path}" allowed REGEX "^DeviceAllow=")
     list(APPEND io_allowed ${allowed})
   endif()
 endforeach()
 if(io_restricts)
   foreach(line IN ITEMS "DeviceAllow=char-gpiochip rw" "DeviceAllow=char-iio rw")
     if(NOT line IN_LIST io_allowed)
-      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4)")
+      message(SEND_ERROR "scada-io's unit restricts devices without ${line} (107-e2b's Q4, D-415)")
     endif()
   endforeach()
 endif()

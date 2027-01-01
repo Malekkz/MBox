@@ -110,8 +110,13 @@ set(rejected_cases
   "io-scheduler-in-unit|${unitdir}/scada-io.service|APPEND|CPUSchedulingPolicy=fifo"
   "io-scheduler-in-dropin|${unitdir}/scada-io.service.d/stop.conf|APPEND|CPUSchedulingPriority=50"
   "io-sysctl-missing|usr/share/scada/sysctl.d/50-scada-io.conf|REMOVE|1"
-  # A unit that restricts devices must allow scada-io's back (Q4 of 107-e2).
+  # A unit that restricts devices must allow scada-io's back (Q4 of 107-e2;
+  # the systems reviewer's conditions on PR 693, D-415).
   "io-private-devices|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes"
+  "io-private-devices-with-allow|${unitdir}/scada-io.service.d/stop.conf|APPEND|PrivateDevices=yes<newline>DeviceAllow=char-gpiochip rw<newline>DeviceAllow=char-iio rw"
+  "io-protect-kernel-tunables|${unitdir}/scada-io.service|APPEND|ProtectKernelTunables=yes"
+  "io-device-allow-serial-only|${unitdir}/scada-io.service.d/environment.conf|APPEND|DeviceAllow=char-ttyS rw"
+  "io-device-allow-without-iio|${unitdir}/scada-io.service|APPEND|DeviceAllow=char-gpiochip rw"
   "io-device-policy-closed|${unitdir}/scada-io.service|APPEND|DevicePolicy=closed"
   "io-group-without-option|${unitdir}/scada-io.service.d/gpio-group.conf|CREATE|[Service]<newline>SupplementaryGroups=gpio"
   # No installed unit or drop-in names the simulator state (D-309).

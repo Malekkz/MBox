@@ -177,7 +177,10 @@ public:
         const driver::CompiledConfig* running,
         const driver::CompiledConfig& next) const noexcept override;
 
-    // Tests: the limit `admit` compares with, in place of RLIMIT_NOFILE.
+    // For tests only (D-415): the limit `admit` compares with, in place of
+    // RLIMIT_NOFILE. No production code calls it: the source check
+    // `scada-io-test-only-seam` fails if a source outside a `tests/`
+    // directory names it on any line but this declaration.
     void limit_files_for_test(std::uint64_t limit) noexcept {
         files_limit_ = limit;
     }
