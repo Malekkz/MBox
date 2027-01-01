@@ -324,10 +324,11 @@ public:
                            RegionRefusal& latest_tags);
 
     // Whether the retained values of `owner` reach the disk (tag database
-    // 12; D-402): `failing` from a failed write of its newest file until a
-    // write of it succeeds, and the writes of its files that failed since
-    // this keeper was opened. Nothing failed for an owner never written,
-    // and without a retain directory.
+    // 12; D-402): `failing` from a failed write of its newest file, or a
+    // write whose result the writer lost, until a write of it succeeds; and
+    // those writes since this keeper was opened. Nothing failed for an
+    // owner never written. Without a retain directory nothing reaches a
+    // disk: `failing` always, with no write counted.
     struct Health {
         bool failing = false;
         std::uint64_t write_failures = 0;
@@ -650,6 +651,8 @@ private:
     AliveTable alive_;
     BootId alive_loaded_boot_{};  // of the alive file found at start
     bool alive_pending_ = false;  // handed to the writer, no result yet
+    // The record that no retain directory was given, said once (D-402).
+    bool not_kept_reported_ = false;
     bool alive_failing_ = false;  // the last write failed and was reported
     std::uint64_t alive_failures_ = 0;
     // The processes the last check stamped, for the stamp at a stop.

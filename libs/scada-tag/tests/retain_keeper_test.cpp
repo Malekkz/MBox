@@ -3471,6 +3471,33 @@ TEST_F(RetainHealth, AGenerationChangeKeepsTheState) {
     EXPECT_TRUE(reads("web", false, 0));
 }
 
+// Without a retain directory nothing reaches a disk: every process reads
+// failing, GOOD, with no write counted, and scada-tagd says why once
+// (SCADA's condition on PR 653; D-402).
+TEST_F(RetainHealth, WithoutARetainDirectoryEveryProcessIsFailing) {
+    use_retain_dir({});
+    start_host(health_set());
+    const Attached io_owner = attached("io");
+    ASSERT_NE(io_owner, nullptr);
+    write(*io_owner, "plant.mode", SCADA_TYPE_INT64, VALUE_5);
+    std::vector<RetainProblem> problems;
+    for (int each = 0; each < 2; ++each) {
+        for (CheckReport report : {round(scada::monotonic_ns()),
+                                   host().check(scada::monotonic_ns())}) {
+            problems.insert(problems.end(), report.retain_problems.begin(),
+                            report.retain_problems.end());
+        }
+    }
+    EXPECT_TRUE(reads("io", true, 0));
+    EXPECT_TRUE(reads("web", true, 0));
+    const auto said =
+        std::ranges::count_if(problems, [](const RetainProblem& problem) {
+            return problem.subject == "retain directory" &&
+                   problem.kind == RetainProblemKind::WRITE_FAILED;
+        });
+    EXPECT_EQ(said, 1) << "the record is said once";
+}
+
 // Each failed write is counted, not each episode: two writes that fail are
 // two, and io stays failing between them.
 TEST_F(RetainHealth, EachFailedWriteIsCounted) {
