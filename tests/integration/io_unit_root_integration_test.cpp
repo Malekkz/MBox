@@ -332,10 +332,13 @@ public:
         if (required != nullptr && std::string_view(required) == "1") {
             if (!why.empty()) {
                 ADD_FAILURE() << why << " (SCADA_REQUIRE_SYSTEMD=1)";
+                return;
             }
-            return;
+        } else {
+            scada::test::skip_program_if(!why.empty(), why);
         }
-        scada::test::skip_program_if(!why.empty(), why);
+        // Staged whether or not systemd was required: the pipeline requires
+        // it, and its first run found the tree left unstaged.
         if (why.empty()) {
             stage_tree();
         }
@@ -830,10 +833,16 @@ private:
         file->config_hash = meta.config_hash;
         file->sources = {"cmd"};
         for (scada::conf::OutputAuthority& authority : file->authority) {
-            authority.at.file = "drivers/io/c1.yaml";
+            // The file expanded_of parsed the tree as, as the scan fixture
+            // names it.
+            authority.at.file = "drivers/modbus/c1.yaml";
             authority.at.line = 1;
             authority.at.column = 1;
         }
+        // The settings scada-conf resolves for every process, as the scan
+        // fixture gives them (CS 13.5; DI 8.13.2, rule 3).
+        file->process_settings.generation_change_limit = "5s";
+        file->process_settings.control_attach_grace = "60s";
         file->process_settings.io_priority = "2";
         file->process_settings.scan_period = "10ms";
         ASSERT_TRUE(scada::conf::resolve_process_settings(
