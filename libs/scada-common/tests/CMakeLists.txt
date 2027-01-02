@@ -1,6 +1,7 @@
 scada_add_test(scada-common-unit-test KIND unit
   SOURCES
     clock_test.cpp
+    core_dump_test.cpp
     fd_test.cpp
     json_strings_test.cpp
     large_allocator_test.cpp

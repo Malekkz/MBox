@@ -8,7 +8,9 @@
 //                     setuid(0) do
 //   exit <n>          exits with status n
 //   abort             ends by SIGABRT
-//   spin              uses CPU until RLIMIT_CPU ends it
+//   spin              uses CPU until RLIMIT_CPU's soft limit ends it
+//   spin-ignoring-xcpu  ignores SIGXCPU and uses CPU until the hard limit
+//                     ends it
 //   sleep             waits until it is killed
 //   allocate          allocates and touches memory until it fails; exits 3
 //   flood <n>         writes n bytes to standard output
@@ -272,6 +274,25 @@ void write_all(int descriptor, std::uint64_t bytes) {
     }
 }
 
+[[noreturn]] void spin() {
+    volatile std::uint64_t counter = 0;
+    while (true) {
+        counter = counter + 1;
+    }
+}
+
+// A child that ignores the soft CPU limit's SIGXCPU: only the hard limit's
+// SIGKILL ends it (D-418). Returns only if the signal cannot be ignored.
+int spin_ignoring_xcpu() {
+    struct sigaction ignore {};
+    ignore.sa_handler = ignore_handler();
+    // NOLINTNEXTLINE(misc-include-cleaner): SIGXCPU is from <csignal>, which the check does not map
+    if (::sigaction(SIGXCPU, &ignore, nullptr) != 0) {
+        return BAD_USE;
+    }
+    spin();
+}
+
 int allocate() {
     std::vector<std::vector<char>> kept;
     try {
@@ -304,10 +325,10 @@ int main(int argc, char** argv, char** environment) {
         std::abort();
     }
     if (mode == "spin") {
-        volatile std::uint64_t counter = 0;
-        while (true) {
-            counter = counter + 1;
-        }
+        spin();
+    }
+    if (mode == "spin-ignoring-xcpu") {
+        return spin_ignoring_xcpu();
     }
     if (mode == "sleep") {
         wait_forever();

@@ -4,6 +4,7 @@ scada_add_library(scada-common
   SOURCES
     src/clock.cpp
     src/config_id_stream.cpp
+    src/core_dump.cpp
     src/fd.cpp
     src/json_strings.cpp
     src/log_sinks.cpp

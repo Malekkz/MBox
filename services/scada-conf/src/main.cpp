@@ -5,6 +5,7 @@
 // - `--recover` and `--observe`: the boot oneshots, run as root by their
 //   units.
 
+#include "scada/common/core_dump.h"
 #include "scada/common/log.h"
 #include "scada/common/result.h"
 #include "scada/common/thread_policy.h"
@@ -14,6 +15,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <iostream>
@@ -21,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -46,6 +49,16 @@ constexpr std::string_view USAGE =
 constexpr std::chrono::seconds LOG_FLUSH_WAIT{5};
 
 int validation_child(std::span<char*> options) {
+    // Its CPU limit ends it with SIGXCPU, which must start no core_pattern
+    // helper (D-418).
+    if (!scada::forbid_core_dump().ok()) {
+        const int error = errno;
+        std::cerr << "scada-conf --validate-child: it could not be made "
+                     "non-dumpable: "
+                  << std::generic_category().message(error) << '\n';
+        // 2: it could not run.
+        return scada::conf::ChildExit{}.status;
+    }
     const std::vector<std::string> arguments(options.begin(), options.end());
     const scada::conf::ChildExit ended = scada::conf::validation_child_main(
         arguments, scada::confchild::INPUT_FD, STDOUT_FILENO);

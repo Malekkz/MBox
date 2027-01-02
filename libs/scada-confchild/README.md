@@ -25,7 +25,8 @@ in the child takes down the child, not the caller. It links
   2. makes itself a process group, empties its signal mask, sets every
      signal's disposition to default, and changes to `/`;
   3. sets RLIMIT_CORE 0, NPROC 1, FSIZE, NOFILE, CPU and DATA, each soft
-     equal to hard (no data limit is accepted in a sanitizer build only, a
+     equal to hard but CPU, whose hard limit is one second past its soft
+     one (D-418) (no data limit is accepted in a sanitizer build only, a
      build setting; every other build refuses it);
   4. `setgroups(0)`, `setgid`, `setuid` to the check user (skipped in a test
      build);
@@ -81,13 +82,14 @@ in the child takes down the child, not the caller. It links
 
   | How it ended | Words |
   | --- | --- |
-  | SIGXCPU, or a SIGKILL the parent did not send within 250 ms of the CPU limit (soft = hard ends with SIGKILL; `wait4` scales its times from tick samples, more than 50 ms short on a loaded machine) | it exceeded its CPU limit of N s |
+  | SIGXCPU: the soft CPU limit, N s, whatever CPU time `wait4` reports (the kernel counts the limit on tick samples; `wait4` can be a third short of it on a loaded machine; D-418) | it exceeded its CPU limit of N s |
   | SIGXFSZ | it tried to write a file |
   | The wall-clock limit, before or after exec | it ran past its wall-clock limit of N s |
   | More output than its limit | it wrote more than N bytes to its standard output |
   | The host lock held by another past the wait | it could not start: another check is running |
   | A set-up step failed | it could not start: <step> (<errno text>) |
   | Out of memory | as the program ends: a signal (SIGABRT from an uncaught `std::bad_alloc`, SIGSEGV) or an exit status |
+  | A SIGKILL the parent did not send: the hard CPU limit, N + 1 s, for a child that caught, ignored or blocked SIGXCPU; the out-of-memory killer; another process | it ended by signal 9 |
   | Another signal | it ended by signal N |
   | An exit | it exited with status N |
 
