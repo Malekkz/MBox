@@ -5,10 +5,12 @@
 
 #include "output_values.h"
 #include "point_types.h"
+#include "scada/conf/defaults.h"
 #include "scada/conf/diagnostic.h"
 #include "scada/conf/expand.h"
 #include "scada/conf/node.h"
 #include "scada/conf/references.h"
+#include "scada/conf/scalar.h"
 #include "scada/conf/tree.h"
 #include "tag_names.h"
 #include "tree_reader.h"
@@ -55,6 +57,7 @@ constexpr std::uint16_t CW_HOLDS_ON_LOSS = 721;
 constexpr std::uint16_t CW_KIND_HOLDS = 725;
 constexpr std::uint16_t CF_SAFE_WITH_HOLD = 722;
 constexpr std::uint16_t CF_RELEASE_NOT_SETPOINT = 723;
+constexpr std::uint16_t CF_LATCH_ON_HOLD = 726;
 
 // The fail-safe keys of 7.4 that are a plain action.
 constexpr std::array<std::string_view, 2> PLAIN_ACTIONS = {
@@ -311,6 +314,7 @@ private:
         check_refresh(reader, output, head, kind, target);
         check_actions(reader, output, head, kind, dangerous);
         check_loss_after(reader, output, head, kind, dangerous);
+        check_latch(reader, output, head, target);
         if (const std::optional<NodeId> duration =
                 reader.child(output, "duration");
             duration && kind == "pulse") {
@@ -623,6 +627,39 @@ private:
               head + ": on_control_loss with action " +
                   std::string(reader.document().text(*action)) +
                   " needs after");
+    }
+
+    // CF-726 (D-401): a fail-safe latch counts control-loss actions that
+    // move the output, and a `hold` moves nothing, so a written
+    // `latch_after` other than 0 is refused where the control-loss action
+    // holds. The schema makes `action` written beside it; the action is
+    // read as every check reads it (`fail_safe_actions`). Without a target
+    // the output is refused for it already (CF-702).
+    void check_latch(const Reader& reader, NodeId output,
+                     const std::string& head,
+                     const std::optional<Target>& target) {
+        const std::optional<NodeId> loss =
+            reader.child(output, "on_control_loss");
+        const std::optional<NodeId> latch =
+            loss ? reader.scalar(*loss, "latch_after") : std::nullopt;
+        if (!latch || !target) {
+            return;
+        }
+        const std::optional<Integer> count =
+            parse_integer(reader.document().text(*latch));
+        const std::optional<std::int64_t> number =
+            count ? as_int64(*count) : std::nullopt;
+        if (!number || *number == 0) {
+            return;  // not a number: CF-204 already
+        }
+        const FailSafe fail_safe = fail_safe_actions(
+            reader, output, target->protocol, target->dangerous);
+        if (!retains_failsafe(fail_safe)) {
+            error(reader, *latch, CF_LATCH_ON_HOLD,
+                  head +
+                      ": latch_after needs an on_control_loss action "
+                      "other than hold");
+        }
     }
 
     void no_safe_action(const Reader& reader, NodeId node,
@@ -1296,7 +1333,11 @@ FailSafe fail_safe_actions(const Reader& reader, NodeId output,
                        .on_generation_change = defaults.on_generation_change,
                        .generation_given = false,
                        .failsafe_retry = FAILSAFE_RETRY_DEFAULT,
-                       .failsafe_max_refusals = FAILSAFE_MAX_REFUSALS_DEFAULT};
+                       .failsafe_max_refusals = FAILSAFE_MAX_REFUSALS_DEFAULT,
+                       .latch_after = {},
+                       .latch_after_given = false,
+                       .latch_window = LATCH_WINDOW_DEFAULT,
+                       .latch_clear_after = LATCH_CLEAR_AFTER_DEFAULT};
     if (const std::optional<NodeId> retry =
             reader.scalar(output, "failsafe_retry")) {
         fail_safe.failsafe_retry = reader.document().text(*retry);
@@ -1321,6 +1362,25 @@ FailSafe fail_safe_actions(const Reader& reader, NodeId output,
         if (const std::optional<NodeId> after = reader.scalar(*loss, "after")) {
             fail_safe.on_control_loss_after = reader.document().text(*after);
         }
+        if (const std::optional<NodeId> latch =
+                reader.scalar(*loss, "latch_after")) {
+            fail_safe.latch_after = reader.document().text(*latch);
+            fail_safe.latch_after_given = true;
+        }
+        if (const std::optional<NodeId> window =
+                reader.scalar(*loss, "latch_window")) {
+            fail_safe.latch_window = reader.document().text(*window);
+        }
+        if (const std::optional<NodeId> clear =
+                reader.scalar(*loss, "latch_clear_after")) {
+            fail_safe.latch_clear_after = reader.document().text(*clear);
+        }
+    }
+    if (!fail_safe.latch_after_given) {
+        // By the action as resolved: a `hold` has nothing to latch.
+        fail_safe.latch_after = retains_failsafe(fail_safe)
+                                    ? LATCH_AFTER_DEFAULT
+                                    : defaults::LATCH_AFTER_OFF;
     }
     if (const std::optional<NodeId> generation =
             reader.scalar(output, "on_generation_change")) {
@@ -1336,6 +1396,11 @@ bool has_failsafe_action(const FailSafe& fail_safe) {
     };
     return acts(fail_safe.on_shutdown) || acts(fail_safe.on_control_loss) ||
            acts(fail_safe.on_generation_change);
+}
+
+bool retains_failsafe(const FailSafe& fail_safe) {
+    return fail_safe.on_control_loss == "safe" ||
+           fail_safe.on_control_loss == "release";
 }
 
 void check_output_rules(const TagNames& tags, const ExpandedTree& tree,

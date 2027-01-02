@@ -40,7 +40,8 @@
 //   string, or null offline), secrets [names], counts [nodes, text bytes,
 //   sequence items, map entries], files [paths], instances [[file, line,
 //   column]], fail_safe [[output, on_shutdown, on_control_loss, after,
-//   on_generation_change, failsafe_retry, failsafe_max_refusals]],
+//   on_generation_change, failsafe_retry, failsafe_max_refusals,
+//   latch_after, latch_window, latch_clear_after]],
 //   authority [{output, area, local_blocks_auto, panel_input,
 //   panel_active, at "<file>:<line>.<column>"}], sources [names],
 //   process_settings {generation_change_limit, control_attach_grace, cpus
@@ -84,12 +85,17 @@ constexpr std::size_t MIN_NODE_BYTES = 8;
 
 constexpr std::size_t HEX_ID_LENGTH = 64;
 // The bounds of a fail-safe entry (7.2, 7.4): a tag name, `after` up to
-// 10 minutes, the retry from 1 s to 60 s, 1 to 10 refusals.
+// 10 minutes, the retry from 1 s to 60 s, 1 to 10 refusals; the latch
+// (D-401) after 0 to 100 actions, its window from 1 min to 24 h, its clear
+// from 0 s to 24 h.
 constexpr std::size_t MAX_OUTPUT_NAME = 127;
 constexpr std::uint64_t MAX_LOSS_AFTER_MS = 10ULL * 60 * 1000;
 constexpr std::uint64_t MIN_RETRY_MS = 1000;
 constexpr std::uint64_t MAX_RETRY_MS = 60'000;
 constexpr std::uint64_t MAX_REFUSALS = 10;
+constexpr std::uint64_t MAX_LATCH_AFTER = 100;
+constexpr std::uint64_t DAY_MS = 24ULL * 60 * 60 * 1000;
+constexpr std::uint64_t MIN_LATCH_WINDOW_MS = 60'000;
 // The bounds of `process_settings` (section 3): the generation change
 // limit from 1 s to 60 s, the attach grace from 0 s to 600 s, CPU numbers
 // up to 4095, the I/O priority from 2 to 98.
@@ -191,9 +197,37 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return value.has_value() && *value >= low_ms && *value <= high_ms;
 }
 
+// The fields of a fail-safe entry (13.3), in the file's order, and whether
+// each is one of the latch's (D-401).
+struct FailSafeField {
+    std::string_view name;
+    std::string FailSafeActions::*member;
+    bool latch;
+};
+constexpr std::array<FailSafeField, 10> FAIL_SAFE_FIELDS{{
+    {"output", &FailSafeActions::output, false},
+    {"on_shutdown", &FailSafeActions::on_shutdown, false},
+    {"on_control_loss", &FailSafeActions::on_control_loss, false},
+    {"after", &FailSafeActions::control_loss_after, false},
+    {"on_generation_change", &FailSafeActions::on_generation_change, false},
+    {"failsafe_retry", &FailSafeActions::failsafe_retry, false},
+    {"failsafe_max_refusals", &FailSafeActions::failsafe_max_refusals, false},
+    {"latch_after", &FailSafeActions::latch_after, true},
+    {"latch_window", &FailSafeActions::latch_window, true},
+    {"latch_clear_after", &FailSafeActions::latch_clear_after, true},
+}};
+// What the refusal of a file without the latch's fields says to do (D-401;
+// configuration schemas 0.69, migration).
+constexpr std::string_view LATCH_REMEDY =
+    " (the file was written before configuration schemas 0.69): commit the "
+    "tree again right after the upgrade; until then no channel is served and "
+    "outputs stay at their on_shutdown";
+
 // The rules of one fail-safe entry on its own (FailSafeActions; 7.2, 7.4):
 // the actions that exist; `after` from 0s to 10m, given for `safe` and
-// `release`; the retry from 1s to 60s and 1 to 10 refusals.
+// `release`; the retry from 1s to 60s and 1 to 10 refusals; the latch
+// (D-401) after 0 to 100 actions, 0 for `hold` (CF-726), its window from
+// 1m to 24h, its clear from 0s to 24h.
 [[nodiscard]] bool valid_fail_safe(const FailSafeActions& actions) {
     if (actions.output.empty() || actions.output.size() > MAX_OUTPUT_NAME ||
         !is_action(actions.on_shutdown, true) ||
@@ -208,9 +242,14 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     }
     const std::optional<std::uint64_t> refusals =
         read_decimal(actions.failsafe_max_refusals, MAX_REFUSALS);
+    const std::optional<std::uint64_t> latch =
+        read_decimal(actions.latch_after, MAX_LATCH_AFTER);
     return duration_within(actions.failsafe_retry, MIN_RETRY_MS,
                            MAX_RETRY_MS) &&
-           refusals.has_value() && *refusals >= 1;
+           refusals.has_value() && *refusals >= 1 && latch.has_value() &&
+           (timed || *latch == 0) &&
+           duration_within(actions.latch_window, MIN_LATCH_WINDOW_MS, DAY_MS) &&
+           duration_within(actions.latch_clear_after, 0, DAY_MS);
 }
 
 // An integer of the schema's form from `low` to `high`, or nothing.
@@ -532,7 +571,8 @@ public:
                  {&actions.output, &actions.on_shutdown,
                   &actions.on_control_loss, &actions.control_loss_after,
                   &actions.on_generation_change, &actions.failsafe_retry,
-                  &actions.failsafe_max_refusals}) {
+                  &actions.failsafe_max_refusals, &actions.latch_after,
+                  &actions.latch_window, &actions.latch_clear_after}) {
                 writer_.string(*field);
             }
             writer_.end_array();
@@ -1246,6 +1286,25 @@ private:
         }
     }
 
+    // The fields of one fail-safe entry, in the file's order. No field has
+    // a default here: an entry without one is refused by the key's name, and
+    // one without the latch's also with the remedy (D-401): a file written
+    // before the latch has none, and only a new commit writes them.
+    bool fail_safe_fields(FailSafeActions& actions) {
+        for (const FailSafeField& field : FAIL_SAFE_FIELDS) {
+            bool end = false;
+            if (!item(actions.*field.member, end)) {
+                return false;
+            }
+            if (end) {
+                return reason(
+                    "a fail_safe entry has no " + std::string(field.name) +
+                    (field.latch ? std::string(LATCH_REMEDY) : std::string()));
+            }
+        }
+        return true;
+    }
+
     bool read_fail_safe() {
         if (!key("fail_safe") || !expect(json::Token::BEGIN_ARRAY)) {
             return false;
@@ -1265,13 +1324,7 @@ private:
                 return limit("more fail_safe entries than the limit");
             }
             FailSafeActions actions;
-            if (!string(actions.output) || !string(actions.on_shutdown) ||
-                !string(actions.on_control_loss) ||
-                !string(actions.control_loss_after) ||
-                !string(actions.on_generation_change) ||
-                !string(actions.failsafe_retry) ||
-                !string(actions.failsafe_max_refusals) ||
-                !expect(json::Token::END_ARRAY)) {
+            if (!fail_safe_fields(actions) || !expect(json::Token::END_ARRAY)) {
                 return false;
             }
             if (!valid_fail_safe(actions)) {

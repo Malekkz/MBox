@@ -72,7 +72,7 @@ tag ps1.pump2.permissive control.normal bool
 tag ps1.pump2.power drv-modbus.glue float64
 tag ps1.pump2.running drv-modbus.glue bool
 tag ps1.pump2.speed drv-modbus.glue float64
-tag ps1.pump2.speed_cmd.failsafe drv-modbus.glue int64
+tag ps1.pump2.speed_cmd.failsafe drv-modbus.glue int64 retain retain_now
 tag ps1.pump2.speed_cmd.mode cmd int64 retain retain_now
 tag ps1.pump2.speed_cmd.req_auto control.normal float64
 tag ps1.pump2.speed_cmd.req_manual cmd float64 retain

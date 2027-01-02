@@ -347,7 +347,11 @@ std::map<std::string, std::vector<Output>, std::less<>> outputs_by_process(
                         std::string(actions.on_generation_change),
                     .failsafe_retry = std::string(actions.failsafe_retry),
                     .failsafe_max_refusals =
-                        std::string(actions.failsafe_max_refusals)}});
+                        std::string(actions.failsafe_max_refusals),
+                    .latch_after = std::string(actions.latch_after),
+                    .latch_window = std::string(actions.latch_window),
+                    .latch_clear_after =
+                        std::string(actions.latch_clear_after)}});
         }
     }
     return out;

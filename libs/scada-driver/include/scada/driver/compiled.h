@@ -240,6 +240,13 @@ struct OutputFailSafe {
     std::int64_t control_loss_after_ns = 0;
     std::int64_t retry_ns = 0;
     std::uint8_t max_refusals = 0;
+    // The fail-safe latch of control lost (CS 7.2; D-401): after
+    // `latch_after` control-loss actions within `latch_window_ns` (0 is
+    // off; always 0 for HOLD), cleared by a control UP for
+    // `latch_clear_after_ns` (0 never). Compiled, not yet acted on.
+    std::uint8_t latch_after = 0;
+    std::int64_t latch_window_ns = 0;
+    std::int64_t latch_clear_after_ns = 0;
     // NOLINTBEGIN(readability-redundant-member-init): GCC's -Wmissing-field-initializers needs them where a designated initializer leaves the member out
     std::optional<OrderChoice> safe{};
     std::optional<OrderChoice> release{};

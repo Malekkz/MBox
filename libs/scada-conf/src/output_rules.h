@@ -91,6 +91,13 @@ struct FailSafe {
     // as written or its default.
     std::string_view failsafe_retry;
     std::string_view failsafe_max_refusals;
+    // The fail-safe latch of control lost (7.2; D-401), each as written or
+    // its default: `latch_after` defaults to LATCH_AFTER_DEFAULT when the
+    // control-loss action is `safe` or `release`, else to 0 (off).
+    std::string_view latch_after;
+    bool latch_after_given = false;
+    std::string_view latch_window;
+    std::string_view latch_clear_after;
 };
 
 // The defaults of `failsafe_retry` and `failsafe_max_refusals` (7.2).
@@ -98,6 +105,11 @@ inline constexpr std::string_view FAILSAFE_RETRY_DEFAULT =
     defaults::FAILSAFE_RETRY;
 inline constexpr std::string_view FAILSAFE_MAX_REFUSALS_DEFAULT =
     defaults::FAILSAFE_MAX_REFUSALS;
+// The defaults of the fail-safe latch of control lost (7.2; D-401).
+inline constexpr std::string_view LATCH_AFTER_DEFAULT = defaults::LATCH_AFTER;
+inline constexpr std::string_view LATCH_WINDOW_DEFAULT = defaults::LATCH_WINDOW;
+inline constexpr std::string_view LATCH_CLEAR_AFTER_DEFAULT =
+    defaults::LATCH_CLEAR_AFTER;
 
 // The fail-safe actions of the output at `output` of `reader`'s document,
 // whose target is on a channel of `protocol` (empty when it names no tag)
@@ -113,6 +125,13 @@ inline constexpr std::string_view FAILSAFE_MAX_REFUSALS_DEFAULT =
 // True if an action of `fail_safe` is `safe` or `release`: the output then
 // has a `<output>.failsafe` tag (12.5).
 [[nodiscard]] bool has_failsafe_action(const FailSafe& fail_safe);
+
+// True if the control-loss action of `fail_safe` is `safe` or `release`:
+// its `<output>.failsafe` tag is then retained, so that the fail-safe latch
+// it carries outlives a restart (12.5; D-401). It depends on the action,
+// not on `latch_after`, so that turning the latch on or off does not change
+// the tag set.
+[[nodiscard]] bool retains_failsafe(const FailSafe& fail_safe);
 
 }  // namespace scada::conf
 

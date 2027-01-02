@@ -21,7 +21,7 @@ queue cmd.io.cmd cmd -> io 1024
 queue events.alarm alarm -> audit 1024
 queue events.cmd cmd -> audit 1024
 queue result.io.cmd io -> cmd 1024
-tag ps1.lamp.failsafe io.scan int64
+tag ps1.lamp.failsafe io.scan int64 retain retain_now
 tag ps1.lamp.mode cmd int64 retain retain_now
 tag ps1.lamp.req_auto control.normal bool
 tag ps1.lamp.req_manual cmd bool retain

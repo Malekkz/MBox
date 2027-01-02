@@ -181,52 +181,53 @@ TEST(TagSetBuilder, TheTablesOfTheContract) {
             own.push_back(line);
         }
     }
-    EXPECT_EQ(own,
-              (Lines{"heartbeat_check_ms 250",
-                     "owner alarm of alarm ring 1024",
-                     "owner api of api ring 1024",
-                     "owner audit of audit ring 1024",
-                     "owner cmd of cmd ring 1024",
-                     "owner control of control ring 1024",
-                     "owner control.normal of control ring 1024",
-                     "owner drv-modbus of drv-modbus ring 1024",
-                     "owner drv-modbus.line1 of drv-modbus ring 1024",
-                     "owner hist of hist ring 1024",
-                     "owner io of io ring 1024",
-                     "owner io.scan of io ring 1024",
-                     "owner tagd of tagd ring 1024",
-                     "process alarm uid 903 timeout 3000",
-                     "process api uid 905 timeout 3000",
-                     "process audit uid 906 timeout 3000",
-                     "process cmd uid 902 timeout 3000",
-                     "process control uid 901 timeout 500 realtime",
-                     "process drv-modbus uid 908 timeout 3000",
-                     "process hist uid 904 timeout 3000",
-                     "process io uid 907 timeout 500 realtime",
-                     "process tagd uid 900 timeout 3000",
-                     "queue cmd.io.cmd cmd -> io 1024",
-                     "queue cmd.modbus.cmd cmd -> drv-modbus 1024",
-                     "queue cmd.modbus.normal control -> drv-modbus 1024",
-                     "queue events.alarm alarm -> audit 1024",
-                     "queue events.cmd cmd -> audit 1024",
-                     "queue events.control.normal control -> audit 1024",
-                     "queue result.io.cmd io -> cmd 1024",
-                     "queue result.modbus.cmd drv-modbus -> cmd 1024",
-                     "queue result.modbus.normal drv-modbus -> control 1024",
-                     "tag ps1.count control.normal int64 retain retain_now",
-                     "tag ps1.double_flow control.normal int64",
-                     "tag ps1.io.lamp io.scan bool",
-                     "tag ps1.m1.flow drv-modbus.line1 int64",
-                     "tag ps1.m1.run drv-modbus.line1 bool",
-                     "tag ps1.m1.run_cmd drv-modbus.line1 bool retain writable",
-                     "tag ps1.m1.trip drv-modbus.line1 bool retain",
-                     "tag ps1.pump.failsafe drv-modbus.line1 int64",
-                     "tag ps1.pump.mode cmd int64 retain retain_now",
-                     "tag ps1.pump.req_auto control.normal bool",
-                     "tag ps1.pump.req_manual cmd bool retain",
-                     "tag ps1.pump.status cmd int64",
-                     "tag ps1.sp cmd float64 retain",
-                     "tag ps1.written control.normal bool"}));
+    EXPECT_EQ(
+        own,
+        (Lines{"heartbeat_check_ms 250",
+               "owner alarm of alarm ring 1024",
+               "owner api of api ring 1024",
+               "owner audit of audit ring 1024",
+               "owner cmd of cmd ring 1024",
+               "owner control of control ring 1024",
+               "owner control.normal of control ring 1024",
+               "owner drv-modbus of drv-modbus ring 1024",
+               "owner drv-modbus.line1 of drv-modbus ring 1024",
+               "owner hist of hist ring 1024",
+               "owner io of io ring 1024",
+               "owner io.scan of io ring 1024",
+               "owner tagd of tagd ring 1024",
+               "process alarm uid 903 timeout 3000",
+               "process api uid 905 timeout 3000",
+               "process audit uid 906 timeout 3000",
+               "process cmd uid 902 timeout 3000",
+               "process control uid 901 timeout 500 realtime",
+               "process drv-modbus uid 908 timeout 3000",
+               "process hist uid 904 timeout 3000",
+               "process io uid 907 timeout 500 realtime",
+               "process tagd uid 900 timeout 3000",
+               "queue cmd.io.cmd cmd -> io 1024",
+               "queue cmd.modbus.cmd cmd -> drv-modbus 1024",
+               "queue cmd.modbus.normal control -> drv-modbus 1024",
+               "queue events.alarm alarm -> audit 1024",
+               "queue events.cmd cmd -> audit 1024",
+               "queue events.control.normal control -> audit 1024",
+               "queue result.io.cmd io -> cmd 1024",
+               "queue result.modbus.cmd drv-modbus -> cmd 1024",
+               "queue result.modbus.normal drv-modbus -> control 1024",
+               "tag ps1.count control.normal int64 retain retain_now",
+               "tag ps1.double_flow control.normal int64",
+               "tag ps1.io.lamp io.scan bool",
+               "tag ps1.m1.flow drv-modbus.line1 int64",
+               "tag ps1.m1.run drv-modbus.line1 bool",
+               "tag ps1.m1.run_cmd drv-modbus.line1 bool retain writable",
+               "tag ps1.m1.trip drv-modbus.line1 bool retain",
+               "tag ps1.pump.failsafe drv-modbus.line1 int64 retain retain_now",
+               "tag ps1.pump.mode cmd int64 retain retain_now",
+               "tag ps1.pump.req_auto control.normal bool",
+               "tag ps1.pump.req_manual cmd bool retain",
+               "tag ps1.pump.status cmd int64",
+               "tag ps1.sp cmd float64 retain",
+               "tag ps1.written control.normal bool"}));
 }
 
 // 12.5 on the same tree: the area's authority, the apply report of every
@@ -361,13 +362,36 @@ TEST(TagSetBuilder, TheOwnersOfAnOutputsTags) {
         "no_feedback: true, interlocks: [], safe_state: off, task: slow }\n";
     const Lines lines = built_lines(files);
     EXPECT_EQ(starting_with(lines, "tag ps1.lamp."),
-              (Lines{"tag ps1.lamp.failsafe io.scan int64",
+              (Lines{"tag ps1.lamp.failsafe io.scan int64 retain retain_now",
                      "tag ps1.lamp.mode cmd int64 retain retain_now",
                      "tag ps1.lamp.req_auto control.slow bool",
                      "tag ps1.lamp.req_manual cmd bool retain",
                      "tag ps1.lamp.status cmd int64"}));
     EXPECT_EQ(starting_with(lines, "tag ps1.pump.req_auto"),
               Lines{"tag ps1.pump.req_auto control.normal bool"});
+}
+
+// `<output>.failsafe` carries the fail-safe latch (D-401): retained at once
+// when the control-loss action is safe or release, whatever `latch_after`
+// says, so that turning the latch on or off leaves the tag set as it is;
+// not retained when control loss holds and another key makes the tag.
+TEST(TagSetBuilder, TheFailsafeTagIsRetainedByItsControlLossAction) {
+    Files files = base_tree();
+    const std::string pump =
+        "  - { name: ps1.pump, area: ps1, kind: single, target: "
+        "ps1.m1.run_cmd, no_feedback: true, interlocks: [], safe_state: off";
+    files["outputs/ps1.yaml"] =
+        "outputs:\n" + pump +
+        ", on_shutdown: safe, on_control_loss: { action: hold } }\n";
+    EXPECT_EQ(starting_with(built_lines(files), "tag ps1.pump.failsafe"),
+              Lines{"tag ps1.pump.failsafe drv-modbus.line1 int64"});
+    files["outputs/ps1.yaml"] =
+        "outputs:\n" + pump +
+        ", on_control_loss: { action: safe, after: 0s, latch_after: 0 } }\n";
+    EXPECT_EQ(
+        starting_with(built_lines(files), "tag ps1.pump.failsafe"),
+        Lines{
+            "tag ps1.pump.failsafe drv-modbus.line1 int64 retain retain_now"});
 }
 
 // The review of #208 (S3): a refreshed setpoint's `.refresh`, and its
@@ -1647,8 +1671,9 @@ TEST(TagSetBuilder, AShortNameDependsOnItsOwnNameOnly) {
 // processes', devices' and channels'). CI runs it on x86-64 and ARM64.
 // Slice 101b added the generated tags of 12.5, which changed the value of
 // slice 101a; `regions_refused` (D-271) changed it again,
-// `sys.proc.tagd.foreign_layout_processes` (D-304) once more, and the
-// retain tags `sys.proc.tagd.retain.<process>.*` (D-402) again.
+// `sys.proc.tagd.foreign_layout_processes` (D-304) once more, the retain
+// tags `sys.proc.tagd.retain.<process>.*` (D-402) again, and the retained
+// `<output>.failsafe` of the fail-safe latch (D-401) again.
 TEST(TagSetBuilder, ThePinnedHash) {
     Files files = base_tree();
     files["drivers/modbus/field_inverters_north.yaml"] =
@@ -1664,7 +1689,7 @@ TEST(TagSetBuilder, ThePinnedHash) {
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): asserted above
     EXPECT_EQ(
         hex_of(*hash),
-        "f6df2e8ebd9dd1c8bed911bcb3fdc019489b716e6d885239a492095f779124be");
+        "8d1696dfb0781480b568985ce1d5ba832773b7f3ab137faa60af3fcfabee7ec7");
 }
 
 // The map of generated names of `files` on the unit, and whether it lists

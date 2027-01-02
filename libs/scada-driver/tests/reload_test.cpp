@@ -261,6 +261,22 @@ TEST(ReloadPlan, AnOutputsOwnKeysEndItsSelection) {
               (std::set<std::string>{"run_cmd"}));
 }
 
+// Row 3: the fail-safe latch's keys (D-401) are an output's own keys too:
+// a change of one ends its selection.
+TEST(ReloadPlan, AChangeOfTheLatchEndsTheOutput) {
+    const std::string loss =
+        "name: run_cmd, area: a, on_control_loss: { "
+        "action: hold";
+    const std::string from = with({{"name: run_cmd, area: a,", loss + " },"}});
+    for (const std::string_view key :
+         {"latch_window: 1h", "latch_clear_after: 0s"}) {
+        EXPECT_EQ(ended(from, with({{"name: run_cmd, area: a,",
+                                     loss + ", " + std::string(key) + " },"}})),
+                  (std::set<std::string>{"run_cmd"}))
+            << key;
+    }
+}
+
 // Row 3: a write-side key of the target (`write_limits`).
 TEST(ReloadPlan, AWriteLimitOfTheTargetEndsThatOutput) {
     EXPECT_EQ(ended(BASE, with({{"{ name: flow, access: rw,",

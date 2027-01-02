@@ -57,6 +57,44 @@ inline conf::ParseLimits loader_limits() {
                              .max_entries = conf::EXPANDED_MAX_NODES};
 }
 
+// The text of scalar `key` of map `map`, else `fallback`.
+inline std::string text_at(const conf::Document& document, conf::NodeId map,
+                           std::string_view key, std::string_view fallback) {
+    const std::optional<conf::NodeId> node = document.find(map, key);
+    return std::string(node && document.kind(*node) == conf::NodeKind::SCALAR
+                           ? document.text(*node)
+                           : fallback);
+}
+
+// The fail-safe entry of `output`, as the writer resolves it (CS 7.2,
+// 13.3): each key as the output gives it, else `hold` (a remote output
+// whose safe_state is hold), a retry of 5s and 3 refusals, and the latch
+// off with its window and clear by default (D-401).
+inline conf::FailSafeActions fail_safe_entry(const conf::Document& document,
+                                             conf::NodeId output) {
+    const std::optional<conf::NodeId> name = document.find(output, "name");
+    const std::optional<conf::NodeId> loss =
+        document.find(output, "on_control_loss");
+    // A key of `on_control_loss`, else `fallback`.
+    const auto loss_at = [&](std::string_view key, std::string_view fallback) {
+        return loss ? text_at(document, *loss, key, fallback)
+                    : std::string(fallback);
+    };
+    return conf::FailSafeActions{
+        .output = name ? std::string(document.text(*name)) : "",
+        .on_shutdown = text_at(document, output, "on_shutdown", "hold"),
+        .on_control_loss = loss_at("action", "hold"),
+        .control_loss_after = loss_at("after", ""),
+        .on_generation_change =
+            text_at(document, output, "on_generation_change", "hold"),
+        .failsafe_retry = text_at(document, output, "failsafe_retry", "5s"),
+        .failsafe_max_refusals =
+            text_at(document, output, "failsafe_max_refusals", "3"),
+        .latch_after = loss_at("latch_after", "0"),
+        .latch_window = loss_at("latch_window", "10m"),
+        .latch_clear_after = loss_at("latch_clear_after", "30m")};
+}
+
 // The ExpandedConfig of `yaml`, or nothing (a failure is added).
 inline std::optional<conf::ExpandedConfig> expanded_of(
     std::string_view yaml, const conf::ParseLimits& limits = {}) {
@@ -78,38 +116,14 @@ inline std::optional<conf::ExpandedConfig> expanded_of(
     // One authority entry per output, as the writer gives them (CS 13.3):
     // area `a`, which blocks nothing and has no panel.
     std::vector<conf::OutputAuthority> authority;
-    // One fail-safe entry per output, as the writer resolves them (CS 7.2,
-    // 13.3): each key as the output gives it, else `hold` (a remote output
-    // whose safe_state is hold), a retry of 5s and 3 refusals.
+    // One fail-safe entry per output (`fail_safe_entry`).
     std::vector<conf::FailSafeActions> fail_safe;
-    const auto text_at = [&document](conf::NodeId map, std::string_view key,
-                                     std::string_view fallback) {
-        const std::optional<conf::NodeId> node = document->find(map, key);
-        return std::string(node && document->kind(*node) ==
-                                       conf::NodeKind::SCALAR
-                               ? document->text(*node)
-                               : fallback);
-    };
     if (const std::optional<conf::NodeId> outputs =
             document->find(document->root(), "outputs")) {
         for (const conf::NodeId output : document->items(*outputs)) {
             const std::optional<conf::NodeId> name =
                 document->find(output, "name");
-            const std::optional<conf::NodeId> control_loss =
-                document->find(output, "on_control_loss");
-            fail_safe.push_back(conf::FailSafeActions{
-                .output = name ? std::string(document->text(*name)) : "",
-                .on_shutdown = text_at(output, "on_shutdown", "hold"),
-                .on_control_loss =
-                    control_loss ? text_at(*control_loss, "action", "hold")
-                                 : "hold",
-                .control_loss_after =
-                    control_loss ? text_at(*control_loss, "after", "") : "",
-                .on_generation_change =
-                    text_at(output, "on_generation_change", "hold"),
-                .failsafe_retry = text_at(output, "failsafe_retry", "5s"),
-                .failsafe_max_refusals =
-                    text_at(output, "failsafe_max_refusals", "3")});
+            fail_safe.push_back(fail_safe_entry(*document, output));
             authority.push_back(conf::OutputAuthority{
                 .output = name ? std::string(document->text(*name)) : "",
                 .area = "a",

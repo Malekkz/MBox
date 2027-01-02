@@ -51,12 +51,16 @@ constexpr Range SETTLE_RANGE{.lo = MILLISECOND_NS,
                              .hi = std::numeric_limits<std::int64_t>::max()};
 // CS 7.2: `refresh` from 1 s to 1 d; `on_control_loss.after` from 0 s to
 // 10 min; `failsafe_retry` from 1 s to 60 s; `failsafe_max_refusals` from
-// 1 to 10.
+// 1 to 10; the latch (D-401): `latch_after` from 0 to 100, `latch_window`
+// from 1 min to 1 d, `latch_clear_after` from 0 s to 1 d.
 constexpr std::int64_t DAY_NS = 86'400 * SECOND_NS;
 constexpr Range REFRESH_RANGE{.lo = SECOND_NS, .hi = DAY_NS};
 constexpr Range AFTER_RANGE{.lo = 0, .hi = 600 * SECOND_NS};
 constexpr Range RETRY_RANGE{.lo = SECOND_NS, .hi = 60 * SECOND_NS};
 constexpr Range REFUSALS_RANGE{.lo = 1, .hi = 10};
+constexpr Range LATCH_AFTER_RANGE{.lo = 0, .hi = 100};
+constexpr Range LATCH_WINDOW_RANGE{.lo = 60 * SECOND_NS, .hi = DAY_NS};
+constexpr Range LATCH_CLEAR_RANGE{.lo = 0, .hi = DAY_NS};
 constexpr std::uint8_t PATTERN_BITS = 64;
 
 // A point of the file by its tag name, `<device>.<point>`, or the point
@@ -184,9 +188,22 @@ std::optional<std::int64_t> table_duration(std::string_view text, Range range) {
     return nanos;
 }
 
-// The actions of a fail-safe entry, its delay, retry and refusals; nothing
-// when any is outside the contract (the loader already refuses them: a
-// second line).
+// A whole number of the table within `range`, or nothing.
+std::optional<std::int64_t> table_count(std::string_view text, Range range) {
+    std::int64_t value = 0;
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || error != std::errc{} ||
+        end != text.data() + text.size() || value < range.lo ||
+        value > range.hi) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+// The actions of a fail-safe entry, its delay, retry, refusals and latch;
+// nothing when any is outside the contract (the loader already refuses
+// them: a second line).
 std::optional<OutputFailSafe> actions_of(const conf::FailSafeActions& entry) {
     const std::optional<FailSafeAction> shutdown =
         action_of(entry.on_shutdown, true);
@@ -196,13 +213,17 @@ std::optional<OutputFailSafe> actions_of(const conf::FailSafeActions& entry) {
         action_of(entry.on_generation_change, false);
     const std::optional<std::int64_t> retry =
         table_duration(entry.failsafe_retry, RETRY_RANGE);
-    std::int64_t refusals = 0;
-    const std::string_view count = entry.failsafe_max_refusals;
-    const auto [end, error] =
-        std::from_chars(count.data(), count.data() + count.size(), refusals);
-    if (!shutdown || !control_loss || !generation || !retry ||
-        error != std::errc{} || end != count.data() + count.size() ||
-        refusals < REFUSALS_RANGE.lo || refusals > REFUSALS_RANGE.hi) {
+    const std::optional<std::int64_t> refusals =
+        table_count(entry.failsafe_max_refusals, REFUSALS_RANGE);
+    const std::optional<std::int64_t> latch =
+        table_count(entry.latch_after, LATCH_AFTER_RANGE);
+    const std::optional<std::int64_t> window =
+        table_duration(entry.latch_window, LATCH_WINDOW_RANGE);
+    const std::optional<std::int64_t> clear =
+        table_duration(entry.latch_clear_after, LATCH_CLEAR_RANGE);
+    if (!shutdown || !control_loss || !generation || !retry || !refusals ||
+        !latch || !window || !clear ||
+        (*control_loss == FailSafeAction::HOLD && *latch != 0)) {
         return std::nullopt;
     }
     std::int64_t after = 0;
@@ -221,7 +242,10 @@ std::optional<OutputFailSafe> actions_of(const conf::FailSafeActions& entry) {
                           .on_generation_change = *generation,
                           .control_loss_after_ns = after,
                           .retry_ns = *retry,
-                          .max_refusals = static_cast<std::uint8_t>(refusals)};
+                          .max_refusals = static_cast<std::uint8_t>(*refusals),
+                          .latch_after = static_cast<std::uint8_t>(*latch),
+                          .latch_window_ns = *window,
+                          .latch_clear_after_ns = *clear};
 }
 
 bool uses(const OutputFailSafe& data, FailSafeAction action) {
