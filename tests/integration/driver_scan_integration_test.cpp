@@ -4741,11 +4741,11 @@ bool recounts_slow_calls(std::string_view err, std::size_t from) {
         [](std::string_view record,
            std::string_view name) -> std::optional<std::uint64_t> {
         const std::string key = std::string(name) + "=\"";
-        const std::size_t at = record.find(key);
-        if (at == std::string_view::npos) {
+        const std::size_t where = record.find(key);
+        if (where == std::string_view::npos) {
             return std::nullopt;
         }
-        const std::string_view rest = record.substr(at + key.size());
+        const std::string_view rest = record.substr(where + key.size());
         std::uint64_t value = 0;
         const auto parsed =
             std::from_chars(rest.data(), rest.data() + rest.size(), value);
