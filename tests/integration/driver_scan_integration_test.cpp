@@ -129,6 +129,41 @@ constexpr std::string_view INPUTS_SLOWER_RETRY =
     "          - { name: other, value_type: int64, address: { line: 4, "
     "direction: input } }\n";
 
+// `yaml` with c1 on the scan thread by an explicit `scan: every_cycle`
+// (D-421): a test whose subject is not placement or the slow-call move
+// keeps its channel there, whether or not the run is granted SCHED_FIFO
+// (D-410: the rule is never armed for an explicit placement).
+std::string every_cycle(std::string yaml) {
+    constexpr std::string_view MAP = "channel: { name: c1,";
+    yaml.replace(yaml.find(MAP), MAP.size(),
+                 "channel: { name: c1, scan: every_cycle,");
+    return yaml;
+}
+
+// The driver's log of a run placed by every_cycle: c1 placed on the scan
+// thread for its explicit `scan`, and never moved (D-421).
+::testing::AssertionResult placed_explicitly(const std::string& err) {
+    if (err.find(R"(MESSAGE_ID="io-channel-moved")") != std::string::npos) {
+        return ::testing::AssertionFailure() << "moved: " << err;
+    }
+    for (std::size_t at = err.find(R"(MESSAGE_ID="io-channel-placement")");
+         at != std::string::npos;
+         at = err.find(R"(MESSAGE_ID="io-channel-placement")", at + 1)) {
+        const std::size_t end = err.find('\n', at);
+        const std::string_view line = std::string_view(err).substr(
+            at, end == std::string::npos ? std::string::npos : end - at);
+        if (line.find(R"(CHANNEL="c1")") == std::string_view::npos) {
+            continue;
+        }
+        if (line.find(R"(PLACEMENT="scan")") == std::string_view::npos ||
+            line.find(R"(WHY="scan_explicit")") == std::string_view::npos) {
+            return ::testing::AssertionFailure() << "placed: " << line;
+        }
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << "no placement: " << err;
+}
+
 // Channel c1 with `button` and a second local channel c2 with input
 // `knob` on line 6.
 constexpr std::string_view TWO_CHANNELS =
@@ -416,8 +451,14 @@ protected:
     // driver with `extra`, observed.
     bool start_inputs(const std::vector<std::string>& extra,
                       std::string_view period = "10ms") {
+        return start_inputs_in(INPUTS, extra, period);
+    }
+    // The same with `yaml` for the inputs tree.
+    bool start_inputs_in(std::string_view yaml,
+                         const std::vector<std::string>& extra,
+                         std::string_view period = "10ms") {
         start_tagd({inputs_tags()});
-        add_active(1, ID_A, INPUTS, period);
+        add_active(1, ID_A, yaml, period);
         if (HasFatalFailure() || !launch(extra)) {
             return false;
         }
@@ -893,14 +934,18 @@ TEST_F(ScanProcess, AStopSignalClosesEveryChannelBeforeTheHalGoes) {
 // closed. The stop joins the scan thread before it closes the channel
 // (D-305: step 3 before step 5), so no held read ever sees its channel
 // closed; a close before the join would end the held read at once and its
-// read would follow the close.
+// read would follow the close. On the scan thread explicitly (D-421): a
+// run granted SCHED_FIFO would move it after three held reads.
 TEST_F(ScanProcess, AChannelIsClosedOnlyAfterTheScanThreadIsJoined) {
-    ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5"}));
+    ASSERT_TRUE(
+        start_inputs_in(every_cycle(std::string(INPUTS)),
+                        {"--input-high", "3", "--hold-reads-after", "5"}));
     ASSERT_TRUE(reads("d1.button", 1));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_TRUE(placed_explicitly(driver().err()));
 }
 
 // h. A channel placed on a helper (13.1, 13.5 `placement`; D-359): its
@@ -929,13 +974,20 @@ TEST_F(ScanProcess, EachInputLineReachesItsTagThroughAHelper) {
 // (D-305 step 4 before step 5), so no held read ever sees its channel
 // closed.
 TEST_F(ScanProcess, AHelperChannelIsClosedOnlyAfterItsHelperIsJoined) {
-    ASSERT_TRUE(start_inputs(
-        {"--input-high", "3", "--hold-reads-after", "5", "--helper"}));
+    // The call bound the 300 ms hold needs (D-421): past it, a paused
+    // machine could give the helper up at the stop.
+    ASSERT_TRUE(start_inputs({"--input-high", "3", "--hold-reads-after", "5",
+                              "--helper", "--call-bound-ms", "300"}));
     ASSERT_TRUE(reads("d1.button", 1));
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.closes, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_TRUE(logs_record(
+        driver(), {R"(MESSAGE_ID="io-channel-placement")",
+                   R"(PLACEMENT="helper")", R"(CALL_BOUND_NS="300000000")"}));
+    EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="io-helper-stuck")"))
+        << driver().err();
 }
 
 // h4. A helper stuck in a call while the process runs (107-f1b; DI 13.1,
@@ -3296,28 +3348,50 @@ TEST_F(IoCommands, ALiveReloadKeepsTakingRequests) {
 class ScanCommandsProcess : public WithCommands<ScanProcess> {
 protected:
     static constexpr std::size_t PENDING = 4;
+    // scada-drv-scan-test's hold of each read, in ms (--hold-reads-after).
+    static constexpr const char* HOLD_MS = "300";
 
     // INPUTS with `max_pending_writes` PENDING, and `retry` its largest
-    // back-off.
-    static std::string few_pending(const std::string& retry = "2s") {
+    // back-off; after start_held, with c1 on the scan thread explicitly, in
+    // every generation it loads.
+    [[nodiscard]] std::string few_pending(
+        const std::string& retry = "2s") const {
         std::string yaml(INPUTS);
         constexpr std::string_view KEY = "max: 2s }";
         yaml.replace(yaml.find(KEY), KEY.size(),
                      "max: " + retry +
                          " }, max_pending_writes: " + std::to_string(PENDING));
-        return yaml;
+        return scan_explicit_ ? every_cycle(std::move(yaml)) : yaml;
     }
 
+    // The scan thread, held, explicitly (D-421): the subject is the orders
+    // held up by a read, not placement, so a run granted SCHED_FIFO must
+    // not move the channel after three held reads (#710).
     void start_held() {
+        scan_explicit_ = true;
         start_commands({inputs_tags()}, few_pending(),
                        {"--input-high", "3", "--hold-reads-after", "5"});
     }
+    // start_held's placement held: c1 on the scan thread for its explicit
+    // `scan`, never moved.
+    void expect_placed_as_held() {
+        EXPECT_TRUE(placed_explicitly(driver().err()));
+    }
+    // A clean stop, then start_held's placement held.
+    void stop_placed_as_held() {
+        (void)stop_cleanly();
+        expect_placed_as_held();
+    }
     // The same on a helper thread (D-359): the held read is one exchange
-    // out while the orders after it wait behind it (#705, D-420).
+    // out while the orders after it wait behind it (#705, D-420). The test
+    // HAL declares the call bound its hold needs, 300 ms, never more, so
+    // that a held exchange is no stall (at 1.3 s) and its helper is never
+    // given up at a stop (at 1.6 s) when the machine pauses it (#710,
+    // D-421).
     void start_held_on_helper() {
-        start_commands(
-            {inputs_tags()}, few_pending(),
-            {"--input-high", "3", "--hold-reads-after", "5", "--helper"});
+        start_commands({inputs_tags()}, few_pending(),
+                       {"--input-high", "3", "--hold-reads-after", "5",
+                        "--helper", "--call-bound-ms", HOLD_MS});
     }
 
     // One more READ_NOW than the link holds, in one wake: once the BUSY
@@ -3478,7 +3552,8 @@ private:
     std::size_t by_library_ = 0;
     std::size_t not_open_ = 0;
     std::size_t timed_out_ = 0;
-    std::string strange_;  // every other answer
+    std::string strange_;         // every other answer
+    bool scan_explicit_ = false;  // set by start_held (D-421)
 };
 
 // m5. DI 10, Q5: SIGTERM with orders taken and waiting: each answered once,
@@ -3502,6 +3577,7 @@ TEST_F(ScanCommandsProcess, AStopAnswersEveryRequestTakenOnce) {
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-stop-overrun")"))
         << driver().err();
     expect_each_answered_once();
+    expect_placed_as_held();
 }
 
 // D-420 (#705): a stop of a helper channel with a read out and the
@@ -3559,7 +3635,7 @@ TEST_F(ScanCommandsProcess, ALocalReloadAnswersEveryRequestTakenOnce) {
     post_a_full_link();
     ASSERT_FALSE(HasFatalFailure());
     expect_each_answered_once();
-    (void)stop_cleanly();
+    stop_placed_as_held();
 }
 
 // The same reload with requests still in the queue, the command thread held
@@ -3604,7 +3680,7 @@ TEST_F(ScanCommandsProcess, RequestsPostedAcrossALocalReloadAreAnswered) {
     expect_answers(posted.value_or(0));
     ASSERT_FALSE(HasFatalFailure());
     EXPECT_TRUE(reads_now_once_open("d1.button"));
-    (void)stop_cleanly();
+    stop_placed_as_held();
 }
 
 // A channel whose open fails, and one not opened yet, answers a READ_NOW
@@ -3644,7 +3720,7 @@ TEST_F(ScanCommandsProcess, AGenerationChangeAnswersEveryRequestOnce) {
     post_a_full_link();
     ASSERT_FALSE(HasFatalFailure());
     expect_each_answered_once();
-    (void)stop_cleanly();
+    stop_placed_as_held();
 }
 
 // Outputs of scada-io itself on the simulator (107-c2b-3, D-355), with the
@@ -4991,6 +5067,80 @@ TEST_F(ScanOutputChange, AChannelWithOutputsIsNeverMovedToAHelper) {
         << err;
     EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-channel-moved")"), 0U) << err;
     EXPECT_EQ(count_of(err, R"(PLACEMENT="helper")"), 0U) << err;
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+}
+
+// D-410's rule under a real SCHED_FIFO (D-421), without the tests'
+// assumption: as root, where the fixture's io_priority 2 is granted, three
+// slow reads on automatic placement move the channel to a helper, and a
+// channel that serves an output is never moved. Their own CTest test,
+// labelled `root`; where SCHED_FIFO cannot be had, the program ends with
+// status 77 before any test runs (D-294).
+void require_fifo() {
+    skip_program_if(!scada::test::fifo_allowed(2),
+                    "SCHED_FIFO at priority 2 is not granted here: the "
+                    "root preset runs this test");
+}
+
+class ScanRealtime : public ScanProcess {
+protected:
+    static void SetUpTestSuite() { require_fifo(); }
+};
+
+TEST_F(ScanRealtime, SlowCallsOnAutomaticPlacementMoveTheChannel) {
+    ASSERT_TRUE(
+        start_inputs({"--input-high", "3", "--slow-read-after", "2",
+                      "--slow-read-ms", "5", "--slow-read-count", "3"}));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-channel-moved")"))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {R"(MESSAGE_ID="io-scan-realtime")", R"(APPLIED="true")"}))
+        << err;
+    EXPECT_TRUE(has_record(
+        err, {R"(MESSAGE_ID="io-channel-placement")", R"(CHANNEL="c1")",
+              R"(PLACEMENT="scan")", R"(WHY="auto_platform")"}))
+        << err;
+    EXPECT_TRUE(
+        has_record(err, {R"(MESSAGE_ID="io-channel-moved")", R"(CHANNEL="c1")",
+                         R"(SLOW_CALLS="3")", R"(THREAD="io.h0")"}))
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-realtime-assumed")"), 0U) << err;
+    EXPECT_TRUE(reads("d1.button", 1));
+    const HalCounts counts = stop_cleanly();
+    EXPECT_EQ(counts.opens, 1U);
+    EXPECT_EQ(counts.closes, counts.opens);
+    EXPECT_EQ(counts.calls_after_close, 0U);
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 1U)
+        << driver().err();
+}
+
+class ScanRealtimeOutputs : public ScanOutputChange {
+protected:
+    static void SetUpTestSuite() { require_fifo(); }
+};
+
+TEST_F(ScanRealtimeOutputs, AChannelWithOutputsIsNeverMoved) {
+    start_written({"--slow-read-after", "2", "--slow-read-ms", "5",
+                   "--slow-read-count", "3"});
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="io-slow-call-move-refused")"))
+        << driver().err();
+    const std::string& err = driver().err();
+    EXPECT_TRUE(has_record(
+        err, {R"(MESSAGE_ID="io-scan-realtime")", R"(APPLIED="true")"}))
+        << err;
+    EXPECT_TRUE(has_record(err, {R"(MESSAGE_ID="io-slow-call-move-refused")",
+                                 R"(CHANNEL="c1")", R"(REASON="outputs")"}))
+        << err;
+    EXPECT_EQ(count_of(err, R"(MESSAGE_ID="io-realtime-assumed")"), 0U) << err;
+    EXPECT_TRUE(writes("d1.lamp", 1));
+    EXPECT_EQ(count_of(driver().err(), R"(MESSAGE_ID="io-channel-moved")"), 0U)
+        << driver().err();
+    EXPECT_EQ(count_of(driver().err(), R"(PLACEMENT="helper")"), 0U)
+        << driver().err();
     const HalCounts counts = stop_cleanly();
     EXPECT_EQ(counts.opens, 1U);
     EXPECT_EQ(counts.calls_after_close, 0U);

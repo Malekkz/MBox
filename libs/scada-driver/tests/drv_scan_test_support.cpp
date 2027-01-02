@@ -48,6 +48,7 @@ constexpr std::uint32_t MAX_HEARTBEAT_MS = 10'000;
 constexpr std::uint32_t MAX_SCAN_PERIOD_MS = 1'000;
 constexpr std::uint32_t MAX_FAILING_WARNING_MS = 3'600'000;
 constexpr std::uint32_t MAX_SLOW_READ_MS = 60'000;
+constexpr std::uint32_t MAX_CALL_BOUND_MS = 60'000;
 constexpr std::int64_t MAX_UID = 0xFFFF'FFFE;
 
 constexpr std::string_view USAGE =
@@ -57,6 +58,7 @@ constexpr std::string_view USAGE =
     "           [--fail-opens K] [--absent-opens K] [--stall-after-reads K]\n"
     "           [--hold-reads-after K] [--slow-read-after K]\n"
     "           [--slow-read-ms N] [--slow-read-count N]\n"
+    "           [--call-bound-ms N]\n"
     "           [--destroy-unjoined]\n"
     "           [--fault-loads PATH] [--hold-loads PATH]\n"
     "           [--hold-local-ending PATH] [--hold-local-paused PATH]\n"
@@ -81,6 +83,8 @@ constexpr std::string_view USAGE =
     "--slow-read-after holds the one read after the first K for 1.5 s, or\n"
     "--slow-read-ms N ms (1 to 60000), or until a channel is closed;\n"
     "--slow-read-count holds N such reads (1 or more), one after another.\n"
+    "--call-bound-ms makes the test HAL declare a call bound of N ms (1 to\n"
+    "60000) in place of 10 ms: a helper's stall is then N ms plus 1 s.\n"
     "--destroy-unjoined destroys the driver of a run whose threads are not\n"
     "joined, prints the counts below without destroying the HAL, and ends\n"
     "the process at once.\n"
@@ -105,7 +109,10 @@ constexpr std::string_view USAGE =
     "--gone-after-reads makes the reads answer GONE once K have answered OK,\n"
     "as a chip unplugged, until the channel is closed; --absent-reopens\n"
     "then makes the next K opens answer ABSENT, the chip still away.\n"
-    "--helper places the channel on a helper thread (D-359).\n"
+    "--helper places the channel on a helper thread (D-359); a channel\n"
+    "whose configuration gives `scan: every_cycle` stays on the scan\n"
+    "thread, placed explicitly, which the slow-call rule never moves\n"
+    "(D-421).\n"
     "--wrong-kind-point gives the point INDEX of its channel as an unsigned\n"
     "raw, a kind its bool point does not take (D-376).\n"
     "--gone-at-held-write makes the first set_safe_state on the main\n"
@@ -238,6 +245,10 @@ private:
         if (arg == "--slow-read-ms") {
             return count(options_.slow_read_ms, MAX_SLOW_READ_MS) &&
                    options_.slow_read_ms > 0;
+        }
+        if (arg == "--call-bound-ms") {
+            return count(options_.call_bound_ms, MAX_CALL_BOUND_MS) &&
+                   options_.call_bound_ms > 0;
         }
         if (arg == "--slow-read-count") {
             return count(options_.slow_read_count, MAX_COUNT) &&
@@ -664,6 +675,23 @@ void wire_local_reload(ScanTestOptions& options) {
     }
 }
 
+namespace {
+
+// The placement the test HAL gives every channel: `--helper` or, as
+// `scan: auto` on the platform bus, a local channel's default, which the
+// slow-call rule may move (13.1; D-410); and `--call-bound-ms` (D-421).
+void place_lines(TestLines& lines, const ScanTestOptions& options) {
+    lines.placement.helper = options.helper;
+    if (options.call_bound_ms > 0) {
+        lines.placement.call_bound_ns =
+            std::int64_t{options.call_bound_ms} * NS_PER_MS;
+    }
+    lines.placement.reason = options.helper ? PlacementReason::HELPER_EXPLICIT
+                                            : PlacementReason::AUTO_PLATFORM;
+}
+
+}  // namespace
+
 int scan_test_run(int argc, char** argv) {
     // First, before the logger's thread (driver.h).
     if (!block_stop_signals().ok()) {
@@ -695,11 +723,7 @@ int scan_test_run(int argc, char** argv) {
     lines.gone_after_reads = options->gone_after_reads;
     lines.absent_reopens = options->absent_reopens;
     lines.wrong_kind_point = options->wrong_kind_point;
-    lines.placement.helper = options->helper;
-    // As `scan: auto` on the platform bus, a local channel's default: the
-    // slow-call rule may move it (13.1; D-410).
-    lines.placement.reason = options->helper ? PlacementReason::HELPER_EXPLICIT
-                                             : PlacementReason::AUTO_PLATFORM;
+    place_lines(lines, *options);
     for (const std::uint32_t line : options->high_lines) {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): the parser takes 0 to TEST_HAL_LINES - 1 only
         lines.lines[line].level = true;

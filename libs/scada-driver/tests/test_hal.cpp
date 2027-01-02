@@ -249,6 +249,26 @@ void describe_device(Describer& describer, NodeId device_node,
     }
 }
 
+// `channel: { scan }` of one channel item: `every_cycle` is kept, `auto`
+// is the default, and the test backend knows no other (D-421).
+void describe_scan(Describer& describer, NodeId item,
+                   CompiledChannel& channel) {
+    const std::optional<NodeId> map = describer.child(item, "channel");
+    if (!map) {
+        return;
+    }
+    const std::string_view scan = describer.text(*map, "scan");
+    if (scan == "every_cycle") {
+        auto binding = std::make_unique<TestHalChannelScan>();
+        binding->every_cycle = true;
+        channel.protocol = std::move(binding);
+    } else if (!scan.empty() && scan != "auto") {
+        const std::optional<NodeId> node = describer.child(*map, "scan");
+        describer.refuse(node.value_or(*map),
+                         "scan is auto or every_cycle for the test backend");
+    }
+}
+
 Status describe(const DriverConfig& config, CompiledConfig& out,
                 ConfigErrors& errors, const TestLines& script) {
     Describer describer(*config.document, config.tree, errors);
@@ -259,6 +279,7 @@ Status describe(const DriverConfig& config, CompiledConfig& out,
             break;
         }
         CompiledChannel& channel = out.channels[channel_index++];
+        describe_scan(describer, item, channel);
         std::size_t device_index = 0;
         for (const NodeId device_node : describer.items(item, "devices")) {
             if (device_index >= channel.devices.size()) {
@@ -573,9 +594,16 @@ HalStatus TestHal::reconfigure_channel(const CompiledChannel& old,
 }
 
 HalPlacement TestHal::placement(
-    const CompiledChannel& /*channel*/,
+    const CompiledChannel& channel,
     const HalChannelState& /*state*/) const noexcept {
-    return lines_->placement;
+    HalPlacement placed = lines_->placement;
+    if (const auto* const scan =
+            dynamic_cast<const TestHalChannelScan*>(channel.protocol.get());
+        scan != nullptr && scan->every_cycle) {
+        placed.helper = false;
+        placed.reason = PlacementReason::SCAN_EXPLICIT;
+    }
+    return placed;
 }
 
 void TestHal::found_levels(const CompiledChannel& /*channel*/,

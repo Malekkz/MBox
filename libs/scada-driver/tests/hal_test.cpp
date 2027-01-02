@@ -180,7 +180,10 @@ TEST(HalCompile, ARemoteOutputHasNoAtStart) {
 class TestHalChannelTest : public ::testing::Test {
 protected:
     void compile(const std::string& at_start) {
-        HalCompiled compiled = compile_with(hal_, io_tree(at_start));
+        compile_tree(io_tree(at_start));
+    }
+    void compile_tree(const std::string& tree) {
+        HalCompiled compiled = compile_with(hal_, tree);
         ASSERT_TRUE(compiled.status.ok()) << compiled.errors;
         config_ = std::move(compiled.config);
     }
@@ -211,6 +214,52 @@ TEST_F(TestHalChannelTest, SafeAtStartRequestsTheLineAtItsSafeState) {
     EXPECT_FALSE(lines().lines[5].level);  // `safe_state: off`
     hal().close_channel(channel(), *state());
     EXPECT_FALSE(lines().lines[5].requested);
+}
+
+// io_tree(`hold`) with `scan` in its channel's map.
+std::string with_scan(std::string_view scan) {
+    std::string tree = io_tree("hold");
+    constexpr std::string_view MAP = "type: tcp }";
+    tree.replace(tree.find(MAP), MAP.size(),
+                 "type: tcp, scan: " + std::string(scan) + " }");
+    return tree;
+}
+
+// D-421: an explicit `scan: every_cycle` is the scan thread with reason
+// SCAN_EXPLICIT, whatever the test set for the others, and keeps the call
+// bound; without it, placement is the test's.
+TEST_F(TestHalChannelTest, AnExplicitEveryCycleIsTheScanThread) {
+    lines().placement.helper = true;
+    lines().placement.reason = PlacementReason::HELPER_EXPLICIT;
+    lines().placement.call_bound_ns = 2 * TEST_CALL_BOUND_NS;
+    compile_tree(with_scan("every_cycle"));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
+    const HalPlacement placed = hal().placement(channel(), *state());
+    EXPECT_FALSE(placed.helper);
+    EXPECT_EQ(placed.reason, PlacementReason::SCAN_EXPLICIT);
+    EXPECT_EQ(placed.call_bound_ns, 2 * TEST_CALL_BOUND_NS);
+}
+
+TEST_F(TestHalChannelTest, AnAutoScanIsThePlacementTheTestSet) {
+    lines().placement.helper = true;
+    lines().placement.reason = PlacementReason::HELPER_EXPLICIT;
+    compile_tree(with_scan("auto"));
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(hal().open_channel(channel(), OpenKind::START, state()),
+              HalStatus::OK);
+    const HalPlacement placed = hal().placement(channel(), *state());
+    EXPECT_TRUE(placed.helper);
+    EXPECT_EQ(placed.reason, PlacementReason::HELPER_EXPLICIT);
+}
+
+TEST_F(TestHalChannelTest, AnotherScanIsRefused) {
+    const HalCompiled compiled = compile_with(hal(), with_scan("helper"));
+    EXPECT_FALSE(compiled.status.ok());
+    EXPECT_NE(compiled.errors.find("scan is auto or every_cycle"),
+              std::string::npos)
+        << compiled.errors;
 }
 
 TEST_F(TestHalChannelTest, HoldAtStartKeepsTheLevelFound) {
