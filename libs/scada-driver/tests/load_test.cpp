@@ -320,9 +320,9 @@ TEST_F(LoadStore, AVersionWithoutTheLatchFieldsNamesTheRemedy) {
             "target: d1.p, no_feedback: true }\n",
         ID_A, HASH_1);
     constexpr std::string_view LATCH = R"(,"0","10m","30m"])";
-    const std::size_t at = text.find(LATCH);
-    ASSERT_NE(at, std::string::npos) << text;
-    text.replace(at, LATCH.size(), "]");
+    const std::size_t latch_at = text.find(LATCH);
+    ASSERT_NE(latch_at, std::string::npos) << text;
+    text.replace(latch_at, LATCH.size(), "]");
     add_version(1, ID_A, HASH_1, text);
     set_active(1);
     const Loaded loaded = load(HASH_1);
