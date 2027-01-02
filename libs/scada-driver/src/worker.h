@@ -79,6 +79,17 @@ struct EngineHandover {
     std::optional<EventLog> events;
 };
 
+// Whether the stop eventfd wakes the worker's wait at the end of a turn
+// (#622, D-400). It does, unless the stop came with an order in progress:
+// then the eventfd stays readable, and the worker waits for that order's
+// next step without it. A stop seen with no order in progress wakes the
+// wait at once, so the loop ends at its check rather than at its next
+// timed wake.
+[[nodiscard]] constexpr bool stop_wakes_wait(bool stopping,
+                                             bool order_in_progress) noexcept {
+    return !stopping || !order_in_progress;
+}
+
 // The protocol drivers' channel thread (ProtocolThread, channel_thread.h).
 class Worker final : public ProtocolThread, private OrderHost {
 public:
@@ -271,9 +282,10 @@ public:
         offer_with_strings_pending_ = only;
     }
     // For tests only (DriverSettings::offer_gate): asked at each boundary
-    // before an offer is taken over; false: not at that boundary. Main
-    // thread, before `begin`.
-    void set_offer_gate(std::function<bool()> gate) override {
+    // before an offer is taken over, with the time the turn's step asks to
+    // wake at; false: not at that boundary. Main thread, before `begin`.
+    void set_offer_gate(
+        std::function<bool(std::int64_t next_ns)> gate) override {
         offer_gate_ = std::move(gate);
     }
 
@@ -297,8 +309,9 @@ private:
     void moved() noexcept { progress_.fetch_add(1, std::memory_order_relaxed); }
     // Whether an offer may be taken over at this boundary: not under the
     // test hooks that hold it (ignore_offers_, offer_gate_).
-    [[nodiscard]] bool offers_open() const {
-        return !ignore_offers_ && (!offer_gate_ || offer_gate_());
+    // `next_ns`: the time the turn's step asks to wake at, for the gate.
+    [[nodiscard]] bool offers_open(std::int64_t next_ns) const {
+        return !ignore_offers_ && (!offer_gate_ || offer_gate_(next_ns));
     }
     // Logs the engine's events through `events_`, and the summaries due.
     void hand_events(ChannelEngine& engine) noexcept;
@@ -409,7 +422,7 @@ private:
     ChannelCarry older_carry_;
     bool ignore_offers_ = false;
     bool offer_with_strings_pending_ = false;
-    std::function<bool()> offer_gate_;
+    std::function<bool(std::int64_t next_ns)> offer_gate_;
     // A hand-over taken over whose old transport is still to be closed
     // (worker thread; never held across a loop pass).
     EngineHandover* closing_ = nullptr;

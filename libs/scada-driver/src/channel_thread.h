@@ -181,7 +181,8 @@ public:
     // For tests only (DriverSettings): before `begin`.
     virtual void set_ignore_offers(bool ignore) noexcept = 0;
     virtual void set_offer_with_strings_pending(bool only) noexcept = 0;
-    virtual void set_offer_gate(std::function<bool()> gate) = 0;
+    virtual void set_offer_gate(
+        std::function<bool(std::int64_t next_ns)> gate) = 0;
 };
 
 // Makes the threads of a driver process. Stateless: the threads it makes
