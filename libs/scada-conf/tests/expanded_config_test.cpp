@@ -1037,6 +1037,48 @@ TEST(ExpandedLoader, RefusesAFailSafeEntryOutsideItsRules) {
               StatusCode::DATA_CORRUPT);
 }
 
+// A fail-safe entry without a field is refused by the field's name, never
+// given a default at load (D-401). An entry without the latch's fields, as
+// every file written before configuration schemas 0.69 has, is refused with
+// the remedy: commit again right after the upgrade.
+TEST(ExpandedLoader, AnEntryWithoutAFieldIsRefusedByItsName) {
+    const std::string text = small_file();
+    ASSERT_EQ(recounted(text), text);
+    struct Case {
+        std::string_view entry;
+        std::string_view missing;
+        bool remedy;
+    };
+    const std::vector<Case> cases{
+        {R"(["ps1.e","safe","safe","0s","hold","5s","3"])", "latch_after",
+         true},
+        {R"(["ps1.e","safe","safe","0s","hold","5s","3","3"])", "latch_window",
+         true},
+        {R"(["ps1.e","safe","safe","0s","hold","5s","3","3","10m"])",
+         "latch_clear_after", true},
+        {R"(["ps1.e","safe","safe","0s","hold","5s"])", "failsafe_max_refusals",
+         false},
+    };
+    for (const Case& one : cases) {
+        ExpandedLoadError error;
+        EXPECT_EQ(
+            load_expanded_config(recounted(changed(text, LAMP, one.entry)),
+                                 "io", {}, &error)
+                .status()
+                .code(),
+            StatusCode::DATA_CORRUPT)
+            << one.entry;
+        EXPECT_NE(error.reason.find("a fail_safe entry has no " +
+                                    std::string(one.missing)),
+                  std::string::npos)
+            << error.reason;
+        EXPECT_EQ(error.reason.find("commit the tree again right after the "
+                                    "upgrade") != std::string::npos,
+                  one.remedy)
+            << error.reason;
+    }
+}
+
 // --------------------------------------------------------- enumerations
 
 // The test tree with enums.yaml and a point of the meter naming one of its

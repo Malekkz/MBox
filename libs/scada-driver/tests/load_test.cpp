@@ -308,6 +308,37 @@ TEST_F(LoadStore, AFileTheReaderRefusesIsDamaged) {
               "damaged_version");
 }
 
+// A version written before configuration schemas 0.69 has fail-safe
+// entries without the latch's three fields. The driver refuses it, and the
+// start's ERROR names the missing key and the remedy (D-401): commit again
+// right after the upgrade.
+TEST_F(LoadStore, AVersionWithoutTheLatchFieldsNamesTheRemedy) {
+    std::string text = expanded_text(
+        test::one_device(ONE_POINT) +
+            "outputs:\n"
+            "  - { name: o1, area: a, safe_state: 0, kind: setpoint, "
+            "target: d1.p, no_feedback: true }\n",
+        ID_A, HASH_1);
+    constexpr std::string_view LATCH = R"(,"0","10m","30m"])";
+    const std::size_t at = text.find(LATCH);
+    ASSERT_NE(at, std::string::npos) << text;
+    text.replace(at, LATCH.size(), "]");
+    add_version(1, ID_A, HASH_1, text);
+    set_active(1);
+    const Loaded loaded = load(HASH_1);
+    EXPECT_EQ(loaded.outcome, LoadOutcome::DAMAGED);
+    const std::vector<StartRecord> records = refused_records(loaded);
+    ASSERT_FALSE(records.empty());
+    EXPECT_EQ(records[0].level, LogLevel::ERROR);
+    for (const std::string_view words :
+         {std::string_view("a fail_safe entry has no latch_after"),
+          std::string_view("commit the tree again right after the upgrade"),
+          std::string_view("outputs stay at their on_shutdown")}) {
+        EXPECT_NE(records[0].message.find(words), std::string::npos)
+            << records[0].message;
+    }
+}
+
 // A link at the file's path is never followed: the version is damaged
 // (the review of PR 252, S3).
 TEST_F(LoadStore, ALinkAtTheFileIsDamaged) {

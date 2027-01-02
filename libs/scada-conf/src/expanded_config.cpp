@@ -197,6 +197,32 @@ constexpr Status OTHER_VERSION(StatusCode::UNSUPPORTED,
     return value.has_value() && *value >= low_ms && *value <= high_ms;
 }
 
+// The fields of a fail-safe entry (13.3), in the file's order, and whether
+// each is one of the latch's (D-401).
+struct FailSafeField {
+    std::string_view name;
+    std::string FailSafeActions::*member;
+    bool latch;
+};
+constexpr std::array<FailSafeField, 10> FAIL_SAFE_FIELDS{{
+    {"output", &FailSafeActions::output, false},
+    {"on_shutdown", &FailSafeActions::on_shutdown, false},
+    {"on_control_loss", &FailSafeActions::on_control_loss, false},
+    {"after", &FailSafeActions::control_loss_after, false},
+    {"on_generation_change", &FailSafeActions::on_generation_change, false},
+    {"failsafe_retry", &FailSafeActions::failsafe_retry, false},
+    {"failsafe_max_refusals", &FailSafeActions::failsafe_max_refusals, false},
+    {"latch_after", &FailSafeActions::latch_after, true},
+    {"latch_window", &FailSafeActions::latch_window, true},
+    {"latch_clear_after", &FailSafeActions::latch_clear_after, true},
+}};
+// What the refusal of a file without the latch's fields says to do (D-401;
+// configuration schemas 0.69, migration).
+constexpr std::string_view LATCH_REMEDY =
+    " (the file was written before configuration schemas 0.69): commit the "
+    "tree again right after the upgrade; until then no channel is served and "
+    "outputs stay at their on_shutdown";
+
 // The rules of one fail-safe entry on its own (FailSafeActions; 7.2, 7.4):
 // the actions that exist; `after` from 0s to 10m, given for `safe` and
 // `release`; the retry from 1s to 60s and 1 to 10 refusals; the latch
@@ -1260,6 +1286,25 @@ private:
         }
     }
 
+    // The fields of one fail-safe entry, in the file's order. No field has
+    // a default here: an entry without one is refused by the key's name, and
+    // one without the latch's also with the remedy (D-401): a file written
+    // before the latch has none, and only a new commit writes them.
+    bool fail_safe_fields(FailSafeActions& actions) {
+        for (const FailSafeField& field : FAIL_SAFE_FIELDS) {
+            bool end = false;
+            if (!item(actions.*field.member, end)) {
+                return false;
+            }
+            if (end) {
+                return reason(
+                    "a fail_safe entry has no " + std::string(field.name) +
+                    (field.latch ? std::string(LATCH_REMEDY) : std::string()));
+            }
+        }
+        return true;
+    }
+
     bool read_fail_safe() {
         if (!key("fail_safe") || !expect(json::Token::BEGIN_ARRAY)) {
             return false;
@@ -1279,15 +1324,7 @@ private:
                 return limit("more fail_safe entries than the limit");
             }
             FailSafeActions actions;
-            if (!string(actions.output) || !string(actions.on_shutdown) ||
-                !string(actions.on_control_loss) ||
-                !string(actions.control_loss_after) ||
-                !string(actions.on_generation_change) ||
-                !string(actions.failsafe_retry) ||
-                !string(actions.failsafe_max_refusals) ||
-                !string(actions.latch_after) || !string(actions.latch_window) ||
-                !string(actions.latch_clear_after) ||
-                !expect(json::Token::END_ARRAY)) {
+            if (!fail_safe_fields(actions) || !expect(json::Token::END_ARRAY)) {
                 return false;
             }
             if (!valid_fail_safe(actions)) {
