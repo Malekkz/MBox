@@ -3312,6 +3312,13 @@ protected:
         start_commands({inputs_tags()}, few_pending(),
                        {"--input-high", "3", "--hold-reads-after", "5"});
     }
+    // The same on a helper thread (D-359): the held read is one exchange
+    // out while the orders after it wait behind it (#705, D-420).
+    void start_held_on_helper() {
+        start_commands(
+            {inputs_tags()}, few_pending(),
+            {"--input-high", "3", "--hold-reads-after", "5", "--helper"});
+    }
 
     // One more READ_NOW than the link holds, in one wake: once the BUSY
     // answer is there, the others are taken, and none is left in the queue.
@@ -3359,7 +3366,8 @@ protected:
         EXPECT_EQ(strange_, "");
         std::cout << "answered: ok=" << ok_ << " aborted=" << aborted_
                   << " busy=" << busy_ << " by_library=" << by_library_
-                  << " not_open=" << not_open_ << "\n";
+                  << " not_open=" << not_open_ << " timed_out=" << timed_out_
+                  << "\n";
     }
 
     // Posts READ_NOWs, each a few ms after the one before, and takes the
@@ -3425,7 +3433,7 @@ protected:
 
     void forget_answers() {
         answered_.clear();
-        busy_ = ok_ = aborted_ = by_library_ = not_open_ = 0;
+        busy_ = ok_ = aborted_ = by_library_ = not_open_ = timed_out_ = 0;
         strange_.clear();
     }
 
@@ -3451,6 +3459,11 @@ private:
         } else if (got->status == SCADA_RESULT_REJECTED &&
                    got->protocol_error == COMM_FAIL) {
             ++not_open_;  // before the channel's open (8.2 check 11, D-335)
+        } else if (got->status == SCADA_RESULT_TIMEOUT &&
+                   got->protocol_error == NO_RESPONSE) {
+            // A helper's exchange out past the stall bound, or past a
+            // reload's end bound (13.1, 13.5; D-359, D-420).
+            ++timed_out_;
         } else {
             strange_ += "status " + std::to_string(got->status) + " code " +
                         std::to_string(got->protocol_error) + "; ";
@@ -3464,6 +3477,7 @@ private:
     std::size_t aborted_ = 0;
     std::size_t by_library_ = 0;
     std::size_t not_open_ = 0;
+    std::size_t timed_out_ = 0;
     std::string strange_;  // every other answer
 };
 
@@ -3488,6 +3502,42 @@ TEST_F(ScanCommandsProcess, AStopAnswersEveryRequestTakenOnce) {
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-stop-overrun")"))
         << driver().err();
     expect_each_answered_once();
+}
+
+// D-420 (#705): a stop of a helper channel with a read out and the
+// orders after it waiting: each answered once, none left to the command
+// thread's end, exit 0.
+TEST_F(ScanCommandsProcess, AStopOfAHelperChannelAnswersEveryRequestTakenOnce) {
+    start_held_on_helper();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    const HalCounts printed = stop_cleanly();
+    EXPECT_EQ(printed.closes, printed.opens);
+    expect_each_answered_once();
+}
+
+// D-420 (#705): a reload in place of a helper channel, with a read out and
+// the orders after it waiting: the end refuses what waits and waits for the
+// exchange, or the rebuild answers what is left; each answered once, and
+// the link is whole after it (a full link is answered again).
+TEST_F(ScanCommandsProcess,
+       ALocalReloadOfAHelperChannelAnswersEveryRequestOnce) {
+    start_held_on_helper();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, few_pending("3s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    expect_each_answered_once();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(commands_ran(1)) << driver().err();
+    forget_answers();
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    expect_each_answered_once();
+    const HalCounts printed = stop_cleanly();
+    EXPECT_EQ(printed.closes, printed.opens);
 }
 
 // m6. A reload in place (DI 12, D-404): the orders in flight are answered

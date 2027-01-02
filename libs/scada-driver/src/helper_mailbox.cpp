@@ -36,6 +36,14 @@ SCADA_RT void HelperMailbox::post(std::int64_t now) noexcept {
     request_seq_.store(posted_, std::memory_order_release);
 }
 
+const HelperResult* HelperMailbox::peek() const noexcept {
+    if (!in_flight() ||
+        result_seq_.load(std::memory_order_acquire) != posted_) {
+        return nullptr;
+    }
+    return &result_;
+}
+
 SCADA_RT const HelperResult* HelperMailbox::take() noexcept {
     if (!in_flight() ||
         result_seq_.load(std::memory_order_acquire) != posted_) {

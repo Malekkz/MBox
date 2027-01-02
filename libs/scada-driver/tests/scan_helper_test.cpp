@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "../src/channel_end.h"
 #include "../src/channel_opener.h"
 #include "../src/command_link.h"
 #include "../src/helper_mailbox.h"
@@ -283,6 +284,126 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
+    // D-420 (#705): a READ_NOW of the button.
+    [[nodiscard]] Order read_now(std::uint64_t ticket) {
+        Order read{};
+        read.ticket = ticket;
+        read.device = 0;
+        read.point = BUTTON;
+        read.output = detail::NO_OUTPUT;
+        read.epoch = link_.device(0).epoch();
+        read.request.operation = SCADA_OP_READ_NOW;
+        read.request.expiry_mono_ns = now_ + 100 * STALL_NS;
+        return read;
+    }
+    // D-420: an exchange out carrying READ_NOW `OUT_READ` and the lamp's
+    // write, with READ_NOW `WAITING_READ` and the horn's write taken while
+    // it is out, waiting behind it. Their tickets in `out_write_` and
+    // `waiting_write_`.
+    void exchange_out_with_orders_waiting() {
+        exchange_out();
+        ASSERT_FALSE(HasFatalFailure());
+        orders_waiting();
+    }
+    // The exchange out, with the lamp's write and READ_NOW `OUT_READ`.
+    void exchange_out() {
+        taken_over();
+        ASSERT_TRUE(serve());  // the read out since the take-over
+        Order lamp = lamp_on(100 * STALL_NS);
+        Order read = read_now(OUT_READ);
+        ASSERT_TRUE(admit_all({&lamp, &read}));
+        scan();  // the read applied; the lamp's write and the READ_NOW out
+        ASSERT_TRUE(outcomes().empty());
+        ASSERT_TRUE(mailbox_.in_flight());
+        out_write_ = lamp.ticket;
+    }
+    // The horn's write and READ_NOW `WAITING_READ`, taken behind it.
+    void orders_waiting() {
+        Order horn = horn_on(100 * STALL_NS);
+        Order waiting = read_now(WAITING_READ);
+        ASSERT_TRUE(admit_all({&horn, &waiting}));
+        scan();  // both taken, behind the exchange
+        ASSERT_TRUE(outcomes().empty());
+        ASSERT_EQ(engine_pending(), 2U);
+        waiting_write_ = horn.ticket;
+    }
+    // Served and scanned until `stop` is done, at most `limit` times: the
+    // outcomes posted meanwhile.
+    [[nodiscard]] std::vector<detail::Outcome> answers_until_done(
+        std::uint64_t stop, int limit) {
+        std::vector<detail::Outcome> answered;
+        for (int each = 0; each < limit && !engine_->stop_done(stop); ++each) {
+            (void)serve();
+            scan();
+            const std::vector<detail::Outcome> more = outcomes();
+            answered.insert(answered.end(), more.begin(), more.end());
+        }
+        return answered;
+    }
+    // `answered` is the exchange's orders answered OK by its result and the
+    // waiting ones ABORTED NOT_STARTED, nothing sent.
+    [[nodiscard]] ::testing::AssertionResult applied_and_refused(
+        const std::vector<detail::Outcome>& answered) const {
+        std::vector<detail::Outcome> applied;
+        std::vector<detail::Outcome> refused;
+        for (const detail::Outcome& each : answered) {
+            (each.status == SCADA_RESULT_OK ? applied : refused)
+                .push_back(each);
+        }
+        if (const ::testing::AssertionResult ok_ones =
+                are(applied, {OUT_READ, out_write_}, SCADA_RESULT_OK);
+            !ok_ones) {
+            return ok_ones;
+        }
+        if (const ::testing::AssertionResult refused_ones = are(
+                refused, {WAITING_READ, waiting_write_}, SCADA_RESULT_ABORTED);
+            !refused_ones) {
+            return refused_ones;
+        }
+        return not_started(refused);
+    }
+    // `left` is the exchange's orders answered as at a stall: TIMEOUT
+    // NO_RESPONSE, the write sent, the READ_NOW not.
+    [[nodiscard]] ::testing::AssertionResult as_at_a_stall(
+        const std::vector<detail::Outcome>& left) const {
+        if (const ::testing::AssertionResult both =
+                are(left, {OUT_READ, out_write_}, SCADA_RESULT_TIMEOUT);
+            !both) {
+            return both;
+        }
+        for (const detail::Outcome& each : left) {
+            if (each.reason !=
+                    static_cast<std::uint16_t>(Reason::NO_RESPONSE) ||
+                each.sent != (each.ticket == out_write_)) {
+                return ::testing::AssertionFailure()
+                       << "ticket " << each.ticket << " reason " << each.reason
+                       << " sent " << each.sent;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+    static constexpr std::uint64_t OUT_READ = 77;
+    static constexpr std::uint64_t WAITING_READ = 78;
+    [[nodiscard]] std::uint64_t out_write() const { return out_write_; }
+    [[nodiscard]] std::uint64_t waiting_write() const { return waiting_write_; }
+    [[nodiscard]] ScanEngine& engine() { return *engine_; }
+    // Every outcome of `answered` ABORTED NOT_STARTED with nothing sent.
+    static ::testing::AssertionResult not_started(
+        const std::vector<detail::Outcome>& answered) {
+        for (const detail::Outcome& each : answered) {
+            if (each.status != SCADA_RESULT_ABORTED ||
+                each.reason !=
+                    static_cast<std::uint16_t>(Reason::NOT_STARTED) ||
+                each.sent) {
+                return ::testing::AssertionFailure()
+                       << "ticket " << each.ticket << " status "
+                       << int{each.status} << " reason " << each.reason
+                       << " sent " << each.sent;
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     [[nodiscard]] TestLines& lines() { return lines_; }
     [[nodiscard]] RecordingTags& tags() { return tags_; }
     [[nodiscard]] OrderLink& link() { return link_; }
@@ -305,6 +426,8 @@ private:
     HelperMailbox mailbox_{3, 3};
     std::unique_ptr<ScanEngine> engine_;
     std::uint64_t tickets_ = 0;
+    std::uint64_t out_write_ = 0;
+    std::uint64_t waiting_write_ = 0;
 };
 
 TEST_F(ScanHelperTest, TheScanMakesNoHalCallOfAHelperChannel) {
@@ -766,6 +889,83 @@ TEST_F(ScanHelperTest, AnOrderAfterTheReturnIsWritten) {
     ASSERT_TRUE(link().admit(order));
     EXPECT_TRUE(are(answers_within(4), {order.ticket}, SCADA_RESULT_OK));
     EXPECT_TRUE(lines().lines[5].level);
+}
+
+// D-420 (#705), A1 and A2: at a reload's end, with an exchange out, the
+// orders waiting behind it are refused at once, ABORTED NOT_STARTED with
+// nothing sent; the end is not done until the exchange's own orders are
+// answered by its result, each once.
+TEST_F(ScanHelperTest, AnEndRefusesWhatWaitsAndWaitsForTheExchange) {
+    exchange_out_with_orders_waiting();
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t end =
+        engine().request_channel_end(detail::ChannelEnd{});
+    scan();
+    const std::vector<detail::Outcome> refused = outcomes();
+    EXPECT_TRUE(
+        are(refused, {WAITING_READ, waiting_write()}, SCADA_RESULT_ABORTED));
+    EXPECT_TRUE(not_started(refused));
+    EXPECT_FALSE(engine().stop_done(end));
+    scan();
+    EXPECT_FALSE(engine().stop_done(end)) << "the exchange is still out";
+    ASSERT_TRUE(serve());
+    scan();
+    const std::vector<detail::Outcome> answered = outcomes();
+    EXPECT_TRUE(are(answered, {OUT_READ, out_write()}, SCADA_RESULT_OK));
+    EXPECT_TRUE(engine().stop_done(end));
+    EXPECT_EQ(engine_pending(), 0U);
+    EXPECT_EQ(answers_over(2), 0U);  // never answered twice
+    EXPECT_EQ(link().in_flight(), 0U);
+}
+
+// D-420: the stop (SIGTERM) settles the same way, its rows' own rules kept
+// (A5): the waiting orders refused at once, the exchange's answered by its
+// result, and the stop done only after both and the rows.
+TEST_F(ScanHelperTest, AStopRefusesWhatWaitsAndWaitsForTheExchange) {
+    exchange_out_with_orders_waiting();
+    ASSERT_FALSE(HasFatalFailure());
+    const std::uint64_t stop = engine().request_fail_safe_shutdown();
+    scan();
+    const std::vector<detail::Outcome> refused = outcomes();
+    EXPECT_TRUE(
+        are(refused, {WAITING_READ, waiting_write()}, SCADA_RESULT_ABORTED));
+    EXPECT_TRUE(not_started(refused));
+    EXPECT_FALSE(engine().stop_done(stop));
+    const std::vector<detail::Outcome> answered = answers_until_done(stop, 4);
+    EXPECT_TRUE(engine().stop_done(stop));
+    EXPECT_TRUE(are(answered, {OUT_READ, out_write()}, SCADA_RESULT_OK));
+    EXPECT_EQ(link().in_flight(), 0U);
+}
+
+// D-420, A4: the end's bound passed with the exchange still out. The
+// engine's owner, the scan paused, answers what is left: the exchange's
+// orders as at a stall (the write TIMEOUT NO_RESPONSE, sent; the READ_NOW as
+// after a failed read), the waiting ones ABORTED NOT_STARTED. Each once: the
+// late result answers nothing more.
+TEST_F(ScanHelperTest, WhatIsLeftIsAnsweredOnceAsAtAStall) {
+    exchange_out_with_orders_waiting();
+    ASSERT_FALSE(HasFatalFailure());
+    (void)engine().request_channel_end(detail::ChannelEnd{});
+    scan();
+    EXPECT_EQ(outcomes().size(), 2U);  // the waiting ones (above)
+    engine().answer_left(now());
+    EXPECT_TRUE(as_at_a_stall(outcomes()));
+    EXPECT_EQ(engine_pending(), 0U);
+    EXPECT_EQ(link().in_flight(), 0U);
+    ASSERT_TRUE(serve());  // the late result
+    engine().answer_left(now());
+    EXPECT_TRUE(outcomes().empty());
+}
+
+// D-420, A4: a result already in the mailbox when the owner answers what
+// is left is applied for what it says.
+TEST_F(ScanHelperTest, WhatIsLeftTakesAResultAlreadyIn) {
+    exchange_out_with_orders_waiting();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(serve());
+    engine().answer_left(now());
+    EXPECT_TRUE(applied_and_refused(outcomes()));
+    EXPECT_EQ(link().in_flight(), 0U);
 }
 
 // An order answered as one whose write was not made: REJECTED COMM_FAIL,

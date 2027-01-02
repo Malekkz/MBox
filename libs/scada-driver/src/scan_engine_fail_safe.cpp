@@ -171,6 +171,11 @@ SCADA_RT void ScanEngine::publish_stop() noexcept {
 
 SCADA_RT bool ScanEngine::stop_rows_settled() const noexcept {
     for (const Channel& channel : channels_) {
+        // An order of a helper's exchange is answered by its result or at
+        // a stall before the stop is done (D-420, A2).
+        if (helper_orders_out(channel)) {
+            return false;
+        }
         if (channel.state == nullptr) {
             // Never opened: not waited for, unless a state was handed over
             // that this cycle did not take over yet.

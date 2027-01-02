@@ -314,6 +314,11 @@ public:
     // it; false, and nothing posted, when it is not held.
     bool end(OrderLink& link, const OrderEnd& end) noexcept;
     [[nodiscard]] std::size_t size() const noexcept { return held_.size(); }
+    // The ticket of the first order held; 0 when none is (D-420: the
+    // engine's owner ends what is left).
+    [[nodiscard]] std::uint64_t first_ticket() const noexcept {
+        return held_.empty() ? 0 : held_.front().ticket;
+    }
 
 private:
     struct Held {

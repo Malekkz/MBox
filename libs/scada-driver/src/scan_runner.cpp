@@ -594,6 +594,7 @@ void ScanThread::serve() noexcept {
         // stop wins over a pause asked at the same time.
         if (stop_.load(std::memory_order_seq_cst) ||
             rebuild_.load(std::memory_order_acquire) != Rebuild::PAUSING) {
+            answer_left();
             publish_stopped();
             phase_.store(Phase::DONE, std::memory_order_release);
             return;
@@ -607,6 +608,7 @@ void ScanThread::serve() noexcept {
         if (!await_rebuild()) {
             // A stop while paused ends as a stop while running: the old
             // sinks, which still serve, publish the states after it.
+            answer_left();
             publish_stopped();
             phase_.store(Phase::DONE, std::memory_order_release);
             return;
@@ -635,7 +637,18 @@ bool ScanThread::await_rebuild() noexcept {
     }
 }
 
+void ScanThread::answer_left() noexcept {
+    if (engine_ != nullptr) {
+        engine_->answer_left(clock_->monotonic_ns());
+    }
+}
+
 bool ScanThread::rebuild_now() noexcept {
+    // The helpers are joined before the rebuild is given: each order the
+    // old engine still holds is answered once, by a result in or as at a
+    // stall, on this thread, which owns its tags (D-420, A4). Whatever
+    // follows, the old engine makes no cycle again.
+    answer_left();
     Built built;
     const Status made =
         build_aside(built, given_channels_, *given_opener_, given_begins_,
@@ -1538,15 +1551,25 @@ bool ScanRunner::untaken_gone(std::size_t index) noexcept {
     if (slot.status() != OpenStatus::OPEN || !slot.on_helper()) {
         return false;
     }
-    // The scan and the helper are joined: the mailbox is this thread's.
-    const HelperResult* const result = opener_->mailbox(index).take();
+    // The scan is paused and the helper joined: the mailbox is this
+    // thread's until the rebuild is given.
+    HelperMailbox& mailbox = opener_->mailbox(index);
+    const HelperResult* const result = mailbox.peek();
     if (result == nullptr) {
         return false;
     }
     const auto gone = [](const HelperCall& call) {
         return call.made && call.status == HalStatus::GONE;
     };
-    return gone(result->safe) || gone(result->write) || gone(result->read);
+    if (!(gone(result->safe) || gone(result->write) || gone(result->read))) {
+        // Left in: the rebuilt thread applies it for what it says, and so
+        // answers the orders it carried (ScanEngine::answer_left, D-420).
+        return false;
+    }
+    // Taken: the line is held gone here, so the old engine must not end it
+    // again; what the exchange carried is answered as at a stall.
+    (void)mailbox.take();
+    return true;
 }
 
 HelperStart start_helper_thread(std::unique_ptr<HelperThread>& helper,
