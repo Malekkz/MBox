@@ -290,10 +290,8 @@ SCADA_RT bool ScanEngine::pick_orders(Channel& channel,
         // The stop (A-2 of the SCADA review of the 287-d plan; D-254): no
         // order is written after the stop request, hold rows included. A
         // write already made in an earlier cycle was answered then.
-        if (stopping_) {
-            posted |= refuse(channel, order,
-                             Answer{.status = SCADA_RESULT_ABORTED,
-                                    .reason = Reason::NOT_STARTED});
+        if (const std::optional<Answer> refused = stop_refusal()) {
+            posted |= refuse(channel, order, *refused);
             erase();
             continue;
         }

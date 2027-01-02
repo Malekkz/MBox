@@ -309,6 +309,10 @@ private:
     void serve() noexcept;
     // PAUSED: waits for `rebuild` or a stop; true for a rebuild.
     [[nodiscard]] bool await_rebuild() noexcept;
+    // After the last cycle of this engine (a stop, or a rebuild about to
+    // retire it): every order it still holds answered once
+    // (ScanEngine::answer_left; D-420, A4). This thread, outside a cycle.
+    void answer_left() noexcept;
     // Builds what `rebuild` gave; false when the thread is to end.
     [[nodiscard]] bool rebuild_now() noexcept;
     void fail(Status status) noexcept;

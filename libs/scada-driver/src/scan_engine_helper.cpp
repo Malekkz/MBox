@@ -72,6 +72,11 @@ SCADA_RT bool ScanEngine::helper_cycle(Channel& channel) noexcept {
     }
     now = clock_->monotonic_ns();
     const bool idle = !mailbox.in_flight() && channel.state != nullptr;
+    if (!idle) {
+        // Not picked now: while stopping, what waits is refused at once,
+        // not held for the exchange or an open (D-420, A1).
+        posted |= refuse_waiting(channel);
+    }
     if (idle) {
         // The orders are picked only between exchanges, so that the batch
         // in flight keeps its places in `pending`: while one is out,
@@ -257,22 +262,121 @@ SCADA_RT bool ScanEngine::sweep_pending(Channel& channel,
             continue;
         }
         posted |= refuse(channel, order, *refused);
-        // Within the capacity: no allocation. The places of the batch and
-        // of `dropped` follow (the C++ review of PR 590).
-        channel.pending.erase(channel.pending.begin() +
-                              static_cast<std::ptrdiff_t>(index));
-        for (std::size_t& picked : channel.batch) {
-            if (picked > index) {
-                --picked;
+        erase_pending(channel, index);
+    }
+    return posted;
+}
+
+SCADA_RT void ScanEngine::erase_pending(Channel& channel,
+                                        std::size_t index) noexcept {
+    // Within the capacity: no allocation. The places of the batch and of
+    // `dropped` follow (the C++ review of PR 590).
+    channel.pending.erase(channel.pending.begin() +
+                          static_cast<std::ptrdiff_t>(index));
+    for (std::size_t& picked : channel.batch) {
+        if (picked > index) {
+            --picked;
+        }
+    }
+    for (std::size_t& taken : channel.dropped) {
+        if (taken > index) {
+            --taken;
+        }
+    }
+}
+
+SCADA_RT bool ScanEngine::refuse_waiting(Channel& channel) noexcept {
+    const std::optional<Answer> refused = stop_refusal();
+    if (!refused || channel.served.link == nullptr) {
+        return false;
+    }
+    bool posted = false;
+    std::size_t index = 0;
+    while (index < channel.pending.size()) {
+        // The exchange's own (the batch) and the stop's claims (`dropped`)
+        // are answered by its result or at a stall (D-420, A3).
+        const bool out =
+            std::find(channel.batch.begin(), channel.batch.end(), index) !=
+                channel.batch.end() ||
+            std::find(channel.dropped.begin(), channel.dropped.end(), index) !=
+                channel.dropped.end();
+        if (out) {
+            ++index;
+            continue;
+        }
+        posted |= refuse(channel, channel.pending[index], *refused);
+        erase_pending(channel, index);
+    }
+    // The READ_NOWs taken after the post wait for no read now.
+    const std::size_t posted_reads =
+        std::min(channel.posted_reads, channel.reads.size());
+    for (std::size_t read = posted_reads; read < channel.reads.size(); ++read) {
+        posted |= channel.served.link->refuse(channel.reads[read],
+                                              refused->status, refused->reason);
+    }
+    channel.reads.erase(
+        channel.reads.begin() + static_cast<std::ptrdiff_t>(posted_reads),
+        channel.reads.end());
+    return posted;
+}
+
+SCADA_RT bool ScanEngine::helper_orders_out(const Channel& channel) noexcept {
+    if (!channel.on_helper) {
+        return false;
+    }
+    const bool unanswered = std::any_of(
+        channel.batch_answered.begin(),
+        channel.batch_answered.begin() +
+            static_cast<std::ptrdiff_t>(
+                std::min(channel.batch.size(), channel.batch_answered.size())),
+        [](std::uint8_t answered) { return answered == 0; });
+    return unanswered || !channel.dropped.empty() || channel.posted_reads > 0 ||
+           channel.held.size() > 0;
+}
+
+void ScanEngine::answer_left(std::int64_t now) noexcept {
+    for (Channel& channel : channels_) {
+        if (channel.served.link == nullptr) {
+            continue;
+        }
+        OrderLink& link = *channel.served.link;
+        HelperMailbox* const mailbox = channel.served.mailbox;
+        if (mailbox != nullptr && mailbox->in_flight()) {
+            // The mailbox is taken once: a result in is applied for what it
+            // says; else the exchange is applied as a stall, once.
+            if (const HelperResult* result = mailbox->take()) {
+                (void)apply_result(channel, *result, now);
+            } else if (!channel.stalled) {
+                (void)stall(channel, now);
             }
         }
-        for (std::size_t& taken : channel.dropped) {
-            if (taken > index) {
-                --taken;
+        // What is left was never handed over: ended as the stop ends it.
+        const Answer refused{.status = SCADA_RESULT_ABORTED,
+                             .reason = Reason::NOT_STARTED};
+        for (const Order& order : channel.pending) {
+            (void)refuse(channel, order, refused);  // none if already ended
+        }
+        channel.pending.clear();
+        channel.batch.clear();
+        channel.batch_answered.clear();
+        channel.dropped.clear();
+        for (const Order& order : channel.reads) {
+            (void)link.refuse(order, refused.status, refused.reason);
+        }
+        channel.reads.clear();
+        channel.posted_reads = 0;
+        // Any order still held was never handed over (a stall or a result
+        // answered those that were): claimed, then ended as the stop ends
+        // it; one the command thread's stop claimed first is its to answer
+        // and leaves the table unanswered here (D-181).
+        while (channel.held.size() > 0) {
+            const std::uint64_t ticket = channel.held.first_ticket();
+            if (channel.held.claim(link, ticket)) {
+                (void)channel.held.end(
+                    link, OrderEnd{.ticket = ticket, .answer = refused});
             }
         }
     }
-    return posted;
 }
 
 }  // namespace scada::driver::detail

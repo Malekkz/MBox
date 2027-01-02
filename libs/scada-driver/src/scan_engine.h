@@ -502,6 +502,17 @@ public:
     }
     // Request `number` was taken by a cycle that then published settled: a
     // cycle that took only earlier requests never answers for it.
+    // The scan thread, after the engine's last cycle (D-420, A4): every
+    // order the engine still holds is answered once. It writes tags, so it
+    // runs on the thread that owns them (contract 13.2), outside a cycle. Per
+    // helper channel: a result in its mailbox is taken and applied, else an
+    // exchange still out is applied as a stall; then, on every channel, the
+    // orders not answered yet are ended by the stop's refusal (ABORTED
+    // NOT_STARTED, nothing sent) and the answers held are flushed. Called
+    // before a rebuild retires the engine, the helpers joined, and at a stop
+    // before the thread ends, so before the command thread abandons what is
+    // left. Not real-time.
+    void answer_left(std::int64_t now) noexcept;
     [[nodiscard]] bool stop_done(std::uint64_t number) const noexcept {
         const StopProgress progress = stop_progress();
         return progress.taken >= number && progress.settled;
@@ -735,6 +746,21 @@ private:
     // at the post) in `pending` are kept, and neither is swept.
     SCADA_RT static bool sweep_pending(Channel& channel,
                                        std::int64_t now) noexcept;
+    // While stopping with an exchange in flight (D-420, A1): the orders
+    // waiting behind it, the writes of `pending` in neither the batch nor
+    // `dropped` and the READ_NOWs past `posted_reads`, ended at once by
+    // `stop_refusal`, nothing sent. The places of the batch and of `dropped`
+    // are kept. True when it posted an outcome.
+    SCADA_RT bool refuse_waiting(Channel& channel) noexcept;
+    // Order `index` of `pending` removed, the places of the batch and of
+    // `dropped` after it moved down by one. Within the capacity.
+    SCADA_RT static void erase_pending(Channel& channel,
+                                       std::size_t index) noexcept;
+    // Whether a helper channel still holds an order of an exchange or an
+    // answer not posted (D-420, A2): a batch entry not answered, a claim
+    // of the stop in `dropped`, READ_NOWs posted, or an order still held.
+    SCADA_RT [[nodiscard]] static bool helper_orders_out(
+        const Channel& channel) noexcept;
     // With no exchange in flight: the next request, the fail-safe writes due
     // (their lines left out of the orders' writes, 13.5), the orders' writes
     // and the read, posted at `now`.
@@ -892,6 +918,17 @@ private:
     SCADA_RT bool answer_writes(Channel& channel, HalStatus status,
                                 std::int64_t first_sent,
                                 std::int64_t last_sent) noexcept;
+    // The stop's refusal (A-2 of D-254): while stopping, no order is
+    // written, and each is ended ABORTED NOT_STARTED with nothing sent;
+    // none otherwise. The one rule for the pick and for the orders waiting
+    // behind a helper's exchange (D-420, A1).
+    SCADA_RT [[nodiscard]] std::optional<Answer> stop_refusal() const noexcept {
+        if (!stopping_) {
+            return std::nullopt;
+        }
+        return Answer{.status = SCADA_RESULT_ABORTED,
+                      .reason = Reason::NOT_STARTED};
+    }
     // The refusal of order `order`, nothing sent: claimed, then ended with
     // `answer`; nothing when the stop claimed it first. True when posted.
     SCADA_RT static bool refuse(Channel& channel, const Order& order,

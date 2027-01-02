@@ -3312,6 +3312,13 @@ protected:
         start_commands({inputs_tags()}, few_pending(),
                        {"--input-high", "3", "--hold-reads-after", "5"});
     }
+    // The same on a helper thread (D-359): the held read is one exchange
+    // out while the orders after it wait behind it (#705, D-420).
+    void start_held_on_helper() {
+        start_commands(
+            {inputs_tags()}, few_pending(),
+            {"--input-high", "3", "--hold-reads-after", "5", "--helper"});
+    }
 
     // One more READ_NOW than the link holds, in one wake: once the BUSY
     // answer is there, the others are taken, and none is left in the queue.
@@ -3488,6 +3495,42 @@ TEST_F(ScanCommandsProcess, AStopAnswersEveryRequestTakenOnce) {
     EXPECT_FALSE(has(driver().err(), R"(MESSAGE_ID="driver-stop-overrun")"))
         << driver().err();
     expect_each_answered_once();
+}
+
+// D-420 (#705): a stop of a helper channel with a read out and the
+// orders after it waiting: each answered once, none left to the command
+// thread's end, exit 0.
+TEST_F(ScanCommandsProcess, AStopOfAHelperChannelAnswersEveryRequestTakenOnce) {
+    start_held_on_helper();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    const HalCounts printed = stop_cleanly();
+    EXPECT_EQ(printed.closes, printed.opens);
+    expect_each_answered_once();
+}
+
+// D-420 (#705): a reload in place of a helper channel, with a read out and
+// the orders after it waiting: the end refuses what waits and waits for the
+// exchange, or the rebuild answers what is left; each answered once, and
+// the link is whole after it (a full link is answered again).
+TEST_F(ScanCommandsProcess,
+       ALocalReloadOfAHelperChannelAnswersEveryRequestOnce) {
+    start_held_on_helper();
+    ASSERT_FALSE(HasFatalFailure());
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    add_active(2, ID_B, few_pending("3s"));
+    ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"));
+    expect_each_answered_once();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_TRUE(commands_ran(1)) << driver().err();
+    forget_answers();
+    post_a_full_link();
+    ASSERT_FALSE(HasFatalFailure());
+    expect_each_answered_once();
+    const HalCounts printed = stop_cleanly();
+    EXPECT_EQ(printed.closes, printed.opens);
 }
 
 // m6. A reload in place (DI 12, D-404): the orders in flight are answered

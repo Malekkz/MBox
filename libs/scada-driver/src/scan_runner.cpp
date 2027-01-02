@@ -594,6 +594,7 @@ void ScanThread::serve() noexcept {
         // stop wins over a pause asked at the same time.
         if (stop_.load(std::memory_order_seq_cst) ||
             rebuild_.load(std::memory_order_acquire) != Rebuild::PAUSING) {
+            answer_left();
             publish_stopped();
             phase_.store(Phase::DONE, std::memory_order_release);
             return;
@@ -607,6 +608,7 @@ void ScanThread::serve() noexcept {
         if (!await_rebuild()) {
             // A stop while paused ends as a stop while running: the old
             // sinks, which still serve, publish the states after it.
+            answer_left();
             publish_stopped();
             phase_.store(Phase::DONE, std::memory_order_release);
             return;
@@ -635,7 +637,18 @@ bool ScanThread::await_rebuild() noexcept {
     }
 }
 
+void ScanThread::answer_left() noexcept {
+    if (engine_ != nullptr) {
+        engine_->answer_left(clock_->monotonic_ns());
+    }
+}
+
 bool ScanThread::rebuild_now() noexcept {
+    // The helpers are joined before the rebuild is given: each order the
+    // old engine still holds is answered once, by a result in or as at a
+    // stall, on this thread, which owns its tags (D-420, A4). Whatever
+    // follows, the old engine makes no cycle again.
+    answer_left();
     Built built;
     const Status made =
         build_aside(built, given_channels_, *given_opener_, given_begins_,

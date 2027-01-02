@@ -16,6 +16,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "../src/channel_end.h"
 #include "../src/channel_opener.h"
 #include "../src/command_link.h"
 #include "../src/helper_mailbox.h"
@@ -300,6 +301,12 @@ protected:
     // it is out, waiting behind it. Their tickets in `out_write_` and
     // `waiting_write_`.
     void exchange_out_with_orders_waiting() {
+        exchange_out();
+        ASSERT_FALSE(HasFatalFailure());
+        orders_waiting();
+    }
+    // The exchange out, with the lamp's write and READ_NOW `OUT_READ`.
+    void exchange_out() {
         taken_over();
         ASSERT_TRUE(serve());  // the read out since the take-over
         Order lamp = lamp_on(100 * STALL_NS);
@@ -308,14 +315,72 @@ protected:
         scan();  // the read applied; the lamp's write and the READ_NOW out
         ASSERT_TRUE(outcomes().empty());
         ASSERT_TRUE(mailbox_.in_flight());
+        out_write_ = lamp.ticket;
+    }
+    // The horn's write and READ_NOW `WAITING_READ`, taken behind it.
+    void orders_waiting() {
         Order horn = horn_on(100 * STALL_NS);
         Order waiting = read_now(WAITING_READ);
         ASSERT_TRUE(admit_all({&horn, &waiting}));
         scan();  // both taken, behind the exchange
         ASSERT_TRUE(outcomes().empty());
         ASSERT_EQ(engine_pending(), 2U);
-        out_write_ = lamp.ticket;
         waiting_write_ = horn.ticket;
+    }
+    // Served and scanned until `stop` is done, at most `limit` times: the
+    // outcomes posted meanwhile.
+    [[nodiscard]] std::vector<detail::Outcome> answers_until_done(
+        std::uint64_t stop, int limit) {
+        std::vector<detail::Outcome> answered;
+        for (int each = 0; each < limit && !engine_->stop_done(stop); ++each) {
+            (void)serve();
+            scan();
+            const std::vector<detail::Outcome> more = outcomes();
+            answered.insert(answered.end(), more.begin(), more.end());
+        }
+        return answered;
+    }
+    // `answered` is the exchange's orders answered OK by its result and the
+    // waiting ones ABORTED NOT_STARTED, nothing sent.
+    [[nodiscard]] ::testing::AssertionResult applied_and_refused(
+        const std::vector<detail::Outcome>& answered) const {
+        std::vector<detail::Outcome> applied;
+        std::vector<detail::Outcome> refused;
+        for (const detail::Outcome& each : answered) {
+            (each.status == SCADA_RESULT_OK ? applied : refused)
+                .push_back(each);
+        }
+        if (const ::testing::AssertionResult ok_ones =
+                are(applied, {OUT_READ, out_write_}, SCADA_RESULT_OK);
+            !ok_ones) {
+            return ok_ones;
+        }
+        if (const ::testing::AssertionResult refused_ones = are(
+                refused, {WAITING_READ, waiting_write_}, SCADA_RESULT_ABORTED);
+            !refused_ones) {
+            return refused_ones;
+        }
+        return not_started(refused);
+    }
+    // `left` is the exchange's orders answered as at a stall: TIMEOUT
+    // NO_RESPONSE, the write sent, the READ_NOW not.
+    [[nodiscard]] ::testing::AssertionResult as_at_a_stall(
+        const std::vector<detail::Outcome>& left) const {
+        if (const ::testing::AssertionResult both =
+                are(left, {OUT_READ, out_write_}, SCADA_RESULT_TIMEOUT);
+            !both) {
+            return both;
+        }
+        for (const detail::Outcome& each : left) {
+            if (each.reason !=
+                    static_cast<std::uint16_t>(Reason::NO_RESPONSE) ||
+                each.sent != (each.ticket == out_write_)) {
+                return ::testing::AssertionFailure()
+                       << "ticket " << each.ticket << " reason " << each.reason
+                       << " sent " << each.sent;
+            }
+        }
+        return ::testing::AssertionSuccess();
     }
     static constexpr std::uint64_t OUT_READ = 77;
     static constexpr std::uint64_t WAITING_READ = 78;
@@ -866,20 +931,9 @@ TEST_F(ScanHelperTest, AStopRefusesWhatWaitsAndWaitsForTheExchange) {
         are(refused, {WAITING_READ, waiting_write()}, SCADA_RESULT_ABORTED));
     EXPECT_TRUE(not_started(refused));
     EXPECT_FALSE(engine().stop_done(stop));
-    std::vector<detail::Outcome> answered;
-    for (int exchange = 0; exchange < 4 && !engine().stop_done(stop);
-         ++exchange) {
-        (void)serve();
-        scan();
-        const std::vector<detail::Outcome> more = outcomes();
-        answered.insert(answered.end(), more.begin(), more.end());
-    }
+    const std::vector<detail::Outcome> answered = answers_until_done(stop, 4);
     EXPECT_TRUE(engine().stop_done(stop));
-    ASSERT_EQ(answered.size(), 2U);
-    for (const detail::Outcome& each : answered) {
-        EXPECT_TRUE(each.ticket == OUT_READ || each.ticket == out_write())
-            << each.ticket;
-    }
+    EXPECT_TRUE(are(answered, {OUT_READ, out_write()}, SCADA_RESULT_OK));
     EXPECT_EQ(link().in_flight(), 0U);
 }
 
@@ -895,12 +949,7 @@ TEST_F(ScanHelperTest, WhatIsLeftIsAnsweredOnceAsAtAStall) {
     scan();
     EXPECT_EQ(outcomes().size(), 2U);  // the waiting ones (above)
     engine().answer_left(now());
-    const std::vector<detail::Outcome> left = outcomes();
-    EXPECT_TRUE(are(left, {OUT_READ, out_write()}, SCADA_RESULT_TIMEOUT));
-    for (const detail::Outcome& each : left) {
-        EXPECT_EQ(each.reason, static_cast<std::uint16_t>(Reason::NO_RESPONSE));
-        EXPECT_EQ(each.sent, each.ticket == out_write()) << each.ticket;
-    }
+    EXPECT_TRUE(as_at_a_stall(outcomes()));
     EXPECT_EQ(engine_pending(), 0U);
     EXPECT_EQ(link().in_flight(), 0U);
     ASSERT_TRUE(serve());  // the late result
@@ -915,15 +964,7 @@ TEST_F(ScanHelperTest, WhatIsLeftTakesAResultAlreadyIn) {
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_TRUE(serve());
     engine().answer_left(now());
-    std::vector<detail::Outcome> ok;
-    std::vector<detail::Outcome> refused;
-    for (const detail::Outcome& each : outcomes()) {
-        (each.status == SCADA_RESULT_OK ? ok : refused).push_back(each);
-    }
-    EXPECT_TRUE(are(ok, {OUT_READ, out_write()}, SCADA_RESULT_OK));
-    EXPECT_TRUE(
-        are(refused, {WAITING_READ, waiting_write()}, SCADA_RESULT_ABORTED));
-    EXPECT_TRUE(not_started(refused));
+    EXPECT_TRUE(applied_and_refused(outcomes()));
     EXPECT_EQ(link().in_flight(), 0U);
 }
 
