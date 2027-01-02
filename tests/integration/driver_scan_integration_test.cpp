@@ -3366,7 +3366,8 @@ protected:
         EXPECT_EQ(strange_, "");
         std::cout << "answered: ok=" << ok_ << " aborted=" << aborted_
                   << " busy=" << busy_ << " by_library=" << by_library_
-                  << " not_open=" << not_open_ << "\n";
+                  << " not_open=" << not_open_ << " timed_out=" << timed_out_
+                  << "\n";
     }
 
     // Posts READ_NOWs, each a few ms after the one before, and takes the
@@ -3432,7 +3433,7 @@ protected:
 
     void forget_answers() {
         answered_.clear();
-        busy_ = ok_ = aborted_ = by_library_ = not_open_ = 0;
+        busy_ = ok_ = aborted_ = by_library_ = not_open_ = timed_out_ = 0;
         strange_.clear();
     }
 
@@ -3458,6 +3459,11 @@ private:
         } else if (got->status == SCADA_RESULT_REJECTED &&
                    got->protocol_error == COMM_FAIL) {
             ++not_open_;  // before the channel's open (8.2 check 11, D-335)
+        } else if (got->status == SCADA_RESULT_TIMEOUT &&
+                   got->protocol_error == NO_RESPONSE) {
+            // A helper's exchange out past the stall bound, or past a
+            // reload's end bound (13.1, 13.5; D-359, D-420).
+            ++timed_out_;
         } else {
             strange_ += "status " + std::to_string(got->status) + " code " +
                         std::to_string(got->protocol_error) + "; ";
@@ -3471,6 +3477,7 @@ private:
     std::size_t aborted_ = 0;
     std::size_t by_library_ = 0;
     std::size_t not_open_ = 0;
+    std::size_t timed_out_ = 0;
     std::string strange_;  // every other answer
 };
 
