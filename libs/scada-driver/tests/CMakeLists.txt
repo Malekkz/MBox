@@ -311,6 +311,10 @@ target_link_options(scada-drv-scan-test PRIVATE
   "LINKER:--wrap=clock_nanosleep")
 target_link_libraries(scada-drv-scan-test PRIVATE scada-drv-scan-test-support)
 scada_target_defaults(scada-drv-scan-test)
+# Its command line (D-421).
+scada_add_test(scada-drv-scan-test-args-test KIND unit
+  SOURCES drv_scan_test_args_test.cpp
+  DEPENDS scada-drv-scan-test-support)
 # The same driver with a counting operator new (D-240): the guard that the
 # large containers stay off the heap. Not in the sanitizer builds, whose
 # runtime replaces operator new itself.

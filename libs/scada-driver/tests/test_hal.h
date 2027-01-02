@@ -168,6 +168,15 @@ struct TestLines {
     std::uint32_t calls_after_close = 0;
 };
 
+// A channel's binding: `channel: { scan: every_cycle }` asks for the scan
+// thread explicitly, as a `gpio` channel's does (CS 7.5, D-421): placement
+// then answers the scan thread with reason SCAN_EXPLICIT, which the
+// slow-call rule never moves (D-410). Without it, placement answers the
+// test's `TestLines::placement`.
+struct TestHalChannelScan final : ProtocolData {
+    bool every_cycle = false;
+};
+
 // A point's binding: its line and direction.
 struct TestHalPoint final : ProtocolData {
     std::uint32_t line = 0;

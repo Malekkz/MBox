@@ -62,6 +62,11 @@ struct ScanTestOptions {
     // `--slow-read-count N`: that many reads from there on are held, each
     // as long (default 1), so that 13.1's slow-call rule can hold (D-410).
     std::uint32_t slow_read_count = 1;
+    // `--call-bound-ms N`: the call bound the test HAL's placement declares
+    // (1 to 60000 ms); 0, the default, keeps the test HAL's 10 ms. A test
+    // that holds a helper's reads declares the bound its hold needs, never
+    // more (D-421).
+    std::uint32_t call_bound_ms = 0;
     // `--destroy-unjoined`: a run whose threads are not joined destroys the
     // Driver anyway, then prints the HAL's counts without destroying the
     // HAL (a thread may still call it) and ends the process at once. The

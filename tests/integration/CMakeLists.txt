@@ -547,7 +547,7 @@ if(NOT SCADA_SANITIZER AND NOT CMAKE_CROSSCOMPILING)
 endif()
 # The suites that tests of their own run, as root or as a measurement (see
 # below); the parts leave them out.
-set(scan_own_tests IoIioDummy.*)
+set(scan_own_tests IoIioDummy.* ScanRealtime.* ScanRealtimeOutputs.*)
 if(SCADA_IO_GPIO AND SCADA_IO_HAVE_GPIO_V2)
   # IoGpioSimReplace and IoGpioSimCrash need the tracer, so only a native
   # build without a sanitizer has them.
@@ -592,6 +592,19 @@ scada_add_test(scada-driver-scan-integration-test KIND integration
 add_dependencies(scada-driver-scan-integration-test
   scada-tagd scada-drv-scan-test scada-io scada-io-sim
   scada-io-safe scada-io-held scada-tag-control-stand-in)
+# D-410's slow-call rule under a real SCHED_FIFO, without the tests'
+# assumption (#710, D-421): the suites ScanRealtime and ScanRealtimeOutputs,
+# a test of their own. They need SCHED_FIFO, which root is granted, so the
+# label is `root`; where it is not granted the program ends with status 77
+# before any test runs (D-294). D-270's least limit, 120 s.
+add_test(NAME scada-driver-scan-realtime-root-test
+  COMMAND scada-driver-scan-integration-test
+    "--gtest_filter=ScanRealtime.*:ScanRealtimeOutputs.*")
+set_tests_properties(scada-driver-scan-realtime-root-test PROPERTIES
+  LABELS root
+  TIMEOUT 120
+  ENVIRONMENT "${SCADA_TEST_ENVIRONMENT};${scan_env}"
+  SKIP_RETURN_CODE 77)
 # scada-io against the kernel's GPIO simulator (#107 slice 107-g, D-345):
 # the suite IoGpioSim, a test of its own. It makes its chips through
 # configfs, so it needs root and the gpio-sim module with configfs
