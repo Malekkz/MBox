@@ -37,6 +37,7 @@
 #include <sys/utsname.h>
 
 #include <charconv>
+#include <limits>
 
 #if SCADA_IT_GPIO_SIM
 #include <fcntl.h>
@@ -4725,11 +4726,64 @@ TEST_F(ScanOutputChange,
         << err;
 }
 
+// Whether an `io-slow-calls` record in `err` at or after `from` counts
+// calls it did not see: each record a genuine new slow call makes has the
+// rebuilt engine's slowest call over the 1 ms rule (MAX_US >= 1000) and at
+// most three calls a cycle (read, write and safe write, D-410), so a count
+// carried across a reload, repeated with no new slow call or wrapped
+// around (PR 683's mutant gave 18446744073709551613), is caught while a
+// real slow read on a loaded machine is not (#706).
+bool recounts_slow_calls(std::string_view err, std::size_t from) {
+    constexpr std::string_view SLOW = R"(MESSAGE_ID="io-slow-calls")";
+    constexpr std::uint64_t SLOW_US = 1000;
+    constexpr std::uint64_t CALLS_PER_CYCLE = 3;
+    const auto field =
+        [](std::string_view record,
+           std::string_view name) -> std::optional<std::uint64_t> {
+        const std::string key = std::string(name) + "=\"";
+        const std::size_t at = record.find(key);
+        if (at == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view rest = record.substr(at + key.size());
+        std::uint64_t value = 0;
+        const auto parsed =
+            std::from_chars(rest.data(), rest.data() + rest.size(), value);
+        if (parsed.ec != std::errc() || parsed.ptr == rest.data() ||
+            *parsed.ptr != '"') {
+            return std::nullopt;
+        }
+        return value;
+    };
+    for (std::size_t found = err.find(SLOW, from);
+         found != std::string_view::npos; found = err.find(SLOW, found + 1)) {
+        const std::size_t begin = err.rfind('\n', found);
+        const std::size_t start =
+            begin == std::string_view::npos ? 0 : begin + 1;
+        const std::size_t end = err.find('\n', found);
+        const std::string_view record = err.substr(
+            start, end == std::string_view::npos ? std::string_view::npos
+                                                 : end - start);
+        const std::optional<std::uint64_t> calls = field(record, "SLOW_CALLS");
+        const std::optional<std::uint64_t> cycles = field(record, "CYCLES");
+        const std::optional<std::uint64_t> max_us = field(record, "MAX_US");
+        if (!calls || !cycles || !max_us || *max_us < SLOW_US || *calls == 0 ||
+            *cycles >
+                std::numeric_limits<std::uint64_t>::max() / CALLS_PER_CYCLE ||
+            *calls > *cycles * CALLS_PER_CYCLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The slow calls of the scan before a reload in place are not counted
 // again after it (d2d-2; C++'s ruling on PR 683). A channel with outputs is
 // never moved, so its slow calls are logged, `io-slow-calls` (D-411). The
 // rebuilt scan's counts and the runner's baselines start at 0 together: no
-// record after the reload repeats them or shows a count wrapped around.
+// record after the reload repeats them or shows a count wrapped around. A
+// record of a genuine new slow call (a real read over 1 ms on a loaded
+// machine) may come; `recounts_slow_calls` tells the two apart (#706).
 TEST_F(ScanOutputChange, SlowCallsBeforeALocalReloadAreNotCountedAgain) {
     start_written({"--reconfigure-same", "--assume-realtime",
                    "--slow-read-after", "2", "--slow-read-ms", "5",
@@ -4737,20 +4791,31 @@ TEST_F(ScanOutputChange, SlowCallsBeforeALocalReloadAreNotCountedAgain) {
     ASSERT_FALSE(HasFatalFailure());
     constexpr std::string_view SLOW = R"(MESSAGE_ID="io-slow-calls")";
     ASSERT_TRUE(logs(driver(), SLOW)) << driver().err();
+    // The record just read started the channel's log-limit period: a count
+    // carried across the reload is held until that period ends and then
+    // logged in its summary (driver interface 11.3, 10 s), at the runner's
+    // next look, a step of the main thread (well under the 1 s margin).
+    const auto summaries_due = std::chrono::steady_clock::now() +
+                               std::chrono::seconds(10) +
+                               std::chrono::seconds(1);
     add_active(2, ID_B, slower_reconnect());
     ASSERT_TRUE(logs(driver(), R"(MESSAGE_ID="driver-reload-applied")"))
         << driver().err();
     // From the reload's start: a wrapped or repeated count would be logged
-    // at the runner's first looks after the swap, before the reload is
-    // even applied; none comes, within a second after it either.
+    // at the runner's first looks after the swap, or, held by the limit,
+    // in the summary at the end of the period; none comes by then. A record
+    // of a genuine new slow call may. The pre-reload records must read as
+    // genuine, so that the check is not vacuous.
     const std::size_t began =
         driver().err().find(R"(MESSAGE_ID="driver-reload-loading")");
     ASSERT_NE(began, std::string::npos);
+    ASSERT_FALSE(recounts_slow_calls(driver().err().substr(0, began), 0))
+        << "the injected calls' own records must read as genuine: "
+        << driver().err();
     EXPECT_FALSE(driver().wait_for_error(
-        [&](std::string_view err) {
-            return err.find(SLOW, began) != std::string_view::npos;
-        },
-        std::chrono::seconds(1)))
+        [&](std::string_view err) { return recounts_slow_calls(err, began); },
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            summaries_due - std::chrono::steady_clock::now())))
         << driver().err();
     EXPECT_TRUE(reads_now_once_open("d1.button"));
     (void)stop_cleanly();
