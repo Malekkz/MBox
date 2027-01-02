@@ -4736,6 +4736,8 @@ TEST_F(ScanOutputChange,
 bool recounts_slow_calls(std::string_view err, std::size_t from) {
     constexpr std::string_view SLOW = R"(MESSAGE_ID="io-slow-calls")";
     constexpr std::uint64_t SLOW_US = 1000;
+    // A cycle's HAL calls on the scan thread (D-410): read_inputs,
+    // write_outputs and set_safe_state.
     constexpr std::uint64_t CALLS_PER_CYCLE = 3;
     const auto field =
         [](std::string_view record,
@@ -4804,7 +4806,8 @@ TEST_F(ScanOutputChange, SlowCallsBeforeALocalReloadAreNotCountedAgain) {
     // From the reload's start: a wrapped or repeated count would be logged
     // at the runner's first looks after the swap, or, held by the limit,
     // in the summary at the end of the period; none comes by then. A record
-    // of a genuine new slow call may. The pre-reload records must read as
+    // of a genuine new slow call may. The check runs for 1 s at least,
+    // however slow the reload was. The pre-reload records must read as
     // genuine, so that the check is not vacuous.
     const std::size_t began =
         driver().err().find(R"(MESSAGE_ID="driver-reload-loading")");
@@ -4814,8 +4817,9 @@ TEST_F(ScanOutputChange, SlowCallsBeforeALocalReloadAreNotCountedAgain) {
         << driver().err();
     EXPECT_FALSE(driver().wait_for_error(
         [&](std::string_view err) { return recounts_slow_calls(err, began); },
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            summaries_due - std::chrono::steady_clock::now())))
+        std::max(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     summaries_due - std::chrono::steady_clock::now()),
+                 std::chrono::milliseconds(std::chrono::seconds(1)))))
         << driver().err();
     EXPECT_TRUE(reads_now_once_open("d1.button"));
     (void)stop_cleanly();
