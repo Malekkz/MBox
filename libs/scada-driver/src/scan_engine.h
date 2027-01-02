@@ -506,7 +506,8 @@ public:
     // order the engine still holds is answered once. It writes tags, so it
     // runs on the thread that owns them (contract 13.2), outside a cycle. Per
     // helper channel: a result in its mailbox is taken and applied, else an
-    // exchange still out is applied as a stall; then, on every channel, the
+    // exchange still out, or one whose GONE the main thread took at the
+    // join, is applied as a stall; then, on every channel, the
     // orders not answered yet are ended by the stop's refusal (ABORTED
     // NOT_STARTED, nothing sent) and the answers held are flushed. Called
     // before a rebuild retires the engine, the helpers joined, and at a stop
@@ -760,6 +761,10 @@ private:
     // answer not posted (D-420, A2): a batch entry not answered, a claim
     // of the stop in `dropped`, READ_NOWs posted, or an order still held.
     SCADA_RT [[nodiscard]] static bool helper_orders_out(
+        const Channel& channel) noexcept;
+    // Of those, the exchange's own: a batch entry not answered, or READ_NOWs
+    // posted.
+    SCADA_RT [[nodiscard]] static bool exchange_orders_out(
         const Channel& channel) noexcept;
     // With no exchange in flight: the next request, the fail-safe writes due
     // (their lines left out of the orders' writes, 13.5), the orders' writes

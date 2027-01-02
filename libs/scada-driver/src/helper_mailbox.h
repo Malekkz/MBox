@@ -103,6 +103,10 @@ public:
     // (one acquire load; its sequence must equal the request's), else null.
     // The result is the scan thread's until its next post.
     SCADA_RT [[nodiscard]] const HelperResult* take() noexcept;
+    // The same result without taking it: the exchange stays in flight, so
+    // the scan's take still finds it. For the main thread once the scan is
+    // paused and the helper joined (ScanRunner::keep, D-420).
+    [[nodiscard]] const HelperResult* peek() const noexcept;
     // When the helper's call in progress, or its last, began
     // (CLOCK_MONOTONIC; one acquire load): a stall is measured from the
     // later of this and the post, per call (DI 13.1; D-359).

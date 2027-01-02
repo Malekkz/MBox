@@ -1170,7 +1170,8 @@ TEST_F(ScanRunnerEnd, AnEndGivenUpIsGivenUpInTheEngine) {
 
 // A scan runner whose tree() channel runs on a helper (D-359), with a gate
 // in the test HAL's read: a GONE answered after the scan's last cycle, as a
-// generation change joins it (D-406).
+// generation change joins it (D-406); or, for an order in the exchange at a
+// rebuild, an OK (D-420). The channel has an order link.
 class ScanRunnerKeep : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -1196,7 +1197,10 @@ protected:
     void start() {
         lines_hal_.placement.helper = true;
         // Set before any helper runs: only `armed_` changes from here on.
-        lines_hal_.before_read = [this] { gate(); };
+        lines_hal_.before_read = [this] { gate(false); };
+        lines_hal_.before_write = [this] { gate(true); };
+        ASSERT_TRUE(wake_.valid());
+        ASSERT_TRUE(link_.open(wake_.get(), detail::OrderWake::POLLED).ok());
         thread_ = runner_.make_writer(nullptr, std::nullopt, clock_,
                                       &scada_tag_write);
         ASSERT_TRUE(thread_->start().ok());
@@ -1204,7 +1208,7 @@ protected:
                         .assign(*thread_, compiled_.config.channels, clock_, 0,
                                 queue_, nullptr)
                         .ok());
-        scan().begin(one_channel_begin());
+        scan().begin(linked_begin());
         ASSERT_EQ(runner_.poll(clock_.monotonic_ns()), NEVER_NS);
         ASSERT_TRUE(eventually([&] { return scan().counts(0).reads > 0; }));
     }
@@ -1330,8 +1334,126 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // The helper's next read waits in the gate, then answers GONE.
-    void arm() { armed_.store(true); }
+    // See below.
+    [[nodiscard]] std::vector<detail::Outcome> answers_at_a_rebuild(bool gone);
+
+    // The lamp's order in the exchange (`in_the_exchange`), then the scan
+    // paused for a rebuild: its ticket, none if either failed.
+    [[nodiscard]] std::optional<std::uint64_t> paused_with_the_order(
+        bool gone) {
+        if (!eventually([&] {
+                return link_.device(0).state() == DeviceStatus::RUNNING;
+            })) {
+            return std::nullopt;
+        }
+        const std::optional<std::uint64_t> ticket = in_the_exchange(gone);
+        if (!ticket.has_value() || !runner_.pause() ||
+            !eventually([&] { return runner_.paused(); })) {
+            return std::nullopt;
+        }
+        return ticket;
+    }
+    // Every answer the link posts until the first, then a few cycles more of
+    // the rebuilt scan: nothing answers an order twice.
+    [[nodiscard]] std::vector<detail::Outcome> answers_while_running() {
+        std::vector<detail::Outcome> answers;
+        const auto take = [&] {
+            const std::vector<detail::Outcome> more = outcomes();
+            answers.insert(answers.end(), more.begin(), more.end());
+            return !answers.empty();
+        };
+        EXPECT_TRUE(eventually(take));
+        const std::uint64_t cycles = scan().progress();
+        EXPECT_TRUE(eventually([&] { return scan().progress() > cycles + 3; }));
+        (void)take();
+        return answers;
+    }
+
+    // tree()'s one channel, with the order link.
+    [[nodiscard]] std::vector<detail::ScanBegin> linked_begin() {
+        std::vector<detail::ScanBegin> begins = one_channel_begin();
+        begins.front().link = &link_;
+        return begins;
+    }
+
+    // A rebuild in place onto `next_` (D-404), in the driver's order
+    // (rebuild_local): the scan paused, the helpers joined and the lines
+    // kept, the new records, the states handed into them, then the rebuild;
+    // polled until the main thread sees it run.
+    void rebuild_in_place() {
+        runner_.keep(kept_);
+        (void)runner_.finish_reload_end();
+        kept_.hand_over(next_.config);
+        ASSERT_TRUE(runner_.prepare_rebuild(next_.config.channels).ok());
+        std::uint64_t failures = 0;
+        kept_.reconfigure(next_.config, failures);
+        ASSERT_EQ(failures, 0U);
+        for (const std::size_t index : kept_.reopens()) {
+            runner_.reopen_next(index);
+        }
+        for (const detail::KeptLines::SeedAt& seeded : kept_.take_seeds()) {
+            runner_.seed(seeded.place, seeded.seed);
+        }
+        for (detail::KeptLines::Handed& handed : kept_.take_handed()) {
+            ASSERT_EQ(
+                runner_.adopt_handed(handed.index, std::move(handed.state)),
+                nullptr);
+        }
+        kept_.close();
+        ASSERT_TRUE(runner_
+                        .start_rebuild(next_.config.channels, linked_begin(),
+                                       {}, 0, nullptr, 0)
+                        .ok());
+        ASSERT_TRUE(eventually([&] {
+            (void)runner_.poll(clock_.monotonic_ns());
+            return !runner_.rebuilding();
+        }));
+    }
+
+    // The lamp's order, on.
+    [[nodiscard]] Order lamp_on() {
+        Order made{};
+        made.ticket = ++tickets_;
+        made.device = 0;
+        made.point = LAMP;
+        made.output = 0;
+        made.list = OrderList::ON;
+        made.epoch = link_.device(0).epoch();
+        made.request.source = SCADA_SOURCE_OPERATOR;
+        made.request.expiry_mono_ns = clock_.monotonic_ns() + 10 * SECOND_NS;
+        made.value.written = bool_value(true);
+        return made;
+    }
+    [[nodiscard]] std::vector<detail::Outcome> outcomes() {
+        std::vector<detail::Outcome> taken;
+        detail::Outcome outcome{};
+        while (link_.take_outcome(outcome)) {
+            taken.push_back(outcome);
+        }
+        return taken;
+    }
+    // The lamp's order in the helper's exchange: its write_outputs call
+    // waits in the gate, answering OK once opened, or with `gone` GONE.
+    // Its ticket.
+    [[nodiscard]] std::optional<std::uint64_t> in_the_exchange(bool gone) {
+        close_gate();
+        arm(gone, true);
+        Order order = lamp_on();
+        if (!link_.admit(order) || !eventually([&] { return in_gate(); })) {
+            return std::nullopt;
+        }
+        return order.ticket;
+    }
+
+    // The helper's next read waits in the gate, then answers GONE, or with
+    // `gone` false OK.
+    // With `at_write`, its next write_outputs call waits instead (and, with
+    // `gone`, answers GONE).
+    void arm(bool gone = true, bool at_write = false) {
+        gone_at_gate_ = gone;
+        gate_at_write_ = at_write;
+        armed_.store(true);
+    }
     [[nodiscard]] bool in_gate() {
         const std::scoped_lock lock(mutex_);
         return waiting_;
@@ -1342,6 +1464,12 @@ protected:
             open_ = true;
         }
         opened_.notify_all();
+    }
+    // Shut again, for the next arm; no read waits in it.
+    void close_gate() {
+        const std::scoped_lock lock(mutex_);
+        open_ = false;
+        waiting_ = false;
     }
 
     // The generation change's join of the scan thread (DI 9.2 step 6).
@@ -1368,6 +1496,8 @@ protected:
     HalCompiled next_;
     detail::ScanRunner next_runner_{hal_, SECOND_NS / 1'000, nullptr};
     std::unique_ptr<detail::ChannelThread> next_thread_;
+    Fd wake_{::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    OrderLink link_{CAPACITY, 1};
     // NOLINTEND(misc-non-private-member-variables-in-classes,cppcoreguidelines-non-private-member-variables-in-classes,readability-identifier-naming)
 
 private:
@@ -1382,14 +1512,17 @@ private:
     }
 
     // On the helper thread, at the start of each read.
-    void gate() {
-        if (!armed_.exchange(false)) {
+    void gate(bool write_call) {
+        if (!armed_.load() || write_call != gate_at_write_ ||
+            !armed_.exchange(false)) {
             return;
         }
         std::unique_lock lock(mutex_);
         waiting_ = true;
         opened_.wait(lock, [this] { return open_; });
-        lines_hal_.gone.store(true);  // this read answers GONE
+        if (gone_at_gate_) {
+            lines_hal_.gone.store(true);  // this read answers GONE
+        }
     }
 
     HalCompiled compiled_;
@@ -1399,6 +1532,10 @@ private:
     std::unique_ptr<detail::ChannelThread> thread_;
     bool joined_ = false;
     std::atomic<bool> armed_{false};
+    // Both set before `armed_`, read after it.
+    bool gone_at_gate_ = true;
+    bool gate_at_write_ = false;
+    std::uint64_t tickets_ = 0;
     std::mutex mutex_;
     std::condition_variable opened_;
     bool waiting_ = false;
@@ -1461,6 +1598,54 @@ TEST_F(ScanRunnerKeep, AGoneTheScanTookIsHeldGoneAndReopened) {
                          "OUTPUT=lamp_cmd|EVENT=reopen|"
                          "CONDITION=none|FROM=none|TO=none|"),
               1U);
+}
+
+// D-420 (#705), C++'s C1 on PR 709: an order in a helper's exchange when
+// the scan pauses for a rebuild in place, as when the exchange outlives the
+// end's bound. Its result comes in after the scan's last cycle; the main
+// thread joins the helper and keeps the line (ScanRunner::keep), then the
+// rebuild runs. Every answer the link posts, once the rebuilt scan has run
+// on for a few cycles.
+std::vector<detail::Outcome> ScanRunnerKeep::answers_at_a_rebuild(bool gone) {
+    const std::optional<std::uint64_t> ticket = paused_with_the_order(gone);
+    if (!ticket.has_value()) {
+        ADD_FAILURE() << "not paused with the order in the exchange";
+        return {};
+    }
+    open_gate();  // the result, after the scan's last cycle
+    rebuild_in_place();
+    if (HasFatalFailure()) {
+        return {};
+    }
+    std::vector<detail::Outcome> answers = answers_while_running();
+    EXPECT_EQ(answers.size(), 1U);
+    EXPECT_TRUE(answers.empty() || answers.front().ticket == *ticket);
+    EXPECT_TRUE(runner_.release_retired());
+    return answers;
+}
+
+// The result is left in the mailbox, and the rebuilt thread applies it for
+// what it says before the old engine is retired (ScanThread::rebuild_now,
+// A4): the write is answered once, OK. Without that the order was lost with
+// the old engine: never answered (M3); and answered TIMEOUT, a write that
+// was made, had keep taken the result (M8).
+TEST_F(ScanRunnerKeep, AnOrderInTheExchangeAtARebuildIsAnsweredByItsResult) {
+    const std::vector<detail::Outcome> answers = answers_at_a_rebuild(false);
+    ASSERT_EQ(answers.size(), 1U);
+    EXPECT_EQ(answers.front().status, SCADA_RESULT_OK);
+    EXPECT_TRUE(answers.front().sent);
+}
+
+// The result answered GONE: keep takes it and holds the line gone, so the
+// old engine must not end the channel again. What the exchange carried is
+// answered as at a stall, once: TIMEOUT NO_RESPONSE, sent (M7: never).
+TEST_F(ScanRunnerKeep, AnOrderInAGoneExchangeAtARebuildIsAnsweredAsAtAStall) {
+    const std::vector<detail::Outcome> answers = answers_at_a_rebuild(true);
+    ASSERT_EQ(answers.size(), 1U);
+    EXPECT_EQ(answers.front().status, SCADA_RESULT_TIMEOUT);
+    EXPECT_EQ(answers.front().reason,
+              static_cast<std::uint16_t>(Reason::NO_RESPONSE));
+    EXPECT_TRUE(answers.front().sent);
 }
 
 // f2a meets the hand-over (D-404, D-406; the lead on PR 654): a state

@@ -320,17 +320,21 @@ SCADA_RT bool ScanEngine::refuse_waiting(Channel& channel) noexcept {
     return posted;
 }
 
-SCADA_RT bool ScanEngine::helper_orders_out(const Channel& channel) noexcept {
-    if (!channel.on_helper) {
-        return false;
-    }
+SCADA_RT bool ScanEngine::exchange_orders_out(const Channel& channel) noexcept {
     const bool unanswered = std::any_of(
         channel.batch_answered.begin(),
         channel.batch_answered.begin() +
             static_cast<std::ptrdiff_t>(
                 std::min(channel.batch.size(), channel.batch_answered.size())),
         [](std::uint8_t answered) { return answered == 0; });
-    return unanswered || !channel.dropped.empty() || channel.posted_reads > 0 ||
+    return unanswered || channel.posted_reads > 0;
+}
+
+SCADA_RT bool ScanEngine::helper_orders_out(const Channel& channel) noexcept {
+    if (!channel.on_helper) {
+        return false;
+    }
+    return exchange_orders_out(channel) || !channel.dropped.empty() ||
            channel.held.size() > 0;
 }
 
@@ -349,6 +353,12 @@ void ScanEngine::answer_left(std::int64_t now) noexcept {
             } else if (!channel.stalled) {
                 (void)stall(channel, now);
             }
+        } else if (channel.on_helper && exchange_orders_out(channel)) {
+            // The exchange's result is gone from the mailbox: at a rebuild,
+            // the main thread took it, a GONE, and holds the line gone
+            // (ScanRunner::keep, D-406). What the exchange carried is
+            // answered as at a stall, once.
+            (void)stall(channel, now);
         }
         // What is left was never handed over: ended as the stop ends it.
         const Answer refused{.status = SCADA_RESULT_ABORTED,

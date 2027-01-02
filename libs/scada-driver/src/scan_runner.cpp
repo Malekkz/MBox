@@ -1551,15 +1551,25 @@ bool ScanRunner::untaken_gone(std::size_t index) noexcept {
     if (slot.status() != OpenStatus::OPEN || !slot.on_helper()) {
         return false;
     }
-    // The scan and the helper are joined: the mailbox is this thread's.
-    const HelperResult* const result = opener_->mailbox(index).take();
+    // The scan is paused and the helper joined: the mailbox is this
+    // thread's until the rebuild is given.
+    HelperMailbox& mailbox = opener_->mailbox(index);
+    const HelperResult* const result = mailbox.peek();
     if (result == nullptr) {
         return false;
     }
     const auto gone = [](const HelperCall& call) {
         return call.made && call.status == HalStatus::GONE;
     };
-    return gone(result->safe) || gone(result->write) || gone(result->read);
+    if (!(gone(result->safe) || gone(result->write) || gone(result->read))) {
+        // Left in: the rebuilt thread applies it for what it says, and so
+        // answers the orders it carried (ScanEngine::answer_left, D-420).
+        return false;
+    }
+    // Taken: the line is held gone here, so the old engine must not end it
+    // again; what the exchange carried is answered as at a stall.
+    (void)mailbox.take();
+    return true;
 }
 
 HelperStart start_helper_thread(std::unique_ptr<HelperThread>& helper,
