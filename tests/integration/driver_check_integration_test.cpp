@@ -20,7 +20,9 @@
 #include <gtest/gtest.h>
 
 #include <sys/types.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -358,7 +361,89 @@ struct TraceCase {
     int status;
 };
 
-TEST(CheckTrace, TheCheckModeMakesOnlyAllowedCalls) {
+// Test 22 runs as root only, and only its tracer does (D-418): the program
+// traced runs as the check user. Where the tracer is not root it fails.
+class CheckTrace : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(::geteuid(), 0U) << "run with sudo ctest --preset root";
+    }
+};
+
+// Why `credentials` (Uid, Gid and Groups of /proc/<pid>/status) are not
+// the check user's, or nothing: its four uids and four gids one value, not
+// root's, and no supplementary group.
+std::string not_the_check_user(const std::string& credentials) {
+    std::istringstream lines(credentials);
+    std::string uid;
+    std::string gid;
+    std::string groups = "none";
+    for (std::string line; std::getline(lines, line);) {
+        std::istringstream fields(line);
+        std::string name;
+        fields >> name;
+        std::vector<std::string> values;
+        for (std::string value; fields >> value;) {
+            values.push_back(value);
+        }
+        const bool one_value =
+            values.size() == 4 &&
+            std::ranges::all_of(values, [&](const std::string& value) {
+                return value == values.front();
+            });
+        if (name == "Uid:") {
+            uid = one_value ? values.front() : "mixed";
+        } else if (name == "Gid:") {
+            gid = one_value ? values.front() : "mixed";
+        } else if (name == "Groups:") {
+            groups = values.empty() ? "" : "some";
+        }
+    }
+    if (uid.empty() || uid == "mixed" || uid == "0") {
+        return "uid " + uid + " in:\n" + credentials;
+    }
+    if (gid.empty() || gid == "mixed" || gid == "0") {
+        return "gid " + gid + " in:\n" + credentials;
+    }
+    if (!groups.empty()) {
+        return "groups " + groups + " in:\n" + credentials;
+    }
+    return {};
+}
+
+// Why `traced` did not run as a contained child, or nothing: it made itself
+// non-dumpable, was so at its end, and ran as the check user (D-418).
+std::string not_a_contained_child(const TraceResult& traced) {
+    if (!traced.undumpable) {
+        return "no prctl PR_SET_DUMPABLE 0";
+    }
+    if (!traced.non_dumpable_at_exit) {
+        return "dumpable at its end";
+    }
+    return not_the_check_user(traced.credentials);
+}
+
+// `scada-drv-modbus` and `scada-conf` as CTest gives them.
+fs::path command_of(const char* variable) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* path = std::getenv(variable);
+    return path == nullptr ? fs::path() : fs::path(path);
+}
+
+// `scada-drv-test --check` traced on `one`: its exit, no call outside the
+// allowlist, and a contained child.
+void expect_drv_test_trace_clean(const TraceCase& one) {
+    const TraceResult traced = trace_check(drv_test(), one.text);
+    ASSERT_TRUE(traced.ran) << one.name << ": " << traced.failure;
+    EXPECT_EQ(traced.exit_status, one.status) << one.name;
+    EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n"
+                                           << violations_of(traced);
+    EXPECT_GT(traced.calls, 0U) << one.name;
+    // Its CPU limit's SIGXCPU must start no core_pattern helper (D-418).
+    EXPECT_EQ(not_a_contained_child(traced), "") << one.name;
+}
+
+TEST_F(CheckTrace, TheCheckModeMakesOnlyAllowedCalls) {
     constexpr std::size_t DEVICES = 1200;
     const std::array<TraceCase, 4> cases{{
         {"valid", expanded_text(one_device(ONE_POINT)), 0},
@@ -367,18 +452,49 @@ TEST(CheckTrace, TheCheckModeMakesOnlyAllowedCalls) {
         {"broken", "{\"format\": 1}", 2},
     }};
     for (const TraceCase& one : cases) {
-        const TraceResult traced = trace_check(drv_test(), one.text);
-        ASSERT_TRUE(traced.ran) << one.name << ": " << traced.failure;
-        EXPECT_EQ(traced.exit_status, one.status) << one.name;
-        EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n"
-                                               << violations_of(traced);
-        EXPECT_GT(traced.calls, 0U) << one.name;
+        expect_drv_test_trace_clean(one);
     }
+}
+
+// Each program that runs as a check or validation child is non-dumpable
+// when it ends, whatever it was given, and ran as the check user (D-418):
+// the Modbus driver's and scada-io's check modes (scada-drv-test's is
+// above), and scada-conf's validation child.
+TEST_F(CheckTrace, EachChildModeRunsNonDumpable) {
+    const std::array<std::pair<std::string, TraceResult>, 3> runs{{
+        {"scada-drv-modbus --check",
+         trace_check(command_of("SCADA_DRV_MODBUS_COMMAND"),
+                     "{\"format\": 1}")},
+        {"scada-io --check", trace_check(io_executable(), "{\"format\": 1}")},
+        {"scada-conf --validate-child",
+         trace_command(
+             {command_of("SCADA_CONF_COMMAND").string(), "--validate-child"})},
+    }};
+    for (const auto& [name, traced] : runs) {
+        ASSERT_TRUE(traced.ran) << name << ": " << traced.failure;
+        // Each refuses what it was given: it could not run.
+        EXPECT_EQ(traced.exit_status, 2) << name << traced.error;
+        EXPECT_EQ(not_a_contained_child(traced), "") << name;
+    }
+}
+
+// The one prctl a check may make is PR_SET_DUMPABLE 0: any other is a
+// violation, and is not taken for it (D-418).
+TEST_F(CheckTrace, AnotherPrctlIsCaught) {
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
+    const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
+    ASSERT_NE(probe, nullptr);
+    const TraceResult traced = trace_command({probe, "prctl"});
+    ASSERT_TRUE(traced.ran) << traced.failure;
+    EXPECT_EQ(traced.exit_status, 0);
+    const std::string all = violations_of(traced);
+    EXPECT_NE(all.find("prctl option"), std::string::npos) << all;
+    EXPECT_FALSE(traced.undumpable);
 }
 
 // The tracer sees what it must refuse: a program that opens a socket,
 // makes an ioctl and opens a file to write is caught at each.
-TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
+TEST_F(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
     ASSERT_NE(probe, nullptr);
@@ -386,6 +502,10 @@ TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
     ASSERT_TRUE(traced.ran) << traced.failure;
     const std::string all = violations_of(traced);
     EXPECT_GE(traced.violations.size(), 3U) << all;
+    // A program that makes no such call stays dumpable: the observation of
+    // a non-dumpable end is not true of every run (D-418).
+    EXPECT_FALSE(traced.non_dumpable_at_exit);
+    EXPECT_EQ(not_the_check_user(traced.credentials), "");
     EXPECT_NE(all.find("an open to write /dev/null"), std::string::npos) << all;
 }
 
@@ -393,7 +513,7 @@ TEST(CheckTrace, TheTracerCatchesWhatACheckMustNotDo) {
 // path's text: each opens to read, or reads standard input, and each is
 // caught on what it opened. The probe exits 0 only if what it tried
 // worked, so a passing case had something to catch.
-TEST(CheckTrace, AnOpenIsJudgedByItsDescriptorNotItsPath) {
+TEST_F(CheckTrace, AnOpenIsJudgedByItsDescriptorNotItsPath) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
     ASSERT_NE(probe, nullptr);
@@ -418,7 +538,7 @@ TEST(CheckTrace, AnOpenIsJudgedByItsDescriptorNotItsPath) {
 // A file named like a library the program needs, outside the loader's
 // directories, is not one of its libraries (the delta review of PR 260,
 // N1): a fake `libc.so.6` in a temporary directory is a violation.
-TEST(CheckTrace, ALibrarysNameOutsideTheLoadersDirectoriesIsRefused) {
+TEST_F(CheckTrace, ALibrarysNameOutsideTheLoadersDirectoriesIsRefused) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): nothing changes the environment while the tests run
     const char* probe = std::getenv("SCADA_CHECK_TRACE_PROBE");
     ASSERT_NE(probe, nullptr);
@@ -429,6 +549,13 @@ TEST(CheckTrace, ALibrarysNameOutsideTheLoadersDirectoriesIsRefused) {
     }
     const fs::path fake = temp->path() / "libc.so.6";
     std::ofstream(fake, std::ios::binary) << "not a library";
+    // The probe runs as the check user (D-418): it must be able to open it.
+    fs::permissions(temp->path(), fs::perms::owner_all | fs::perms::group_read |
+                                      fs::perms::group_exec |
+                                      fs::perms::others_read |
+                                      fs::perms::others_exec);
+    fs::permissions(fake, fs::perms::owner_read | fs::perms::owner_write |
+                              fs::perms::group_read | fs::perms::others_read);
     const TraceResult traced = trace_command({probe, "open", fake.string()});
     ASSERT_TRUE(traced.ran) << traced.failure;
     EXPECT_EQ(traced.exit_status, 0) << "the probe's open failed";
@@ -442,7 +569,7 @@ TEST(CheckTrace, ALibrarysNameOutsideTheLoadersDirectoriesIsRefused) {
 
 // The check itself opens nothing but what is allowed: the zone files, its
 // libraries and the loader's cache (listed when it fails).
-TEST(CheckTrace, TheCheckOpensOnlyAllowedFiles) {
+TEST_F(CheckTrace, TheCheckOpensOnlyAllowedFiles) {
     const TraceResult traced =
         trace_check(drv_test(), expanded_text(one_device(ONE_POINT, A_ZONE)));
     ASSERT_TRUE(traced.ran) << traced.failure;
@@ -478,13 +605,14 @@ void expect_io_trace_clean(const TraceCase& one) {
     EXPECT_TRUE(traced.violations.empty()) << one.name << ":\n"
                                            << violations_of(traced);
     EXPECT_GT(traced.calls, 0U) << one.name;
+    EXPECT_EQ(not_a_contained_child(traced), "") << one.name;
     EXPECT_EQ(device_opens(traced), "") << one.name;
 }
 
 // scada-io's check (D-358) traced as test 22 traces a driver's, on a gpio
 // and an iio channel: the allowlist holds, and nothing under /dev or /sys
 // is opened, so the check never reaches the devices it describes.
-TEST(CheckTrace, IosCheckOpensNoDevice) {
+TEST_F(CheckTrace, IosCheckOpensNoDevice) {
     const std::array<TraceCase, 3> cases{{
         {"valid", expanded_text(io_tree(), "io"), 0},
         {"refused", expanded_text(io_tree("gpiochip0"), "io"), 1},

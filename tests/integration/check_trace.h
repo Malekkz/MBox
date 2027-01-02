@@ -7,7 +7,11 @@
 // on descriptor 3, standard input /dev/null, its outputs on pipes, an empty
 // environment and the limits of 13.1, and stops it at every system call
 // from its first execve on (ptrace, PTRACE_GET_SYSCALL_INFO: no register
-// layout, so no code for one architecture). A call outside the allowlist,
+// layout, so no code for one architecture). Only the tracer runs as root,
+// which it must be (D-418): the program runs as the check user stage 7
+// takes as root, `scada-check` or nobody, exec'd from a descriptor opened
+// before the fork, with stage 7's limits (`conf::check_limits`). A call
+// outside the allowlist,
 // or an allowed call with an argument outside what is allowed, is a
 // violation. It follows clone, fork and exec, so a child or a second
 // program is seen too (and is itself a violation).
@@ -39,6 +43,13 @@ struct TraceResult {
     // Each call outside the allowlist, in the order seen, with its number
     // and the argument that made it one.
     std::vector<std::string> violations;
+    // It called prctl PR_SET_DUMPABLE 0 (D-418).
+    bool undumpable = false;
+    // It was not dumpable at its end: its /proc/<pid>/fd was root's (D-418).
+    bool non_dumpable_at_exit = false;
+    // Its Uid, Gid and Groups lines of /proc/<pid>/status at its execve: it
+    // runs as the check user, not as the tracer's root.
+    std::string credentials;
     // The files it opened, as their descriptors named them.
     std::vector<std::string> opened;
     // What it wrote to its standard output and error.

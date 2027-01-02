@@ -2,12 +2,15 @@
 // 22), for the tracer's own test. With no argument it opens a socket, makes
 // an ioctl and opens a file to write. With one, it does one thing more
 // quietly: it opens a device or a file outside the allowlist to read, by
-// one of the spellings of the review of PR 260 (S1), or reads its standard
-// input; `open <path>` opens that file to read. It exits 0 when what it tried
-// worked, so that the test knows the tracer had something to see.
+// one of the spellings of the review of PR 260 (S1), reads its standard
+// input, or makes a prctl other than the check's one (D-418); `open <path>`
+// opens that file to read. It exits 0 when what it tried worked, so that the
+// test knows the tracer had something to see.
 
 #include <fcntl.h>
+#include <linux/prctl.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -50,6 +53,11 @@ int quiet(std::string_view what) {
         return open_to_read("/sys/devices/system/cpu/online") >= 0
                    ? 0
                    : DID_NOT_WORK;
+    }
+    if (what == "prctl") {
+        // A prctl other than the one that makes a check non-dumpable.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl has no other form
+        return ::prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0 ? 0 : DID_NOT_WORK;
     }
     if (what == "stdin") {
         std::array<char, 1> byte{};

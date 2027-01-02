@@ -138,7 +138,8 @@ TEST(Child, TheChildHasItsLimits) {
     EXPECT_EQ(report["core"], "0:0");
     EXPECT_EQ(report["fsize"], "0:0");
     EXPECT_EQ(report["nofile"], "16:16");
-    EXPECT_EQ(report["cpu"], "5:5");
+    // Soft N, hard N + 1 (D-418).
+    EXPECT_EQ(report["cpu"], "5:6");
 #if !defined(SCADA_CONFCHILD_NO_DATA_LIMIT)
     EXPECT_EQ(report["data"],
               std::to_string(TEST_DATA) + ":" + std::to_string(TEST_DATA));
@@ -274,29 +275,80 @@ TEST(Child, ACrashIsASignal) {
     EXPECT_EQ(outcome.code, SIGABRT);
 }
 
-// A limit of 3 s, and the 250 ms margin `describe` gives: `wait4` scales
-// the CPU time from tick samples and can fall short of a 1 s limit by more
-// than 10 % on a loaded machine (896 ms against 900 ms, the review of
-// PR 246).
+// A one-thread child cannot be charged more CPU than the time it has been
+// alive, whatever the load, up to one tick: so the CPU limit is not reached
+// before its wall-clock time from the fork (D-418).
+constexpr std::chrono::milliseconds TICK_SLACK{10};
+
+// How `outcome` ended, for a failure message: a child that could not start
+// (another process of the user at once, RLIMIT_NPROC 1) is not a CPU limit.
+std::string ended(const ChildOutcome& outcome, const ChildLimits& limits) {
+    return describe(outcome, limits) + " (step error " +
+           std::to_string(outcome.error_number) + ", CPU " +
+           std::to_string(outcome.cpu_time.count()) + " us, wall " +
+           std::to_string(outcome.wall_time.count()) + " us)";
+}
+
+// The soft CPU limit ends a child that spins with SIGXCPU, never SIGKILL,
+// and `describe` names it by the signal alone: `wait4`'s CPU time can be a
+// third short of the limit on a loaded machine (#696, D-418).
 TEST(Child, TheCpuLimitEndsAChildThatSpins) {
     constexpr std::uint64_t CPU_SECONDS = 3;
-    constexpr std::chrono::milliseconds MARGIN{250};
     ChildSpec spec = probe({"spin"});
     spec.limits.cpu_seconds = CPU_SECONDS;
     const ChildOutcome outcome = run(spec);
-    // How it ended, on any failure: a child that could not start (another
-    // process of the user at once, RLIMIT_NPROC 1) is not a CPU margin.
-    const std::string ended = describe(outcome, spec.limits) + " (step error " +
-                              std::to_string(outcome.error_number) + ")";
-    EXPECT_GE(outcome.cpu_time + MARGIN, std::chrono::seconds(CPU_SECONDS))
-        << ended;
+    const std::string why = ended(outcome, spec.limits);
+    EXPECT_EQ(outcome.ending, Ending::SIGNALED) << why;
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    EXPECT_EQ(outcome.code, SIGXCPU) << why;
     EXPECT_EQ(describe(outcome, spec.limits),
               "it exceeded its CPU limit of 3 s")
-        << ended;
-    EXPECT_EQ(outcome.ending, Ending::SIGNALED);
+        << why;
+    EXPECT_GE(outcome.wall_time + TICK_SLACK, std::chrono::seconds(CPU_SECONDS))
+        << why;
+    EXPECT_LT(outcome.wall_time, spec.limits.wall) << why;
+    EXPECT_GT(outcome.cpu_time.count(), 0) << why;
+}
+
+// The child empties the signal mask it inherits: SIGXCPU blocked in the
+// parent still ends it at the soft CPU limit (D-418).
+TEST(Child, ABlockedSigxcpuOfTheParentDoesNotReachTheChild) {
+    constexpr std::uint64_t CPU_SECONDS = 1;
+    sigset_t blocked;
+    sigset_t before;
+    ASSERT_EQ(::sigemptyset(&blocked), 0);
     // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
-    EXPECT_TRUE(outcome.code == SIGXCPU || outcome.code == SIGKILL)
-        << outcome.code;
+    ASSERT_EQ(::sigaddset(&blocked, SIGXCPU), 0);
+    ASSERT_EQ(::pthread_sigmask(SIG_BLOCK, &blocked, &before), 0);
+    ChildSpec spec = probe({"spin"});
+    spec.limits.cpu_seconds = CPU_SECONDS;
+    const ChildOutcome outcome = run(spec);
+    ASSERT_EQ(::pthread_sigmask(SIG_SETMASK, &before, nullptr), 0);
+    const std::string why = ended(outcome, spec.limits);
+    EXPECT_EQ(outcome.ending, Ending::SIGNALED) << why;
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    EXPECT_EQ(outcome.code, SIGXCPU) << why;
+    EXPECT_EQ(describe(outcome, spec.limits),
+              "it exceeded its CPU limit of 1 s")
+        << why;
+}
+
+// Containment: a child that ignores SIGXCPU runs on only to the hard CPU
+// limit, one second later, where SIGKILL ends it. That is "signal 9", as
+// every SIGKILL the parent did not send (D-418).
+TEST(Child, AChildIgnoringSigxcpuEndsAtTheHardCpuLimit) {
+    constexpr std::uint64_t CPU_SECONDS = 1;
+    constexpr std::chrono::seconds HARD{CPU_SECONDS + 1};
+    ChildSpec spec = probe({"spin-ignoring-xcpu"});
+    spec.limits.cpu_seconds = CPU_SECONDS;
+    const ChildOutcome outcome = run(spec);
+    const std::string why = ended(outcome, spec.limits);
+    EXPECT_EQ(outcome.ending, Ending::SIGNALED) << why;
+    // NOLINTNEXTLINE(misc-include-cleaner): from <csignal>, which the check does not map
+    EXPECT_EQ(outcome.code, SIGKILL) << why;
+    EXPECT_EQ(describe(outcome, spec.limits), "it ended by signal 9") << why;
+    EXPECT_GE(outcome.wall_time + TICK_SLACK, HARD) << why;
+    EXPECT_LT(outcome.wall_time, spec.limits.wall) << why;
 }
 
 TEST(Child, TheWallClockLimitKillsAChildThatWaits) {
@@ -478,8 +530,7 @@ TEST(Child, StandardErrorIsMadeSafeToLog) {
 TEST(Child, EachEndingIsDescribed) {
     constexpr std::uint64_t CPU_SECONDS = 10;
     constexpr std::chrono::seconds WALL{30};
-    constexpr std::chrono::milliseconds WITHIN_MARGIN{9'750};
-    constexpr std::chrono::milliseconds BEFORE_MARGIN{9'749};
+    constexpr std::chrono::milliseconds LOW_CPU{100};
     constexpr int EXEC_FAILED = 127;
     ChildLimits limits;
     limits.cpu_seconds = CPU_SECONDS;
@@ -488,13 +539,16 @@ TEST(Child, EachEndingIsDescribed) {
     outcome.ending = Ending::SIGNALED;
     outcome.code = SIGXCPU;
     EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    // The signal alone decides: `wait4` can report far less CPU than the
+    // tick-sampled time the limit is measured on (D-418).
+    outcome.cpu_time = LOW_CPU;
+    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
+    // A SIGKILL the parent did not send, at the limit or past it (the hard
+    // limit's), is a signal.
     outcome.code = SIGKILL;
     outcome.cpu_time = std::chrono::seconds(CPU_SECONDS);
-    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
-    // Accounting by ticks can report a little less than the limit.
-    outcome.cpu_time = WITHIN_MARGIN;
-    EXPECT_EQ(describe(outcome, limits), "it exceeded its CPU limit of 10 s");
-    outcome.cpu_time = BEFORE_MARGIN;
+    EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
+    outcome.cpu_time = std::chrono::seconds(CPU_SECONDS + 1);
     EXPECT_EQ(describe(outcome, limits), "it ended by signal 9");
     outcome.code = SIGXFSZ;
     EXPECT_EQ(describe(outcome, limits), "it tried to write a file");
@@ -835,6 +889,11 @@ TEST(Child, ASpecOutsideItsRangesIsRefused) {
     ChildSpec no_cpu = probe({"report"});
     no_cpu.limits.cpu_seconds = 0;
     EXPECT_EQ(run_child(no_cpu, test_target()).status().code(),
+              StatusCode::INVALID_ARGUMENT);
+    // Its hard limit, one more, would not be finite (D-418).
+    ChildSpec endless_cpu = probe({"report"});
+    endless_cpu.limits.cpu_seconds = MAX_CPU_SECONDS + 1;
+    EXPECT_EQ(run_child(endless_cpu, test_target()).status().code(),
               StatusCode::INVALID_ARGUMENT);
     ChildSpec few_files = probe({"report"});
     few_files.limits.open_files = 4;

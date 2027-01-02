@@ -3,14 +3,20 @@
 #include "check_trace.h"
 
 #include "scada/common/fd.h"
+#include "scada/common/result.h"
+#include "scada/conf/check_run.h"
+#include "scada/confchild/check_user.h"
 #include "scada/driver/load.h"
 #include "scada/test/temp_directory.h"
 
 #include <elf.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/openat2.h>
+#include <linux/prctl.h>
 #include <poll.h>
 #include <signal.h>  // NOLINT(modernize-deprecated-headers): raise and the signal numbers, with the POSIX calls of this file
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -46,11 +52,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// The limits of a check child (configuration schemas 13.1).
-constexpr rlim_t DATA_BYTES = rlim_t{512} << 20U;
-constexpr rlim_t CPU_SECONDS = 10;
-constexpr rlim_t OPEN_FILES = 16;
 constexpr int INPUT_FD = 3;
+// The check user when the system has no `scada-check`: nobody, as the
+// stage-7 tests run as root take it.
+constexpr uid_t NOBODY_UID = 65534;
+constexpr gid_t NOBODY_GID = 65534;
 constexpr std::size_t PATH_BYTES = 4096;
 constexpr std::size_t READ_CHUNK = 65536;
 // How much of a tracee's string is read at a time.
@@ -67,7 +73,8 @@ constexpr int SETUP_FAILED = 120;
 // The calls a check may make, as seen in its runs and no more: the start
 // of a program (memory, its own signal mask, limits, the random seed), the
 // read of descriptor 3 and the zone files, its two outputs, futexes of the
-// C++ runtime, a signal to itself (abort) and the exit. Every other call is
+// C++ runtime, a signal to itself (abort), the one prctl that makes it
+// non-dumpable (D-418) and the exit. Every other call is
 // a violation. Calls an architecture lacks are left out.
 const std::set<std::uint64_t>& allowed_calls() {
     static const std::set<std::uint64_t> CALLS = [] {
@@ -101,6 +108,7 @@ const std::set<std::uint64_t>& allowed_calls() {
             SYS_gettid,
             SYS_tgkill,
             SYS_execve,
+            SYS_prctl,
         };
 #if defined(SYS_rseq)
         calls.insert(SYS_rseq);
@@ -549,6 +557,10 @@ std::optional<std::string> violation(pid_t task, pid_t traced,
     if (number == SYS_tgkill && static_cast<pid_t>(args[0]) != traced) {
         return std::string("a signal to another process");
     }
+    // One prctl only: the check makes itself non-dumpable (D-418).
+    if (number == SYS_prctl && (args[0] != PR_SET_DUMPABLE || args[1] != 0)) {
+        return "prctl option " + std::to_string(args[0]);
+    }
     if (number == SYS_fcntl) {
         const auto command = static_cast<int>(args[1]);
         if (command != F_GETFL && command != F_GETFD && command != F_SETFD) {
@@ -617,9 +629,56 @@ void drain(int out, int err, std::string& output, std::string& error) {
     }
 }
 
-// The child: `argv` (null-terminated, made before the fork) run under the
-// limits of 13.1, stopped for the tracer before its execve.
-[[noreturn]] void child(char* const* argv, int input, int out, int err) {
+// What the child is given, all made before the fork.
+struct ChildSetup {
+    // The program, open as stage 7 opens it: the child execs the descriptor,
+    // so it needs no access to the program's directory.
+    int program = -1;
+    char* const* argv = nullptr;
+    int input = -1;
+    int out = -1;
+    int err = -1;
+    // The limits of a check child, stage 7's own (`conf::check_limits`).
+    conf::CheckLimits limits;
+    // The check user it drops to, as stage 7's runner does as root.
+    confchild::ChildUser user;
+};
+
+// Sets `resource` to `soft` and `hard`.
+bool set_limit(int resource, rlim_t soft, rlim_t hard) noexcept {
+    const rlimit both{.rlim_cur = soft, .rlim_max = hard};
+    return ::setrlimit(resource, &both) == 0;
+}
+
+// The limits of 13.1 as stage 7 sets them: each soft equal to hard but the
+// CPU limit, whose hard value is one second more (D-418); no data limit
+// where stage 7 sets none.
+bool set_limits(const conf::CheckLimits& limits) noexcept {
+    return set_limit(RLIMIT_FSIZE, limits.file_bytes, limits.file_bytes) &&
+           set_limit(RLIMIT_NOFILE, limits.open_files, limits.open_files) &&
+           (limits.data_bytes == 0 ||
+            set_limit(RLIMIT_DATA, limits.data_bytes, limits.data_bytes)) &&
+           set_limit(RLIMIT_CPU, limits.cpu_seconds, limits.cpu_seconds + 1) &&
+           set_limit(RLIMIT_NPROC, 1, 1) && set_limit(RLIMIT_CORE, 0, 0);
+}
+
+// 13.1 steps 3 and 5: no supplementary group, the check user's gid and uid,
+// and no new privileges, so that only the tracer runs as root.
+bool drop_to(const confchild::ChildUser& user) noexcept {
+    if (::setgroups(0, nullptr) != 0 || ::setgid(user.gid) != 0 ||
+        ::setuid(user.uid) != 0) {
+        return false;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): prctl has no other form
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0;
+}
+
+// The child: the program run under the limits of 13.1 as the check user,
+// stopped for the tracer before it execs.
+[[noreturn]] void child(const ChildSetup& setup) {
+    const int input = setup.input;
+    const int out = setup.out;
+    const int err = setup.err;
     // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): open and fcntl have no other form
     const int null = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
     // The file first moved above descriptor 3: dup2 onto the descriptor it
@@ -633,14 +692,18 @@ void drain(int out, int err, std::string& output, std::string& error) {
         (input >= 0 && (moved < 0 || ::dup2(moved, INPUT_FD) != INPUT_FD))) {
         ::_exit(SETUP_FAILED);
     }
-    ::close_range(input >= 0 ? INPUT_FD + 1 : INPUT_FD, ~0U, 0);
-    const auto limit = [](int resource, rlim_t value) {
-        const rlimit both{.rlim_cur = value, .rlim_max = value};
-        return ::setrlimit(resource, &both) == 0;
-    };
-    if (!limit(RLIMIT_FSIZE, 0) || !limit(RLIMIT_NOFILE, OPEN_FILES) ||
-        !limit(RLIMIT_DATA, DATA_BYTES) || !limit(RLIMIT_CPU, CPU_SECONDS) ||
-        !limit(RLIMIT_NPROC, 1) || !limit(RLIMIT_CORE, 0)) {
+    // The program's descriptor moves above the input, and closes at exec.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): fcntl has no other form
+    const int program = ::fcntl(setup.program, F_DUPFD_CLOEXEC, MOVED_FD_FLOOR);
+    if (program < 0) {
+        ::_exit(SETUP_FAILED);
+    }
+    const auto first =
+        static_cast<unsigned>(input >= 0 ? INPUT_FD + 1 : INPUT_FD);
+    const auto kept = static_cast<unsigned>(program);
+    ::close_range(first, kept - 1, 0);
+    ::close_range(kept + 1, ~0U, 0);
+    if (!set_limits(setup.limits) || !drop_to(setup.user)) {
         ::_exit(SETUP_FAILED);
     }
     if (ptrace_call(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
@@ -648,8 +711,44 @@ void drain(int out, int err, std::string& output, std::string& error) {
         ::_exit(SETUP_FAILED);
     }
     std::array<char*, 1> environment{nullptr};
-    ::execve(*argv, argv, environment.data());
+    ::execveat(program, "", setup.argv, environment.data(), AT_EMPTY_PATH);
     ::_exit(SETUP_FAILED);
+}
+
+// The check user stage 7's runner takes as root: `scada-check` if the
+// system has it, nobody otherwise.
+confchild::ChildUser check_user() {
+    const confchild::SystemUserDirectory users;
+    std::string refused;
+    const Result<confchild::ChildUser> found =
+        confchild::look_up_check_user(users, refused);
+    return found.ok()
+               ? found.value()
+               : confchild::ChildUser{.uid = NOBODY_UID, .gid = NOBODY_GID};
+}
+
+// The lines of /proc/<pid>/status that name its users and groups.
+std::string credentials_of(pid_t pid) {
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    std::string found;
+    for (std::string line; std::getline(status, line);) {
+        if (line.starts_with("Uid:") || line.starts_with("Gid:") ||
+            line.starts_with("Groups:")) {
+            found += line + "\n";
+        }
+    }
+    return found;
+}
+
+// True if `pid` is not dumpable: the kernel gives the files of its /proc
+// directory that not everyone may read, /proc/<pid>/fd among them, to root
+// then (`task_dump_owner`), while the check user owns them otherwise. The
+// directory /proc/<pid> itself keeps the process's uid either way.
+bool non_dumpable(pid_t pid) {
+    struct stat info {};
+    return ::stat(("/proc/" + std::to_string(pid) + "/fd").c_str(), &info) ==
+               0 &&
+           info.st_uid == 0;
 }
 
 // The tracer's state over one run.
@@ -668,7 +767,8 @@ public:
             // NOLINTNEXTLINE(hicpp-signed-bitwise): the kernel's option bits
             const long options = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
                                  PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK |
-                                 PTRACE_O_TRACEVFORK | PTRACE_O_EXITKILL;
+                                 PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXIT |
+                                 PTRACE_O_EXITKILL;
             ptrace_call(PTRACE_SETOPTIONS, pid_, nullptr,
                         as_pointer(static_cast<std::uint64_t>(options)));
             return 0;
@@ -682,6 +782,16 @@ public:
                 result_->violations.emplace_back("a second program");
             }
             exec_seen_ = true;
+            if (stopped == pid_) {
+                result_->credentials = credentials_of(pid_);
+            }
+            return 0;
+        }
+        if (signal == SIGTRAP && event == PTRACE_EVENT_EXIT) {
+            // About to end: whether it ran non-dumpable (D-418).
+            if (stopped == pid_ && exec_seen_) {
+                result_->non_dumpable_at_exit = non_dumpable(pid_);
+            }
             return 0;
         }
         if (signal == SIGTRAP && event != 0) {
@@ -723,6 +833,8 @@ private:
         if (const std::optional<std::string> why =
                 violation(stopped, pid_, entry.nr, args, exec_seen_)) {
             result_->violations.push_back(*why);
+        } else if (entry.nr == SYS_prctl) {
+            result_->undumpable = true;
         }
     }
 
@@ -765,6 +877,18 @@ private:
 TraceResult trace(const std::vector<std::string>& arguments, int input,
                   OpenRules rules) {
     TraceResult result;
+    if (::geteuid() != 0) {
+        // Only root may trace a check that made itself non-dumpable (D-418):
+        // sudo ctest --preset root.
+        result.failure = "the tracer is not root";
+        return result;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): open has no other form
+    const Fd program(::open(arguments.front().c_str(), O_RDONLY | O_CLOEXEC));
+    if (!program.valid()) {
+        result.failure = "the program cannot be opened";
+        return result;
+    }
     // The argument vector, made before the fork: the child only calls
     // execve with it.
     std::vector<std::string> copies(arguments);
@@ -781,13 +905,20 @@ TraceResult trace(const std::vector<std::string>& arguments, int input,
         result.failure = "no pipes";
         return result;
     }
+    const ChildSetup setup{.program = program.get(),
+                           .argv = argv.data(),
+                           .input = input,
+                           .out = out[1],
+                           .err = err[1],
+                           .limits = conf::check_limits(),
+                           .user = check_user()};
     const pid_t pid = ::fork();
     if (pid < 0) {
         result.failure = "no fork";
         return result;
     }
     if (pid == 0) {
-        child(argv.data(), input, out[1], err[1]);
+        child(setup);
     }
     ::close(out[1]);
     ::close(err[1]);
