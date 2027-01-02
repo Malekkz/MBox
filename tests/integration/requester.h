@@ -9,6 +9,7 @@
 
 #include "scada/tag/scada_tag.h"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -29,6 +30,9 @@ public:
     static constexpr std::chrono::seconds DEFAULT_LIFETIME{10};
     // How long `result` waits by default.
     static constexpr std::chrono::seconds DEFAULT_WAIT{10};
+    // A handle no tag of a test's set has: a request to it is refused
+    // before any check of an output.
+    static constexpr std::uint32_t NO_TAG = 0xFFFF'FFF0U;
 
     // Not attached: use `attach`.
     Requester() = default;
@@ -127,6 +131,45 @@ public:
         }
         (void)scada_tag_heartbeat(ctx_);
         return scada_tag_notify(ctx_);
+    }
+
+    // A request to no tag, which the driver refuses as soon as it takes
+    // it, posted to source `source` and its result taken, within `limit`
+    // in all: the id of that result, or nothing. A requester attached
+    // before the driver opened the driver's result queue before its file
+    // was there, and finds the file at its next look, at most once a
+    // second (TD 9.2, D-51): until then a result comes late, and a post is
+    // PEER_DOWN until the library sees the driver up (TD 8.4). A test
+    // whose check needs a result at once calls this first; its next
+    // request's id is one more than the returned one.
+    std::optional<std::uint64_t> results_flow(std::size_t source,
+                                              std::chrono::milliseconds limit) {
+        constexpr std::chrono::milliseconds LOOK{20};
+        scada_write_request request{};
+        request.target_handle = NO_TAG;
+        request.operation = SCADA_OP_DIRECT;
+        request.source = SCADA_SOURCE_OPERATOR;
+        request.value_type = SCADA_TYPE_INT64;
+        request.user_id = 1;
+        const auto until = std::chrono::steady_clock::now() + limit;
+        int posted = post(source, request);
+        while (posted == SCADA_E_PEER_DOWN &&
+               std::chrono::steady_clock::now() < until) {
+            // A wait on the result queue, which nothing fills yet.
+            (void)result(source, LOOK);
+            posted = post(source, request);
+        }
+        if (posted != SCADA_OK) {
+            return std::nullopt;
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            until - std::chrono::steady_clock::now());
+        const std::optional<scada_write_result> refused =
+            result(source, std::max(left, std::chrono::milliseconds{0}));
+        if (!refused.has_value()) {
+            return std::nullopt;
+        }
+        return refused->request_id;
     }
 
     // Marks the requester alive, so that the library does not judge it

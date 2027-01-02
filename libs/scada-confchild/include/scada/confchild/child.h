@@ -97,15 +97,22 @@ private:
 [[nodiscard]] Result<std::string> test_build_lock_file(
     std::string* reason = nullptr);
 
+// The largest `ChildLimits::cpu_seconds`: its hard limit, one more, stays
+// below RLIM_INFINITY.
+inline constexpr std::uint64_t MAX_CPU_SECONDS = ~std::uint64_t{0} - 2;
+
 // The resource limits of a child, each set with its soft limit equal to its
-// hard limit, and RLIMIT_CORE 0 always (13.1 step 2).
+// hard limit but RLIMIT_CPU, whose hard limit is one second past its soft
+// one (D-418), and RLIMIT_CORE 0 always (13.1 step 2).
 struct ChildLimits {
     // RLIMIT_DATA in bytes. 0, no data limit, is accepted only in a
     // sanitizer build, whose shadow memory reserves address space beyond
     // any useful bound (a build setting, never a run-time choice); every
     // other build refuses it.
     std::uint64_t data_bytes = 0;
-    // RLIMIT_CPU in seconds, at least 1.
+    // RLIMIT_CPU's soft limit in seconds, at least 1 and at most
+    // MAX_CPU_SECONDS: SIGXCPU there. Its hard limit, SIGKILL, is one
+    // second more.
     std::uint64_t cpu_seconds = 1;
     // RLIMIT_NOFILE, at least 5 (the child's 0 to 3 and the descriptor that
     // reports a failed set-up), 6 with ChildSpec::executable_fd.
@@ -213,7 +220,7 @@ enum class SetupStep : unsigned char {
 // How the child ended.
 enum class Ending : unsigned char {
     EXITED,          // `code` is its exit status
-    SIGNALED,        // `code` is the signal (SIGKILL for RLIMIT_CPU's hard end)
+    SIGNALED,        // `code` is the signal (SIGXCPU at the CPU limit)
     TIMED_OUT,       // killed after `limits.wall`, before or after exec
     OUTPUT_OVER,     // killed after more than `output_limit` bytes of output
     OUTPUT_REFUSED,  // killed after `output_sink` refused its output
@@ -226,8 +233,12 @@ struct ChildOutcome {
     SetupStep step = SetupStep::NONE;
     // errno of the failed step, 0 for a check that found a wrong value.
     int error_number = 0;
-    // The child's user and system CPU time (wait4).
+    // The child's user and system CPU time (wait4), scaled to the
+    // scheduler's runtime: on a loaded machine it can be well short of the
+    // tick-sampled time the CPU limit is measured on (D-418).
     std::chrono::microseconds cpu_time{0};
+    // The steady time from just before the fork to just after the reap.
+    std::chrono::microseconds wall_time{0};
     // An upper bound of the child's peak resident set in KiB (wait4's
     // ru_maxrss), for a caller's report only: the count starts at the fork,
     // so it can hold the forking parent's resident set from before the

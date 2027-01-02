@@ -281,9 +281,13 @@ holds it, (n − 1) write intervals, longer than its shortest poll period,
 `idle_timeout` or `keepalive` (`write_list_warnings.h`, D-385). They never
 refuse a tree.
 It attaches to nothing, starts no thread, opens no port, socket or device,
-reads no standard input and writes no file; conformance test 22 traces its
-system calls and checks each descriptor it opens
-(`scada-driver-check-integration-test`).
+reads no standard input and writes no file. Its executable's `main()` first
+makes it non-dumpable (`scada::forbid_core_dump()`), so that the CPU
+limit's SIGXCPU starts no core dump helper, and exits with an error if it
+cannot (D-418). Conformance test 22 traces its system calls and checks each
+descriptor it opens, as root with the check itself as the check user
+(`scada-driver-check-integration-test.CheckTrace`, `sudo ctest --preset
+root`).
 
 `scada-drv-test --check` is the test protocol's check mode.
 
